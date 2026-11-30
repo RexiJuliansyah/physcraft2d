@@ -1,0 +1,809 @@
+/**
+ * Compact Visual Scrub Cache (Layer 2 — Pure Headless TypeScript).
+ *
+ * Stores sampled visual snapshots of a deterministic simulation in compact typed-array chunks
+ * so the studio can scrub across the timeline at 60 FPS with zero renderer duplication and
+ * zero-copy `Transferable` streaming from the background pre-bake Web Worker.
+ *
+ * Guardrail: Pure ES2022 only — NO DOM, React, PixiJS, Zustand, Math.random, or Date.now.
+ */
+import { FIXED_DT, clamp } from '../engine/constants';
+import type {
+  Arena,
+  EntityRecord,
+  HazardRenderState,
+  KinematicObstacle,
+  SimulationView,
+  SuddenDeathGateRenderState,
+  TimelineEvent,
+  WinnerRecord,
+} from '../engine/types';
+
+/** Sample every 12 physics ticks (0.20s / 5 Hz) plus tick 0 and exact winner tick. */
+export const SCRUB_SAMPLE_STRIDE_TICKS = 12;
+/** Hard duration cap for background pre-bake (180s = 10,800 ticks ≈ < 10 MB at 500 entities). */
+export const SCRUB_MAX_DURATION_SEC = 180;
+export const SCRUB_MAX_TICKS = SCRUB_MAX_DURATION_SEC * 60;
+/** Stream one chunk every 50 sampled frames (~10s of sim time) for smooth buffered bar fill. */
+export const SCRUB_CHUNK_FRAMES = 50;
+
+/** Entity floats per frame: [x, y, rot, radius, flagsBitmask]. */
+export const SCRUB_ENTITY_STRIDE = 5;
+/** Sudden-Death Gate floats per frame: [active, progress, lX, lY, lW, lH, rX, rY, rW, rH]. */
+export const SCRUB_GATE_STRIDE = 10;
+
+export const SCRUB_FLAG_ALIVE = 1;
+export const SCRUB_FLAG_INFECTED = 2;
+export const SCRUB_FLAG_PANIC = 4;
+
+/** Static per-entity metadata needed to materialize a full `SimulationView`. */
+export interface ScrubEntityMeta {
+  readonly id: number;
+  readonly name: string;
+  readonly colorHex: number;
+  readonly hasWings: boolean;
+  readonly wingOffsetTicks: number;
+  readonly phaseOffset: number;
+}
+
+/** Zero-copy transferable frame chunk produced by the pre-bake worker. */
+export interface ScrubCacheChunk {
+  readonly frameCount: number;
+  readonly entityCount: number;
+  readonly kinematicCount: number;
+  readonly ticks: Int32Array;
+  readonly simTimes: Float32Array;
+  readonly entityData: Float32Array;
+  readonly spinnerAngles: Float32Array;
+  readonly gateData: Float32Array;
+  readonly lavaY: Float32Array;
+  readonly lavaStage: Uint8Array;
+  readonly aliveCounts: Uint16Array;
+  readonly infectedCounts: Uint16Array;
+  readonly top3Ids: Int32Array;
+  readonly bannerIndices: Int16Array;
+  readonly bannerTable: readonly string[];
+}
+
+export interface ScrubCacheInit {
+  readonly seed: number;
+  readonly entityCount: number;
+  readonly kinematicCount: number;
+  readonly survivalRanking: boolean;
+}
+
+/** Reusable mutable scratch buffers so 60 FPS scrubbing allocates zero objects per frame. */
+export interface ScrubViewScratch {
+  readonly entities: EntityRecord[];
+  readonly kinematics: KinematicObstacle[];
+  readonly arena: Arena;
+  readonly ranking: number[];
+  readonly seenTop: Uint8Array;
+  readonly timelineEvents: TimelineEvent[];
+  readonly baseTimelineEvents: readonly TimelineEvent[];
+  readonly view: MutableScrubView;
+}
+
+interface MutableScrubView extends SimulationView {
+  tick: number;
+  simTime: number;
+  seed: number;
+  aliveCount: number;
+  infectedCount: number;
+  hazards: HazardRenderState;
+  winner: WinnerRecord | null;
+}
+
+interface FrameCursor {
+  readonly chunk: ScrubCacheChunk;
+  readonly localIdx: number;
+}
+
+export function extractEntityMeta(entities: readonly EntityRecord[]): ScrubEntityMeta[] {
+  const meta: ScrubEntityMeta[] = new Array<ScrubEntityMeta>(entities.length);
+  for (let i = 0; i < entities.length; i++) {
+    const e = entities[i] as EntityRecord;
+    meta[i] = {
+      id: e.id,
+      name: e.name,
+      colorHex: e.colorHex,
+      hasWings: e.hasWings,
+      wingOffsetTicks: e.wingOffsetTicks,
+      phaseOffset: e.phaseOffset,
+    };
+  }
+  return meta;
+}
+
+/** Returns underlying ArrayBuffers of a chunk for zero-copy `postMessage(..., transfer)`. */
+export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[] {
+  const buffers: ArrayBuffer[] = [
+    chunk.ticks.buffer as ArrayBuffer,
+    chunk.simTimes.buffer as ArrayBuffer,
+    chunk.entityData.buffer as ArrayBuffer,
+    chunk.gateData.buffer as ArrayBuffer,
+    chunk.lavaY.buffer as ArrayBuffer,
+    chunk.lavaStage.buffer as ArrayBuffer,
+    chunk.aliveCounts.buffer as ArrayBuffer,
+    chunk.infectedCounts.buffer as ArrayBuffer,
+    chunk.top3Ids.buffer as ArrayBuffer,
+    chunk.bannerIndices.buffer as ArrayBuffer,
+  ];
+  if (chunk.spinnerAngles.byteLength > 0) {
+    buffers.push(chunk.spinnerAngles.buffer as ArrayBuffer);
+  }
+  return buffers;
+}
+
+/**
+ * Reusable chunk builder used inside the pre-bake worker (and headless tests) to pack
+ * sampled `SimulationView` frames into compact `Transferable` chunks.
+ */
+export class ScrubChunkBuilder {
+  private readonly entityCount: number;
+  private readonly kinematicCount: number;
+  private readonly capacity: number;
+  private count = 0;
+
+  private ticks: Int32Array;
+  private simTimes: Float32Array;
+  private entityData: Float32Array;
+  private spinnerAngles: Float32Array;
+  private gateData: Float32Array;
+  private lavaY: Float32Array;
+  private lavaStage: Uint8Array;
+  private aliveCounts: Uint16Array;
+  private infectedCounts: Uint16Array;
+  private top3Ids: Int32Array;
+  private bannerIndices: Int16Array;
+  private bannerTable: string[] = [];
+  private bannerMap = new Map<string, number>();
+
+  constructor(entityCount: number, kinematicCount: number, capacity = SCRUB_CHUNK_FRAMES) {
+    this.entityCount = Math.max(0, entityCount);
+    this.kinematicCount = Math.max(0, kinematicCount);
+    this.capacity = Math.max(1, capacity);
+
+    this.ticks = new Int32Array(this.capacity);
+    this.simTimes = new Float32Array(this.capacity);
+    this.entityData = new Float32Array(this.capacity * this.entityCount * SCRUB_ENTITY_STRIDE);
+    this.spinnerAngles = new Float32Array(this.capacity * this.kinematicCount);
+    this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
+    this.lavaY = new Float32Array(this.capacity);
+    this.lavaStage = new Uint8Array(this.capacity);
+    this.aliveCounts = new Uint16Array(this.capacity);
+    this.infectedCounts = new Uint16Array(this.capacity);
+    this.top3Ids = new Int32Array(this.capacity * 3);
+    this.bannerIndices = new Int16Array(this.capacity);
+  }
+
+  get frameCount(): number {
+    return this.count;
+  }
+
+  get isFull(): boolean {
+    return this.count >= this.capacity;
+  }
+
+  captureFrame(view: SimulationView): void {
+    if (this.count >= this.capacity) {
+      throw new Error('ScrubChunkBuilder: capacity exceeded before flush()');
+    }
+    const f = this.count;
+    this.ticks[f] = view.tick;
+    this.simTimes[f] = view.simTime;
+
+    const ents = view.entities;
+    const nEnt = Math.min(this.entityCount, ents.length);
+    const eBase = f * this.entityCount * SCRUB_ENTITY_STRIDE;
+    for (let i = 0; i < nEnt; i++) {
+      const e = ents[i] as EntityRecord;
+      const off = eBase + i * SCRUB_ENTITY_STRIDE;
+      this.entityData[off] = e.x;
+      this.entityData[off + 1] = e.y;
+      this.entityData[off + 2] = e.angle;
+      this.entityData[off + 3] = e.radius;
+      const flags =
+        (e.alive ? SCRUB_FLAG_ALIVE : 0) |
+        (e.infected ? SCRUB_FLAG_INFECTED : 0) |
+        (e.isPanicking ? SCRUB_FLAG_PANIC : 0);
+      this.entityData[off + 4] = flags;
+    }
+
+    const kins = view.arena.kinematics;
+    const nKin = Math.min(this.kinematicCount, kins.length);
+    const kBase = f * this.kinematicCount;
+    for (let i = 0; i < nKin; i++) {
+      const k = kins[i] as KinematicObstacle;
+      this.spinnerAngles[kBase + i] = k.angle;
+    }
+
+    const h = view.hazards;
+    const gBase = f * SCRUB_GATE_STRIDE;
+    const gate = h.suddenDeathGate;
+    if (gate && gate.active) {
+      this.gateData[gBase] = 1;
+      this.gateData[gBase + 1] = gate.progress;
+      this.gateData[gBase + 2] = gate.leftWall.x;
+      this.gateData[gBase + 3] = gate.leftWall.y;
+      this.gateData[gBase + 4] = gate.leftWall.width;
+      this.gateData[gBase + 5] = gate.leftWall.height;
+      this.gateData[gBase + 6] = gate.rightWall.x;
+      this.gateData[gBase + 7] = gate.rightWall.y;
+      this.gateData[gBase + 8] = gate.rightWall.width;
+      this.gateData[gBase + 9] = gate.rightWall.height;
+    } else {
+      this.gateData[gBase] = 0;
+      this.gateData[gBase + 1] = 0;
+    }
+
+    this.lavaY[f] = h.lavaActive && h.lavaY !== null ? h.lavaY : Number.NaN;
+    this.lavaStage[f] = h.lavaStage;
+    this.aliveCounts[f] = view.aliveCount;
+    this.infectedCounts[f] = view.infectedCount;
+
+    const ranking = view.getRanking();
+    const tBase = f * 3;
+    this.top3Ids[tBase] = ranking[0] ?? -1;
+    this.top3Ids[tBase + 1] = ranking[1] ?? -1;
+    this.top3Ids[tBase + 2] = ranking[2] ?? -1;
+
+    const banner = h.bannerText;
+    if (banner !== null && banner.length > 0) {
+      let bIdx = this.bannerMap.get(banner);
+      if (bIdx === undefined) {
+        bIdx = this.bannerTable.length;
+        this.bannerTable.push(banner);
+        this.bannerMap.set(banner, bIdx);
+      }
+      this.bannerIndices[f] = bIdx;
+    } else {
+      this.bannerIndices[f] = -1;
+    }
+
+    this.count += 1;
+  }
+
+  /**
+   * Emits a tightly-sized chunk ready for zero-copy transfer and resets internal buffers.
+   * Returns `null` if no frames have been captured since the last flush.
+   */
+  flush(): ScrubCacheChunk | null {
+    const n = this.count;
+    if (n === 0) return null;
+
+    const exact = n === this.capacity;
+    const chunk: ScrubCacheChunk = {
+      frameCount: n,
+      entityCount: this.entityCount,
+      kinematicCount: this.kinematicCount,
+      ticks: exact ? this.ticks : this.ticks.slice(0, n),
+      simTimes: exact ? this.simTimes : this.simTimes.slice(0, n),
+      entityData: exact
+        ? this.entityData
+        : this.entityData.slice(0, n * this.entityCount * SCRUB_ENTITY_STRIDE),
+      spinnerAngles: exact
+        ? this.spinnerAngles
+        : this.spinnerAngles.slice(0, n * this.kinematicCount),
+      gateData: exact ? this.gateData : this.gateData.slice(0, n * SCRUB_GATE_STRIDE),
+      lavaY: exact ? this.lavaY : this.lavaY.slice(0, n),
+      lavaStage: exact ? this.lavaStage : this.lavaStage.slice(0, n),
+      aliveCounts: exact ? this.aliveCounts : this.aliveCounts.slice(0, n),
+      infectedCounts: exact ? this.infectedCounts : this.infectedCounts.slice(0, n),
+      top3Ids: exact ? this.top3Ids : this.top3Ids.slice(0, n * 3),
+      bannerIndices: exact ? this.bannerIndices : this.bannerIndices.slice(0, n),
+      bannerTable: this.bannerTable,
+    };
+
+    // Allocate fresh backing buffers so transferred buffers are never touched again.
+    this.count = 0;
+    this.ticks = new Int32Array(this.capacity);
+    this.simTimes = new Float32Array(this.capacity);
+    this.entityData = new Float32Array(this.capacity * this.entityCount * SCRUB_ENTITY_STRIDE);
+    this.spinnerAngles = new Float32Array(this.capacity * this.kinematicCount);
+    this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
+    this.lavaY = new Float32Array(this.capacity);
+    this.lavaStage = new Uint8Array(this.capacity);
+    this.aliveCounts = new Uint16Array(this.capacity);
+    this.infectedCounts = new Uint16Array(this.capacity);
+    this.top3Ids = new Int32Array(this.capacity * 3);
+    this.bannerIndices = new Int16Array(this.capacity);
+    this.bannerTable = [];
+    this.bannerMap = new Map<string, number>();
+
+    return chunk;
+  }
+}
+
+function lerpAngleShortest(a0: number, a1: number, t: number): number {
+  const twoPi = Math.PI * 2;
+  let diff = (a1 - a0 + Math.PI) % twoPi;
+  if (diff < 0) diff += twoPi;
+  diff -= Math.PI;
+  return a0 + diff * t;
+}
+
+/**
+ * Segmented, zero-copy visual scrub cache.
+ * Supports streaming chunks from the background worker and O(log N) binary-search
+ * materialization into a `SimulationView` compatible with `PixiRenderer` and `AutoDirectorCamera`.
+ */
+export class ScrubCache {
+  readonly seed: number;
+  readonly entityCount: number;
+  readonly kinematicCount: number;
+  readonly survivalRanking: boolean;
+
+  private readonly chunks: ScrubCacheChunk[] = [];
+  private readonly chunkStartIndex: number[] = [];
+  private totalFrames = 0;
+  private maxBufferedSec = 0;
+  private finalDurationSec: number | null = null;
+  private winnerRecord: WinnerRecord | null = null;
+  private complete = false;
+  private totalBytes = 0;
+
+  constructor(init: ScrubCacheInit) {
+    this.seed = init.seed >>> 0;
+    this.entityCount = Math.max(0, init.entityCount);
+    this.kinematicCount = Math.max(0, init.kinematicCount);
+    this.survivalRanking = init.survivalRanking;
+  }
+
+  get frameCount(): number {
+    return this.totalFrames;
+  }
+
+  get bufferedSec(): number {
+    return this.maxBufferedSec;
+  }
+
+  get actualDurationSec(): number | null {
+    return this.finalDurationSec;
+  }
+
+  get isComplete(): boolean {
+    return this.complete;
+  }
+
+  get winner(): WinnerRecord | null {
+    return this.winnerRecord;
+  }
+
+  get estimatedBytes(): number {
+    return this.totalBytes;
+  }
+
+  appendChunk(chunk: ScrubCacheChunk): void {
+    if (chunk.frameCount <= 0) return;
+    this.chunkStartIndex.push(this.totalFrames);
+    this.chunks.push(chunk);
+    this.totalFrames += chunk.frameCount;
+
+    const lastTime = chunk.simTimes[chunk.frameCount - 1] ?? this.maxBufferedSec;
+    if (lastTime > this.maxBufferedSec) {
+      this.maxBufferedSec = lastTime;
+    }
+
+    this.totalBytes +=
+      chunk.ticks.byteLength +
+      chunk.simTimes.byteLength +
+      chunk.entityData.byteLength +
+      chunk.spinnerAngles.byteLength +
+      chunk.gateData.byteLength +
+      chunk.lavaY.byteLength +
+      chunk.lavaStage.byteLength +
+      chunk.aliveCounts.byteLength +
+      chunk.infectedCounts.byteLength +
+      chunk.top3Ids.byteLength +
+      chunk.bannerIndices.byteLength;
+  }
+
+  markComplete(actualDurationSec: number, winner: WinnerRecord | null): void {
+    this.complete = true;
+    this.finalDurationSec = Math.max(0, actualDurationSec);
+    this.winnerRecord = winner;
+    if (this.finalDurationSec > this.maxBufferedSec) {
+      this.maxBufferedSec = this.finalDurationSec;
+    }
+  }
+
+  /** Pre-allocates reusable `SimulationView` scratch structures once per scene reset. */
+  createScratch(
+    arena: Arena,
+    entityMeta: readonly ScrubEntityMeta[],
+    baseTimelineEvents: readonly TimelineEvent[],
+  ): ScrubViewScratch {
+    const entities: EntityRecord[] = new Array<EntityRecord>(entityMeta.length);
+    for (let i = 0; i < entityMeta.length; i++) {
+      const m = entityMeta[i] as ScrubEntityMeta;
+      entities[i] = {
+        id: m.id,
+        name: m.name,
+        colorHex: m.colorHex,
+        bodyHandle: -1,
+        colliderHandle: -1,
+        appendageBodyHandles: [],
+        appendageJointHandles: [],
+        appendageParts: [],
+        hasWings: m.hasWings,
+        wingOffsetTicks: m.wingOffsetTicks,
+        phaseOffset: m.phaseOffset,
+        alive: true,
+        infected: false,
+        isPanicking: false,
+        radius: 0.3,
+        lastGrowthTick: -1,
+        idleTicks: 0,
+        eliminatedAtTick: null,
+        eliminatedBy: null,
+        prevX: 0,
+        prevY: 0,
+        prevAngle: 0,
+        x: 0,
+        y: 0,
+        angle: 0,
+        vx: 0,
+        vy: 0,
+        speed: 0,
+        progressScore: 0,
+      };
+    }
+
+    const kinematics: KinematicObstacle[] = arena.kinematics.map((k) => ({
+      ...k,
+      angle: k.angle,
+    }));
+
+    const clonedArena: Arena = {
+      presetId: arena.presetId,
+      label: arena.label,
+      bounds: arena.bounds,
+      spawn: arena.spawn,
+      gateZoneY: arena.gateZoneY,
+      statics: arena.statics,
+      kinematics,
+      preStep: () => {
+        // Read-only visual preview arena
+      },
+    };
+
+    const ranking: number[] = [];
+    const seenTop = new Uint8Array(Math.max(1, entityMeta.length));
+    const timelineEvents: TimelineEvent[] = baseTimelineEvents.map((e) => ({ ...e }));
+
+    const view: MutableScrubView = {
+      entities,
+      arena: clonedArena,
+      tick: 0,
+      simTime: 0,
+      seed: this.seed,
+      aliveCount: entityMeta.length,
+      infectedCount: 0,
+      hazards: {
+        lavaActive: false,
+        lavaY: null,
+        lavaStage: 0,
+        bannerText: null,
+        suddenDeathGate: null,
+      },
+      winner: null,
+      timelineEvents,
+      getRanking: () => ranking,
+    };
+
+    return {
+      entities,
+      kinematics,
+      arena: clonedArena,
+      ranking,
+      seenTop,
+      timelineEvents,
+      baseTimelineEvents: baseTimelineEvents.map((e) => ({ ...e })),
+      view,
+    };
+  }
+
+  /**
+   * Materializes a `SimulationView` at `timeSec` with lightweight linear interpolation between
+   * adjacent cached frames, exact `progressScore` ranking parity for `AutoDirectorCamera`,
+   * and zero per-frame object churn when reusing `scratch`.
+   */
+  materializeSimulationView(timeSec: number, scratch: ScrubViewScratch): SimulationView | null {
+    if (this.totalFrames === 0) return null;
+
+    const clampedTime = clamp(timeSec, 0, this.maxBufferedSec);
+    const { idx0, idx1, u } = this.findBracketingFrames(clampedTime);
+    const c0 = this.resolveCursor(idx0);
+    const c1 = this.resolveCursor(idx1);
+    const useRightDiscrete = u >= 0.5;
+    const discrete = useRightDiscrete ? c1 : c0;
+
+    // Velocity estimation pair (when idx0 === idx1 and idx0 > 0, use [idx0-1, idx0] so eyes/speed stay live)
+    const velA = idx0 === idx1 && idx0 > 0 ? this.resolveCursor(idx0 - 1) : c0;
+    const velB = c1;
+    const velT0 = velA.chunk.simTimes[velA.localIdx] ?? 0;
+    const velT1 = velB.chunk.simTimes[velB.localIdx] ?? velT0;
+    const velDt = velT1 - velT0;
+    const invVelDt = velDt > 1e-5 ? 1 / velDt : 0;
+
+    const t0 = c0.chunk.simTimes[c0.localIdx] ?? 0;
+    const t1 = c1.chunk.simTimes[c1.localIdx] ?? t0;
+    const interpTime = idx0 === idx1 ? t0 : t0 + (t1 - t0) * u;
+    const interpTick = Math.round(interpTime / FIXED_DT);
+
+    // 1. Entities: interpolate position/angle/radius when alive in both frames; compute progressScore
+    const ents = scratch.entities;
+    const nEnt = Math.min(this.entityCount, ents.length);
+    const floorY = scratch.arena.bounds.maxY;
+    const survivalRanking = this.survivalRanking;
+
+    const e0Base = c0.localIdx * c0.chunk.entityCount * SCRUB_ENTITY_STRIDE;
+    const e1Base = c1.localIdx * c1.chunk.entityCount * SCRUB_ENTITY_STRIDE;
+    const vABase = velA.localIdx * velA.chunk.entityCount * SCRUB_ENTITY_STRIDE;
+    const vBBase = velB.localIdx * velB.chunk.entityCount * SCRUB_ENTITY_STRIDE;
+    const d0 = c0.chunk.entityData;
+    const d1 = c1.chunk.entityData;
+    const dvA = velA.chunk.entityData;
+    const dvB = velB.chunk.entityData;
+
+    for (let i = 0; i < nEnt; i++) {
+      const e = ents[i] as EntityRecord;
+      const off0 = e0Base + i * SCRUB_ENTITY_STRIDE;
+      const off1 = e1Base + i * SCRUB_ENTITY_STRIDE;
+      const f0 = Math.round(d0[off0 + 4] ?? 0);
+      const f1 = Math.round(d1[off1 + 4] ?? 0);
+      const alive0 = (f0 & SCRUB_FLAG_ALIVE) !== 0;
+      const alive1 = (f1 & SCRUB_FLAG_ALIVE) !== 0;
+      const discFlags = useRightDiscrete ? f1 : f0;
+      const alive = (discFlags & SCRUB_FLAG_ALIVE) !== 0;
+
+      e.alive = alive;
+      e.infected = (discFlags & SCRUB_FLAG_INFECTED) !== 0;
+      e.isPanicking = (discFlags & SCRUB_FLAG_PANIC) !== 0;
+
+      if (!alive) {
+        e.vx = 0;
+        e.vy = 0;
+        e.speed = 0;
+        continue;
+      }
+
+      let x: number;
+      let y: number;
+      let rot: number;
+      let radius: number;
+
+      if (alive0 && alive1 && idx0 !== idx1) {
+        const x0 = d0[off0] ?? 0;
+        const y0 = d0[off0 + 1] ?? 0;
+        const r0 = d0[off0 + 2] ?? 0;
+        const rad0 = d0[off0 + 3] ?? 0.3;
+        const x1 = d1[off1] ?? x0;
+        const y1 = d1[off1 + 1] ?? y0;
+        const r1 = d1[off1 + 2] ?? r0;
+        const rad1 = d1[off1 + 3] ?? rad0;
+        x = x0 + (x1 - x0) * u;
+        y = y0 + (y1 - y0) * u;
+        rot = lerpAngleShortest(r0, r1, u);
+        radius = rad0 + (rad1 - rad0) * u;
+      } else {
+        const src = useRightDiscrete ? d1 : d0;
+        const off = useRightDiscrete ? off1 : off0;
+        x = src[off] ?? 0;
+        y = src[off + 1] ?? 0;
+        rot = src[off + 2] ?? 0;
+        radius = src[off + 3] ?? 0.3;
+      }
+
+      // Derive velocity from bracketing frames when alive in both endpoints
+      let vx = 0;
+      let vy = 0;
+      if (invVelDt > 0) {
+        const oA = vABase + i * SCRUB_ENTITY_STRIDE;
+        const oB = vBBase + i * SCRUB_ENTITY_STRIDE;
+        const aAlive = (Math.round(dvA[oA + 4] ?? 0) & SCRUB_FLAG_ALIVE) !== 0;
+        const bAlive = (Math.round(dvB[oB + 4] ?? 0) & SCRUB_FLAG_ALIVE) !== 0;
+        if (aAlive && bAlive) {
+          vx = ((dvB[oB] ?? x) - (dvA[oA] ?? x)) * invVelDt;
+          vy = ((dvB[oB + 1] ?? y) - (dvA[oA + 1] ?? y)) * invVelDt;
+        }
+      }
+
+      e.prevX = x;
+      e.prevY = y;
+      e.prevAngle = rot;
+      e.x = x;
+      e.y = y;
+      e.angle = rot;
+      e.radius = radius;
+      e.vx = vx;
+      e.vy = vy;
+      e.speed = Math.hypot(vx, vy);
+      // Guardrail #3: exact EntityManager progressScore formula for AutoDirectorCamera parity
+      e.progressScore = survivalRanking ? floorY - y : y;
+    }
+
+    // 2. Kinematic obstacle angles (monotonically spinning gears)
+    const kins = scratch.kinematics;
+    const nKin = Math.min(this.kinematicCount, kins.length);
+    const k0Base = c0.localIdx * c0.chunk.kinematicCount;
+    const k1Base = c1.localIdx * c1.chunk.kinematicCount;
+    for (let i = 0; i < nKin; i++) {
+      const k = kins[i] as KinematicObstacle;
+      const a0 = c0.chunk.spinnerAngles[k0Base + i] ?? 0;
+      const a1 = c1.chunk.spinnerAngles[k1Base + i] ?? a0;
+      k.angle = idx0 === idx1 ? a0 : a0 + (a1 - a0) * u;
+    }
+
+    // 3. Hazard state (Rising Lava + Sudden Death Gate)
+    const ly0 = c0.chunk.lavaY[c0.localIdx] ?? Number.NaN;
+    const ly1 = c1.chunk.lavaY[c1.localIdx] ?? Number.NaN;
+    const lava0 = Number.isFinite(ly0);
+    const lava1 = Number.isFinite(ly1);
+    let lavaActive = false;
+    let lavaY: number | null = null;
+    if (lava0 && lava1) {
+      lavaActive = true;
+      lavaY = idx0 === idx1 ? ly0 : ly0 + (ly1 - ly0) * u;
+    } else if (useRightDiscrete ? lava1 : lava0) {
+      lavaActive = true;
+      lavaY = useRightDiscrete ? ly1 : ly0;
+    }
+    const lavaStage = discrete.chunk.lavaStage[discrete.localIdx] ?? 0;
+
+    const g0Base = c0.localIdx * SCRUB_GATE_STRIDE;
+    const g1Base = c1.localIdx * SCRUB_GATE_STRIDE;
+    const g0Active = (c0.chunk.gateData[g0Base] ?? 0) > 0.5;
+    const g1Active = (c1.chunk.gateData[g1Base] ?? 0) > 0.5;
+    let suddenDeathGate: SuddenDeathGateRenderState | null = null;
+    if (g0Active && g1Active && idx0 !== idx1) {
+      const gd0 = c0.chunk.gateData;
+      const gd1 = c1.chunk.gateData;
+      const lerpG = (k: number): number => {
+        const a = gd0[g0Base + k] ?? 0;
+        const b = gd1[g1Base + k] ?? a;
+        return a + (b - a) * u;
+      };
+      suddenDeathGate = {
+        active: true,
+        progress: lerpG(1),
+        leftWall: { x: lerpG(2), y: lerpG(3), width: lerpG(4), height: lerpG(5) },
+        rightWall: { x: lerpG(6), y: lerpG(7), width: lerpG(8), height: lerpG(9) },
+      };
+    } else if (useRightDiscrete ? g1Active : g0Active) {
+      const gd = useRightDiscrete ? c1.chunk.gateData : c0.chunk.gateData;
+      const gb = useRightDiscrete ? g1Base : g0Base;
+      suddenDeathGate = {
+        active: true,
+        progress: gd[gb + 1] ?? 0,
+        leftWall: {
+          x: gd[gb + 2] ?? 0,
+          y: gd[gb + 3] ?? 0,
+          width: gd[gb + 4] ?? 0,
+          height: gd[gb + 5] ?? 0,
+        },
+        rightWall: {
+          x: gd[gb + 6] ?? 0,
+          y: gd[gb + 7] ?? 0,
+          width: gd[gb + 8] ?? 0,
+          height: gd[gb + 9] ?? 0,
+        },
+      };
+    }
+
+    const bannerIdx = discrete.chunk.bannerIndices[discrete.localIdx] ?? -1;
+    const bannerText =
+      bannerIdx >= 0 ? (discrete.chunk.bannerTable[bannerIdx] ?? null) : null;
+
+    // 4. Ranking: preserve cached Top 3 first, then sort remaining alive entities by progressScore
+    //    (Guardrail #3: exact AutoDirectorCamera cluster & showdown framing parity)
+    const ranking = scratch.ranking;
+    ranking.length = 0;
+    const seen = scratch.seenTop;
+    seen.fill(0);
+
+    const topBase = discrete.localIdx * 3;
+    for (let k = 0; k < 3; k++) {
+      const id = discrete.chunk.top3Ids[topBase + k] ?? -1;
+      if (id >= 0 && id < nEnt && seen[id] === 0 && ents[id]?.alive) {
+        seen[id] = 1;
+        ranking.push(id);
+      }
+    }
+    const tailStart = ranking.length;
+    for (let i = 0; i < nEnt; i++) {
+      if (seen[i] === 0 && ents[i]?.alive) {
+        ranking.push(i);
+      }
+    }
+    if (ranking.length - tailStart > 1) {
+      // Insertion/timsort tail in-place by progressScore desc, ties by ascending id
+      const tail = ranking.slice(tailStart);
+      tail.sort((a, b) => {
+        const ea = ents[a] as EntityRecord;
+        const eb = ents[b] as EntityRecord;
+        return eb.progressScore - ea.progressScore || a - b;
+      });
+      for (let i = 0; i < tail.length; i++) {
+        ranking[tailStart + i] = tail[i] as number;
+      }
+    }
+
+    // 5. Timeline events triggered flags
+    for (let i = 0; i < scratch.timelineEvents.length; i++) {
+      const ev = scratch.timelineEvents[i] as TimelineEvent;
+      ev.triggered = ev.timeSec <= interpTime + 1e-6;
+    }
+
+    // 6. Winner & HUD scalar state
+    const winner =
+      this.winnerRecord !== null && clampedTime >= this.winnerRecord.timeSec - 1e-4
+        ? this.winnerRecord
+        : null;
+
+    const view = scratch.view;
+    view.tick = interpTick;
+    view.simTime = interpTime;
+    view.seed = this.seed;
+    view.aliveCount = discrete.chunk.aliveCounts[discrete.localIdx] ?? ranking.length;
+    view.infectedCount = discrete.chunk.infectedCounts[discrete.localIdx] ?? 0;
+    view.hazards = {
+      lavaActive,
+      lavaY,
+      lavaStage,
+      bannerText,
+      suddenDeathGate,
+    };
+    view.winner = winner;
+
+    return view;
+  }
+
+  private getFrameTimeAt(globalIdx: number): number {
+    const c = this.resolveCursor(globalIdx);
+    return c.chunk.simTimes[c.localIdx] ?? 0;
+  }
+
+  private resolveCursor(globalIdx: number): FrameCursor {
+    const clamped = clamp(globalIdx, 0, this.totalFrames - 1);
+    let lo = 0;
+    let hi = this.chunks.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const start = this.chunkStartIndex[mid] ?? 0;
+      if (start <= clamped) lo = mid;
+      else hi = mid - 1;
+    }
+    const chunk = this.chunks[lo] as ScrubCacheChunk;
+    const localIdx = clamped - (this.chunkStartIndex[lo] ?? 0);
+    return { chunk, localIdx };
+  }
+
+  private findBracketingFrames(timeSec: number): { idx0: number; idx1: number; u: number } {
+    const last = this.totalFrames - 1;
+    if (last <= 0) return { idx0: 0, idx1: 0, u: 0 };
+
+    const firstT = this.getFrameTimeAt(0);
+    if (timeSec <= firstT) return { idx0: 0, idx1: 0, u: 0 };
+
+    const lastT = this.getFrameTimeAt(last);
+    if (timeSec >= lastT) return { idx0: last, idx1: last, u: 0 };
+
+    // Binary search largest idx0 where time[idx0] <= timeSec
+    let lo = 0;
+    let hi = last;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.getFrameTimeAt(mid) <= timeSec) lo = mid;
+      else hi = mid - 1;
+    }
+    const idx0 = lo;
+    const idx1 = Math.min(last, idx0 + 1);
+    const t0 = this.getFrameTimeAt(idx0);
+    const t1 = this.getFrameTimeAt(idx1);
+    const span = t1 - t0;
+    if (span <= 1e-6) return { idx0, idx1: idx0, u: 0 };
+    return { idx0, idx1, u: clamp((timeSec - t0) / span, 0, 1) };
+  }
+}

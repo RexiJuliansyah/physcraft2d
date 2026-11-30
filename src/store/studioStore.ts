@@ -145,6 +145,13 @@ export interface StudioState {
   isHuntingSeeds: boolean;
   seedHuntProgress: SeedHuntProgressSnapshot | null;
 
+  // ---- Video-Player Timeline Scrub & Pre-Bake Slice (strictly out of SimConfig) ----
+  timelineBufferedSec: number;
+  timelineActualDurationSec: number | null;
+  isScrubbing: boolean;
+  scrubTimeSec: number | null;
+  isSeeking: boolean;
+
   // ---- Telemetry Slice (updated at <= 10 Hz by StudioController) ----
   telemetry: TelemetrySnapshot;
   perfSamples: number[];
@@ -203,6 +210,11 @@ export interface StudioState {
   setIsHuntingSeeds: (hunting: boolean) => void;
   setSeedHuntProgress: (progress: SeedHuntProgressSnapshot | null) => void;
 
+  // ---- Timeline Pre-Bake & Scrub Actions ----
+  setTimelinePrebakeState: (bufferedSec: number, actualDurationSec: number | null) => void;
+  setScrubState: (isScrubbing: boolean, scrubTimeSec: number | null) => void;
+  setIsSeeking: (isSeeking: boolean) => void;
+
   // ---- Export / Import & Controller Bridge Actions ----
   getExportBundle: () => StudioExportBundle;
   applyImportedBundle: (bundle: StudioExportBundle) => void;
@@ -257,6 +269,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   seedHunterModalOpen: false,
   isHuntingSeeds: false,
   seedHuntProgress: null,
+
+  timelineBufferedSec: 0,
+  timelineActualDurationSec: null,
+  isScrubbing: false,
+  scrubTimeSec: null,
+  isSeeking: false,
 
   telemetry: {
     ...INITIAL_TELEMETRY,
@@ -604,6 +622,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setSeedHuntProgress: (seedHuntProgress) => {
     set({ seedHuntProgress });
+  },
+
+  setTimelinePrebakeState: (timelineBufferedSec, timelineActualDurationSec) => {
+    set({ timelineBufferedSec, timelineActualDurationSec });
+  },
+
+  setScrubState: (isScrubbing, scrubTimeSec) => {
+    set({ isScrubbing, scrubTimeSec });
+  },
+
+  setIsSeeking: (isSeeking) => {
+    set({ isSeeking });
   },
 
   getExportBundle: () => {

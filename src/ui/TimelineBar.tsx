@@ -1,6 +1,12 @@
+import { useEffect, useRef, useState } from 'react';
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   Crosshair,
   FastForward,
+  Loader2,
   Pause,
   Play,
   Plus,
@@ -14,6 +20,7 @@ import { CAMERA_LIMITS, clamp } from '../engine/constants';
 import { useStudioStore } from '../store/studioStore';
 import { PerfSparkline } from './PerfSparkline';
 import type {
+  CameraKeyframe,
   CameraKeyframeTransition,
   CameraMode,
   SpeedMultiplier,
@@ -28,29 +35,60 @@ const TRANSITIONS: readonly { readonly key: CameraKeyframeTransition; readonly l
   { key: 'cut', label: 'Cut' },
 ];
 
+const KF_DRAG_THRESHOLD_PX = 4;
+
 function formatMarkerTime(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
+  const safe = Math.max(0, sec);
+  const m = Math.floor(safe / 60);
+  const s = Math.floor(safe % 60);
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function formatPreciseTime(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = sec - m * 60;
+  const safe = Math.max(0, sec);
+  const m = Math.floor(safe / 60);
+  const s = safe - m * 60;
   return `${String(m).padStart(2, '0')}:${s.toFixed(1).padStart(4, '0')}`;
 }
 
-function markerAccent(category: TimelineEvent['category']): string {
+function parseTimestampInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes(':')) {
+    const parts = trimmed.split(':');
+    if (parts.length !== 2) return null;
+    const mins = Number(parts[0]);
+    const secs = Number(parts[1]);
+    if (!Number.isFinite(mins) || !Number.isFinite(secs) || mins < 0 || secs < 0) return null;
+    return mins * 60 + secs;
+  }
+  const secs = Number(trimmed);
+  if (!Number.isFinite(secs) || secs < 0) return null;
+  return secs;
+}
+
+function tickAccentClass(category: TimelineEvent['category']): string {
   switch (category) {
     case 'spawn':
-      return 'bg-accent-cyan text-cyan-300';
+      return 'bg-accent-cyan';
     case 'hazard':
-      return 'bg-accent-lava text-orange-300';
+      return 'bg-accent-lava';
     case 'gate':
-      return 'bg-accent-crimson text-rose-300';
+      return 'bg-accent-crimson';
     case 'showdown':
-      return 'bg-accent-violet text-purple-300';
+      return 'bg-accent-violet';
   }
+}
+
+interface HoverTrackInfo {
+  readonly pct: number;
+  readonly timeSec: number;
+}
+
+interface KeyframeDragState {
+  readonly id: string;
+  readonly startClientX: number;
+  moved: boolean;
 }
 
 export function TimelineBar() {
@@ -62,6 +100,12 @@ export function TimelineBar() {
   const autoRestart = useStudioStore((s) => s.autoRestartOnWinner);
   const setAutoRestart = useStudioStore((s) => s.setAutoRestartOnWinner);
 
+  const timelineBufferedSec = useStudioStore((s) => s.timelineBufferedSec);
+  const timelineActualDurationSec = useStudioStore((s) => s.timelineActualDurationSec);
+  const isScrubbing = useStudioStore((s) => s.isScrubbing);
+  const scrubTimeSec = useStudioStore((s) => s.scrubTimeSec);
+  const isSeeking = useStudioStore((s) => s.isSeeking);
+
   const cameraKeyframes = useStudioStore((s) => s.cameraKeyframes);
   const isDrawingZoomBox = useStudioStore((s) => s.isDrawingZoomBox);
   const selectedKeyframeId = useStudioStore((s) => s.selectedKeyframeId);
@@ -71,20 +115,219 @@ export function TimelineBar() {
   const clearCameraKeyframes = useStudioStore((s) => s.clearCameraKeyframes);
   const defaultCameraMode = useStudioStore((s) => s.camera.mode);
 
-  // Guardrail #4: dynamically expand track max range to cover long-form camera keyframes (e.g. 90s–180s+)
-  const maxTime = Math.max(
-    140,
-    ...timelineEvents.map((e) => e.timeSec),
-    ...cameraKeyframes.map((k) => k.timeSec),
-  );
-  const progressPct = Math.min(100, (simTime / maxTime) * 100);
+  const trackInnerRef = useRef<HTMLDivElement>(null);
+  const keyframeRailRef = useRef<HTMLDivElement>(null);
+  const jumpInputRef = useRef<HTMLInputElement>(null);
+  const scrubbingPointerIdRef = useRef<number | null>(null);
+  const latestScrubTimeRef = useRef<number>(0);
+  const kfDragRef = useRef<KeyframeDragState | null>(null);
+
+  const [hoverInfo, setHoverInfo] = useState<HoverTrackInfo | null>(null);
+  const [hoveredEventId, setHoveredEventId] = useState<string | null>(null);
+  const [isEditingTime, setIsEditingTime] = useState(false);
+  const [timeDraft, setTimeDraft] = useState('');
+
+  useEffect(() => {
+    if (isEditingTime && jumpInputRef.current) {
+      jumpInputRef.current.focus();
+      jumpInputRef.current.select();
+    }
+  }, [isEditingTime]);
+
+  const displayTime = scrubTimeSec ?? simTime;
+
+  // Lock total duration to seed's actual winner duration once pre-bake finishes, while still
+  // expanding if the user placed a camera keyframe or seeked beyond it.
+  const maxTime =
+    timelineActualDurationSec !== null
+      ? Math.max(
+          1,
+          timelineActualDurationSec,
+          displayTime,
+          ...cameraKeyframes.map((k) => k.timeSec),
+        )
+      : Math.max(
+          140,
+          timelineBufferedSec,
+          displayTime,
+          ...timelineEvents.map((e) => e.timeSec),
+          ...cameraKeyframes.map((k) => k.timeSec),
+        );
+
+  const progressPct = clamp((displayTime / maxTime) * 100, 0, 100);
+  const bufferedPct = clamp((timelineBufferedSec / maxTime) * 100, 0, 100);
+
   const hasNextEvent =
-    runState !== 'winner' && timelineEvents.some((e) => !e.triggered && e.timeSec > simTime + 1e-4);
+    runState !== 'winner' &&
+    timelineEvents.some((e) => !e.triggered && e.timeSec > displayTime + 1e-4);
+
+  const visibleEvents = timelineEvents.filter((ev) => ev.timeSec <= maxTime + 1e-4);
+  const hoveredEvent =
+    hoveredEventId !== null ? (visibleEvents.find((e) => e.id === hoveredEventId) ?? null) : null;
 
   const selectedKf =
     selectedKeyframeId !== null
       ? (cameraKeyframes.find((k) => k.id === selectedKeyframeId) ?? null)
       : null;
+
+  const clientXToTime = (el: HTMLElement | null, clientX: number): { pct: number; timeSec: number } => {
+    if (!el) return { pct: 0, timeSec: 0 };
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return { pct: 0, timeSec: 0 };
+    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
+    const timeSec = Math.round(ratio * maxTime * 100) / 100;
+    return { pct: ratio * 100, timeSec };
+  };
+
+  // ---- Video-Player Track Pointer Handlers ----
+  const handleTrackPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    // Ignore pointer downs originating on event tick buttons (they have their own direct click handler)
+    if ((e.target as HTMLElement).closest('[data-event-tick="true"]')) return;
+    const { timeSec } = clientXToTime(trackInnerRef.current, e.clientX);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    scrubbingPointerIdRef.current = e.pointerId;
+    latestScrubTimeRef.current = timeSec;
+    setHoveredEventId(null);
+    studioController.beginScrub();
+    studioController.scrubToTime(timeSec);
+  };
+
+  const handleTrackPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const info = clientXToTime(trackInnerRef.current, e.clientX);
+    setHoverInfo(info);
+    if (scrubbingPointerIdRef.current === e.pointerId) {
+      latestScrubTimeRef.current = info.timeSec;
+      studioController.scrubToTime(info.timeSec);
+    }
+  };
+
+  const handleTrackPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (scrubbingPointerIdRef.current !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    scrubbingPointerIdRef.current = null;
+    const { timeSec } = clientXToTime(trackInnerRef.current, e.clientX);
+    latestScrubTimeRef.current = timeSec;
+    studioController.commitScrub(timeSec);
+  };
+
+  const handleTrackPointerCancel = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (scrubbingPointerIdRef.current !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    scrubbingPointerIdRef.current = null;
+    studioController.commitScrub(latestScrubTimeRef.current);
+  };
+
+  const handleTrackKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 5 : 1;
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      studioController.seekToTime(clamp(displayTime + step, 0, maxTime));
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      studioController.seekToTime(clamp(displayTime - step, 0, maxTime));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      studioController.seekToTime(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      studioController.seekToTime(maxTime);
+    }
+  };
+
+  // ---- Camera Keyframe Diamond Drag-to-Retime Handlers ----
+  const handleKeyframePointerDown = (
+    e: ReactPointerEvent<HTMLButtonElement>,
+    kf: CameraKeyframe,
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    kfDragRef.current = {
+      id: kf.id,
+      startClientX: e.clientX,
+      moved: false,
+    };
+  };
+
+  const handleKeyframePointerMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = kfDragRef.current;
+    if (!drag) return;
+    if (!drag.moved && Math.abs(e.clientX - drag.startClientX) >= KF_DRAG_THRESHOLD_PX) {
+      drag.moved = true;
+    }
+    if (drag.moved) {
+      const { timeSec } = clientXToTime(keyframeRailRef.current, e.clientX);
+      const rounded = Math.round(timeSec * 10) / 10;
+      updateCameraKeyframe(drag.id, { timeSec: clamp(rounded, 0, maxTime) });
+    }
+  };
+
+  const handleKeyframePointerUp = (
+    e: ReactPointerEvent<HTMLButtonElement>,
+    kf: CameraKeyframe,
+  ) => {
+    const drag = kfDragRef.current;
+    if (!drag || drag.id !== kf.id) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    kfDragRef.current = null;
+    if (!drag.moved) {
+      setSelectedKeyframeId(selectedKeyframeId === kf.id ? null : kf.id);
+    }
+  };
+
+  // ---- Clickable mm:ss Jump Input Handlers ----
+  const openTimeEditor = () => {
+    setTimeDraft(formatMarkerTime(displayTime));
+    setIsEditingTime(true);
+  };
+
+  const commitTimeEditor = () => {
+    const parsed = parseTimestampInput(timeDraft);
+    setIsEditingTime(false);
+    if (parsed !== null) {
+      studioController.seekToTime(clamp(parsed, 0, maxTime));
+    }
+  };
+
+  const handleTimeInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      commitTimeEditor();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setIsEditingTime(false);
+    }
+  };
+
+  // Tooltip shown above the slider track: hovered event tick OR drag/hover timestamp
+  const activeTooltip = hoveredEvent
+    ? {
+        pct: clamp((hoveredEvent.timeSec / maxTime) * 100, 4, 96),
+        text: `${formatMarkerTime(hoveredEvent.timeSec)} • ${hoveredEvent.label}`,
+        isEvent: true,
+      }
+    : isScrubbing
+      ? {
+          pct: clamp(progressPct, 4, 96),
+          text: formatPreciseTime(displayTime),
+          isEvent: false,
+        }
+      : hoverInfo
+        ? {
+            pct: clamp(hoverInfo.pct, 4, 96),
+            text: formatPreciseTime(hoverInfo.timeSec),
+            isEvent: false,
+          }
+        : null;
 
   return (
     <footer className="relative flex h-[116px] shrink-0 items-center gap-3 border-t border-border-subtle bg-bg-panel px-3 py-2">
@@ -303,11 +546,12 @@ export function TimelineBar() {
         </div>
       ) : null}
 
-      {/* Left: Event Timeline + Camera Keyframes + Transport & Speed */}
+      {/* Left: Video-Player Slider + Camera Keyframe Rail + Transport & Speed */}
       <div className="flex h-full min-w-0 flex-1 flex-col justify-between">
-        {/* Top half: Event Timeline Header + Track with Milestones & Camera Keyframe Diamonds */}
-        <div className="space-y-1">
-          <div className="flex items-center justify-between gap-2">
+        {/* Top half: Toolbar + Decluttered Linear Video-Player Slider + Slim Keyframe Sub-Rail */}
+        <div className="space-y-0.5">
+          {/* Header Row */}
+          <div className="flex h-5 items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="font-display text-[11px] font-semibold tracking-wider text-text-secondary uppercase">
                 Event Timeline
@@ -365,92 +609,213 @@ export function TimelineBar() {
               </div>
             </div>
 
-            <span className="font-mono text-[10px] text-text-secondary tabular-nums">
-              {formatMarkerTime(simTime)} / {formatMarkerTime(maxTime)}
-            </span>
+            {/* Right: Sync indicator + Clickable mm:ss / Duration Readout */}
+            <div className="flex items-center gap-2">
+              {isSeeking ? (
+                <span
+                  data-testid="timeline-seeking-badge"
+                  className="flex items-center gap-1 rounded bg-accent-cyan/15 px-1.5 py-px font-mono text-[10px] text-cyan-300"
+                >
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  <span>Syncing</span>
+                </span>
+              ) : null}
+
+              {isEditingTime ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    ref={jumpInputRef}
+                    data-testid="timeline-time-input"
+                    data-jump-input="true"
+                    type="text"
+                    value={timeDraft}
+                    onChange={(e) => {
+                      setTimeDraft(e.target.value);
+                    }}
+                    onKeyDown={handleTimeInputKeyDown}
+                    onBlur={() => {
+                      setIsEditingTime(false);
+                    }}
+                    placeholder="mm:ss"
+                    aria-label="Jump to timestamp (mm:ss)"
+                    className="h-5 w-14 rounded border border-accent-cyan/60 bg-bg-elevated px-1.5 font-mono text-[10px] text-cyan-200 tabular-nums focus:outline-none"
+                  />
+                  <span className="font-mono text-[10px] text-text-muted tabular-nums">
+                    / {formatMarkerTime(maxTime)}
+                  </span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="timeline-time-readout"
+                  onClick={openTimeEditor}
+                  title="Click to type a target timestamp (mm:ss) and press Enter to jump"
+                  className="rounded px-1.5 py-0.5 font-mono text-[10px] text-text-secondary tabular-nums transition-colors hover:bg-bg-elevated hover:text-cyan-300"
+                >
+                  <span className="text-slate-100">{formatMarkerTime(displayTime)}</span>
+                  <span className="text-text-muted"> / {formatMarkerTime(maxTime)}</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="relative h-7 rounded border border-border-subtle bg-bg-header/90 px-2">
-            {/* Base progress track */}
-            <div className="absolute inset-x-2 top-1/2 h-1 -translate-y-1/2 rounded-full bg-bg-elevated">
+          {/* Linear Video-Player Time Slider Track (zero inline event text clutter) */}
+          <div
+            data-testid="timeline-scrubber-track"
+            role="slider"
+            tabIndex={0}
+            aria-label="Simulation timeline scrubber"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(maxTime * 100) / 100}
+            aria-valuenow={Math.round(displayTime * 100) / 100}
+            aria-valuetext={`${formatPreciseTime(displayTime)} of ${formatMarkerTime(maxTime)}`}
+            onPointerDown={handleTrackPointerDown}
+            onPointerMove={handleTrackPointerMove}
+            onPointerUp={handleTrackPointerUp}
+            onPointerCancel={handleTrackPointerCancel}
+            onPointerLeave={() => {
+              setHoverInfo(null);
+              setHoveredEventId(null);
+            }}
+            onKeyDown={handleTrackKeyDown}
+            className="group/track relative flex h-6 cursor-pointer items-center rounded border border-border-subtle bg-bg-header/90 px-2.5 select-none focus:border-border-active focus:outline-none"
+          >
+            {/* Floating Timestamp / Event Tick Tooltip */}
+            {activeTooltip ? (
               <div
-                className="h-full rounded-full bg-accent-cyan/75 transition-[width] duration-100"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
+                data-testid="timeline-hover-tooltip"
+                style={{ left: `${activeTooltip.pct}%` }}
+                className={`pointer-events-none absolute bottom-full z-20 mb-1.5 -translate-x-1/2 rounded border px-1.5 py-0.5 font-mono text-[10px] whitespace-nowrap shadow-lg tabular-nums ${
+                  activeTooltip.isEvent
+                    ? 'border-accent-cyan/50 bg-bg-card/95 text-cyan-200'
+                    : 'border-border-subtle bg-bg-card/95 text-slate-100'
+                }`}
+              >
+                {activeTooltip.text}
+              </div>
+            ) : null}
 
-            {/* Scheduled milestone ticks */}
-            <div className="relative flex h-full items-center justify-between gap-1">
-              {timelineEvents.map((ev) => {
-                const isFuture = !ev.triggered && ev.timeSec > simTime + 1e-4 && runState !== 'winner';
-                const accent = markerAccent(ev.category);
+            {/* Inner Linear Coordinate Rail */}
+            <div ref={trackInnerRef} className="relative h-full w-full">
+              {/* Layer 1: Dark base track */}
+              <div className="absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 overflow-hidden rounded-full bg-slate-800/95">
+                {/* Layer 2: Pre-bake buffered range bar */}
+                <div
+                  data-testid="timeline-buffered-bar"
+                  className="absolute inset-y-0 left-0 rounded-full bg-slate-500/45 transition-[width] duration-150"
+                  style={{ width: `${bufferedPct}%` }}
+                />
+                {/* Layer 3: Cyan elapsed progress fill */}
+                <div
+                  data-testid="timeline-progress-bar"
+                  className="absolute inset-y-0 left-0 rounded-full bg-accent-cyan"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+
+              {/* Minimal Color-Coded Vertical Event Ticks along Top Edge (no inline text) */}
+              {visibleEvents.map((ev) => {
+                const pct = clamp((ev.timeSec / maxTime) * 100, 0, 100);
+                const passed = ev.timeSec <= displayTime + 1e-4;
+                const isHovered = hoveredEventId === ev.id;
                 return (
                   <button
                     key={ev.id}
                     type="button"
-                    disabled={!isFuture}
-                    onClick={() => {
-                      if (isFuture) studioController.fastForwardTo(ev.timeSec);
+                    data-testid="timeline-event-tick"
+                    data-event-tick="true"
+                    data-event-id={ev.id}
+                    style={{ left: `${pct}%` }}
+                    onMouseEnter={() => {
+                      setHoveredEventId(ev.id);
                     }}
-                    title={
-                      isFuture
-                        ? `Fast-forward deterministically to ${formatMarkerTime(ev.timeSec)} ${ev.label}`
-                        : `${formatMarkerTime(ev.timeSec)} ${ev.label} (${ev.triggered ? 'Triggered' : 'Active'})`
-                    }
-                    className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
-                      ev.triggered
-                        ? 'bg-bg-card/90 text-slate-200'
-                        : isFuture
-                          ? 'cursor-pointer bg-bg-header/95 text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
-                          : 'bg-bg-header/95 text-text-muted'
-                    }`}
+                    onMouseLeave={() => {
+                      setHoveredEventId((prev) => (prev === ev.id ? null : prev));
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      studioController.seekToTime(ev.timeSec);
+                    }}
+                    aria-label={`${formatMarkerTime(ev.timeSec)} ${ev.label}`}
+                    className="absolute top-0 z-10 flex h-3.5 w-3 -translate-x-1/2 items-start justify-center pt-0.5 focus:outline-none"
                   >
                     <span
-                      className={`inline-block h-2 w-0.5 rounded-full ${accent.split(' ')[0] ?? 'bg-accent-cyan'} ${
-                        ev.triggered ? 'opacity-100' : 'opacity-45'
+                      className={`block w-[3px] rounded-full transition-all ${tickAccentClass(ev.category)} ${
+                        isHovered
+                          ? 'h-3 scale-x-125 opacity-100'
+                          : passed
+                            ? 'h-2 opacity-95'
+                            : 'h-2 opacity-55 hover:opacity-100'
                       }`}
                     />
-                    <span className="tabular-nums">{formatMarkerTime(ev.timeSec)}</span>
-                    <span className="hidden lg:inline">{ev.label}</span>
+                  </button>
+                );
+              })}
+
+              {/* Layer 4: Crisp Draggable Playhead Thumb */}
+              <div
+                data-testid="timeline-playhead"
+                style={{ left: `${progressPct}%` }}
+                className={`pointer-events-none absolute top-1/2 z-10 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/80 bg-accent-cyan shadow-[0_0_8px_rgba(34,211,238,0.85)] transition-transform ${
+                  isScrubbing
+                    ? 'scale-125 ring-2 ring-cyan-300/60'
+                    : 'group-hover/track:scale-115'
+                }`}
+              />
+            </div>
+          </div>
+
+          {/* Dedicated Slim Camera Keyframe Sub-Rail (aligned 1:1 with slider linear scale) */}
+          <div
+            data-testid="camera-keyframe-rail"
+            className="relative flex h-4 items-center px-2.5"
+          >
+            <div ref={keyframeRailRef} className="relative h-full w-full">
+              <div className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-border-subtle/70" />
+              {cameraKeyframes.length === 0 ? (
+                <span className="pointer-events-none absolute top-1/2 left-0 -translate-y-1/2 font-mono text-[9px] text-text-muted/70">
+                  Camera Keyframes Rail
+                </span>
+              ) : null}
+
+              {cameraKeyframes.map((kf) => {
+                const pct = clamp((kf.timeSec / maxTime) * 100, 0, 100);
+                const isSelected = kf.id === selectedKeyframeId;
+                const isManual = kf.type === 'manual';
+                return (
+                  <button
+                    key={kf.id}
+                    type="button"
+                    data-testid="camera-keyframe-marker"
+                    data-kf-id={kf.id}
+                    data-kf-type={kf.type}
+                    style={{ left: `${pct}%` }}
+                    onPointerDown={(e) => {
+                      handleKeyframePointerDown(e, kf);
+                    }}
+                    onPointerMove={handleKeyframePointerMove}
+                    onPointerUp={(e) => {
+                      handleKeyframePointerUp(e, kf);
+                    }}
+                    aria-label={`Camera keyframe at ${formatPreciseTime(kf.timeSec)} (${isManual ? 'Pinned Area' : 'Auto'}, ${kf.zoomMultiplier.toFixed(2)}x)`}
+                    title={`Camera Keyframe @ ${formatPreciseTime(kf.timeSec)} • ${isManual ? 'Pinned Area' : 'Auto-Director'} • ${kf.zoomMultiplier.toFixed(2)}x (${kf.transition}) — click to edit or drag to retime`}
+                    className="group absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 cursor-grab p-1 active:cursor-grabbing focus:outline-none"
+                  >
+                    <span
+                      className={`block h-2.5 w-2.5 rotate-45 border shadow transition-transform ${
+                        isManual
+                          ? 'border-emerald-200 bg-emerald-400'
+                          : 'border-amber-200 bg-accent-amber'
+                      } ${
+                        isSelected
+                          ? 'scale-125 ring-2 ring-white'
+                          : 'group-hover:scale-125 group-hover:ring-1 group-hover:ring-cyan-200'
+                      }`}
+                    />
                   </button>
                 );
               })}
             </div>
-
-            {/* Camera Keyframe Diamond Markers (◆) along the bottom track edge */}
-            {cameraKeyframes.map((kf) => {
-              const pct = clamp((kf.timeSec / maxTime) * 100, 1.5, 98.5);
-              const isSelected = kf.id === selectedKeyframeId;
-              const isManual = kf.type === 'manual';
-              return (
-                <button
-                  key={kf.id}
-                  type="button"
-                  data-testid="camera-keyframe-marker"
-                  data-kf-id={kf.id}
-                  data-kf-type={kf.type}
-                  style={{ left: `${pct}%` }}
-                  onClick={() => {
-                    setSelectedKeyframeId(isSelected ? null : kf.id);
-                  }}
-                  aria-label={`Camera keyframe at ${formatPreciseTime(kf.timeSec)} (${isManual ? 'Pinned Area' : 'Auto'}, ${kf.zoomMultiplier.toFixed(2)}x)`}
-                  title={`Camera Keyframe @ ${formatPreciseTime(kf.timeSec)} • ${isManual ? 'Pinned Area' : 'Auto-Director'} • ${kf.zoomMultiplier.toFixed(2)}x (${kf.transition})`}
-                  className="group absolute bottom-0 z-10 -translate-x-1/2 translate-y-1/2 p-1 focus:outline-none"
-                >
-                  <span
-                    className={`block h-2.5 w-2.5 rotate-45 border shadow transition-transform ${
-                      isManual
-                        ? 'border-emerald-200 bg-emerald-400'
-                        : 'border-amber-200 bg-accent-amber'
-                    } ${
-                      isSelected
-                        ? 'scale-125 ring-2 ring-white'
-                        : 'group-hover:scale-125 group-hover:ring-1 group-hover:ring-cyan-200'
-                    }`}
-                  />
-                </button>
-              );
-            })}
           </div>
         </div>
 

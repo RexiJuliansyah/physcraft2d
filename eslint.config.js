@@ -10,6 +10,7 @@ const CORE = [
   'src/obstacles/**/*.ts',
   'src/camera/**/*.ts',
   'src/hunter/DramaScorer.ts',
+  'src/timeline/ScrubCache.ts',
 ];
 
 const coreMsg = 'Headless core (engine/rules/obstacles/camera) must not import UI, renderer, or store libraries.';
@@ -184,6 +185,54 @@ export default tseslint.config(
           ],
           patterns: [
             { group: ['**/ui/**', '**/store/**', '**/render/**'], message: 'BatchSeedHunter must not depend on UI/store/render.' },
+          ],
+        },
+      ],
+    },
+  },
+
+  // ---- Timeline Pre-Bake Web Worker (worker globals only, decoupled from UI/renderer/store) ----
+  {
+    files: ['src/timeline/**/*.worker.ts'],
+    languageOptions: { globals: { ...globals.worker } },
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            { name: 'react', message: 'Timeline pre-bake worker must stay framework-agnostic.' },
+            { name: 'pixi.js', message: 'Timeline pre-bake worker must not import PixiJS.' },
+            { name: 'zustand', message: 'Timeline pre-bake worker must not read the store directly.' },
+          ],
+          patterns: [
+            {
+              group: ['**/ui/**', '**/store/**', '**/render/**'],
+              message: 'Timeline pre-bake worker must not depend on UI/store/render.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+
+  // ---- Timeline Pre-Bake Coordinator (browser globals, decoupled from UI/renderer/store) ----
+  {
+    files: ['src/timeline/TimelinePrebaker.ts'],
+    languageOptions: { globals: { ...globals.browser } },
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            { name: 'react', message: 'TimelinePrebaker must stay framework-agnostic.' },
+            { name: 'pixi.js', message: 'TimelinePrebaker must not import PixiJS.' },
+            { name: 'zustand', message: 'TimelinePrebaker must not read the store directly.' },
+          ],
+          patterns: [
+            {
+              group: ['**/ui/**', '**/store/**', '**/render/**'],
+              message: 'TimelinePrebaker must not depend on UI/store/render.',
+            },
           ],
         },
       ],

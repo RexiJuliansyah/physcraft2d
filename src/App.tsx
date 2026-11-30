@@ -18,6 +18,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
 export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Guardrail #5: while the clickable mm:ss jump input is focused, keep all Studio hotkeys
+      // (including Escape, Space, R, .) strictly isolated to the jump input itself.
+      if (e.target instanceof HTMLElement && e.target.dataset['jumpInput'] === 'true') {
+        return;
+      }
+
       const {
         exportModalOpen,
         isExporting,

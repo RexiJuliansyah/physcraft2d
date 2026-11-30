@@ -302,6 +302,35 @@ export class PixiRenderer {
     }
   }
 
+  /** Clears transient visual FX (trails, sparks, splashes, shake, kill-feed/banners) on scrub/handoff. */
+  clearTransientFx(): void {
+    this.shake.reset();
+    this.obstacles.resetFlashes();
+    this.trails.clear();
+    this.sparks.clear();
+    this.hazards.reset();
+    this.hud.reset();
+  }
+
+  /**
+   * Renders a read-only `ScrubCache` `SimulationView` snapshot through the exact same
+   * scene-graph layers without mutating `this.scene` or leaving trail/shake artifacts.
+   */
+  renderPreviewView(previewView: SimulationView): void {
+    if (!this.initialized || this.disposed) return;
+    const camera = this.camera;
+    if (camera) {
+      this.applyCamera();
+      this.backdrop.sync(camera);
+      this.obstacles.sync(previewView, 0);
+      this.creatures.sync(previewView, 1);
+      this.sparks.sync(0);
+      this.hazards.sync(previewView, 1, 0);
+      this.hud.sync(previewView, camera, 1, this.fx, 0, 0);
+    }
+    this.app.renderer.render(this.app.stage);
+  }
+
   /** Synchronous draw (safe to capture `app.canvas` in the same JS turn). */
   renderFrame(alpha: number, dtRenderSec = FIXED_DT, advanceCamera = true): void {
     if (!this.initialized || this.disposed) return;

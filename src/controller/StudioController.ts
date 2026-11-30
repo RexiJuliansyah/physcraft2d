@@ -2,8 +2,10 @@ import { ProceduralAudioEngine } from '../audio/ProceduralAudioEngine';
 import { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
 import {
   CAMERA_LIMITS,
+  FIXED_DT,
   clamp,
   sanitizeBrandingConfig,
+  sanitizeConfig,
 } from '../engine/constants';
 import { SimulationEngine } from '../engine/SimulationEngine';
 import {
@@ -30,10 +32,18 @@ import {
   serializeStudioConfig,
 } from '../store/configSchema';
 import { useStudioStore } from '../store/studioStore';
+import {
+  extractEntityMeta,
+  type ScrubCache,
+  type ScrubViewScratch,
+} from '../timeline/ScrubCache';
+import { TimelinePrebaker } from '../timeline/TimelinePrebaker';
 import type {
   CameraKeyframe,
   ExportProfileId,
   RunState,
+  SimConfig,
+  SimulationView,
   SpeedMultiplier,
   TelemetrySnapshot,
 } from '../engine/types';
@@ -42,6 +52,16 @@ const TELEMETRY_INTERVAL_MS = 100; // 10 Hz cap (AC-5)
 const MAX_SPEED_BUDGET_MS = 12;
 const MAX_SPEED_STEP_CAP = 240;
 const AUTO_RESTART_DELAY_MS = 2000;
+const SEEK_SLICE_BUDGET_MS = 10;
+const SEEK_SLICE_MAX_STEPS = 180;
+const PREBAKE_DEBOUNCE_MS = 250;
+
+interface ActiveSeekState {
+  readonly token: number;
+  readonly targetTick: number;
+  readonly targetTimeSec: number;
+  readonly streamIntermediateFrames: boolean;
+}
 
 interface PerformanceWithMemory extends Performance {
   memory?: {
@@ -81,10 +101,12 @@ class StudioControllerImpl {
   private audio: ProceduralAudioEngine | null = null;
   private readonly camera = new AutoDirectorCamera();
   private readonly ruleRegistry = new RuleRegistry();
+  private readonly prebaker = new TimelinePrebaker();
   private unsubscribeStore: (() => void) | null = null;
   private unsubscribeEngineEvents: (() => void)[] = [];
   private rafId: number | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private prebakeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private exportAbort: AbortController | null = null;
   private huntAbort: AbortController | null = null;
   private pendingSeedLoadAfterHunt: { readonly seed: number; readonly openExport: boolean } | null =
@@ -93,6 +115,15 @@ class StudioControllerImpl {
   private mountGeneration = 0;
   private bgRequestSeq = 0;
   private keyframeSeq = 0;
+
+  // Video-player scrub preview + non-blocking deterministic physics sync state
+  private scrubScratch: ScrubViewScratch | null = null;
+  private scrubScratchCache: ScrubCache | null = null;
+  private scrubPreviewView: SimulationView | null = null;
+  private seekToken = 0;
+  private activeSeek: ActiveSeekState | null = null;
+  private pendingPlayAfterSeek = false;
+  private needsCleanPlayHandoff = false;
 
   private runState: RunState = 'paused';
   private suppressRealtimeFx = false;
@@ -164,52 +195,66 @@ class StudioControllerImpl {
     this.fpsWindowStart = now;
     this.lastTelemetryAt = 0;
     this.pushTelemetryNow(now);
+    this.startPrebakeNow();
 
     this.unsubscribeStore = useStudioStore.subscribe((curr, prev) => {
       if (!this.engine || !this.renderer || this.exportAbort !== null) return;
+      let livePhysicsChanged = false;
       if (curr.simConfig.gravity !== prev.simConfig.gravity) {
         this.engine.setGravity(curr.simConfig.gravity);
+        livePhysicsChanged = true;
       }
       if (curr.simConfig.elasticity !== prev.simConfig.elasticity) {
         this.engine.setElasticity(curr.simConfig.elasticity);
+        livePhysicsChanged = true;
       }
       if (curr.simConfig.rules !== prev.simConfig.rules) {
         this.engine.syncRules(curr.simConfig.rules);
+        livePhysicsChanged = true;
+      }
+      if (livePhysicsChanged && this.huntAbort === null) {
+        this.scheduleDebouncedPrebake();
       }
       if (curr.camera !== prev.camera) {
         this.camera.setConfig(curr.camera);
-        if (this.runState !== 'running') {
+        const activeView = this.getActiveView();
+        if (this.runState !== 'running' && activeView) {
           if (
             curr.camera.mode !== prev.camera.mode ||
             curr.camera.baseZoom !== prev.camera.baseZoom
           ) {
-            this.camera.fit(this.engine, this.renderer.width, this.renderer.height, true);
+            this.camera.fit(activeView, this.renderer.width, this.renderer.height, true);
           }
-          this.renderer.renderFrame(1, 0, false);
+          this.renderActiveView();
         }
       }
       if (curr.cameraKeyframes !== prev.cameraKeyframes) {
         this.camera.setKeyframes(curr.cameraKeyframes);
-        if (this.runState !== 'running') {
-          this.camera.fit(this.engine, this.renderer.width, this.renderer.height, true);
-          this.renderer.renderFrame(1, 0, false);
+        const activeView = this.getActiveView();
+        if (this.runState !== 'running' && activeView) {
+          this.camera.fit(activeView, this.renderer.width, this.renderer.height, true);
+          this.renderActiveView();
         }
       }
       if (curr.aspectRatio !== prev.aspectRatio) {
         this.renderer.setAspect(curr.aspectRatio);
-        this.renderer.renderFrame(1, 0, false);
+        const activeView = this.getActiveView();
+        if (activeView) {
+          this.camera.fit(activeView, this.renderer.width, this.renderer.height, true);
+          this.renderActiveView();
+        }
       }
       if (curr.fx !== prev.fx) {
         this.renderer.setFx({ ...curr.fx });
-        if (this.runState !== 'running') this.renderer.renderFrame(1, 0, false);
+        if (this.runState !== 'running') this.renderActiveView();
       }
       if (curr.bgImage !== prev.bgImage) {
         this.renderer.setBgImageConfig(curr.bgImage);
-        if (this.runState !== 'running') this.renderer.renderFrame(1, 0, false);
+        if (this.runState !== 'running') this.renderActiveView();
       }
       if (curr.branding !== prev.branding) {
         this.renderer.setBranding(curr.branding);
-        if (this.runState !== 'running') this.renderer.renderFrame(1, 0, false);
+        if (this.runState !== 'running') this.renderActiveView();
       }
       if (curr.audio !== prev.audio) {
         this.audio?.setConfig(curr.audio);
@@ -225,6 +270,12 @@ class StudioControllerImpl {
   unmount(): void {
     this.mountGeneration += 1;
     this.bgRequestSeq += 1;
+    this.clearPrebakeDebounce();
+    this.prebaker.dispose();
+    this.cancelActiveSeek(false);
+    this.scrubScratch = null;
+    this.scrubScratchCache = null;
+    this.scrubPreviewView = null;
     if (this.exportAbort) {
       this.exportAbort.abort();
       this.exportAbort = null;
@@ -262,6 +313,24 @@ class StudioControllerImpl {
     if (this.exportAbort !== null) return;
     if (this.runState === 'running' || this.runState === 'winner') return;
     this.audio?.unlock();
+
+    // If a post-scrub chunked seek is still catching up, queue immediate deterministic playback handoff.
+    if (this.activeSeek !== null) {
+      this.pendingPlayAfterSeek = true;
+      return;
+    }
+
+    // Guardrail #5: clear stale trails/sparks when transitioning off scrub preview into live Play
+    if (this.needsCleanPlayHandoff || this.scrubPreviewView !== null) {
+      this.scrubPreviewView = null;
+      this.needsCleanPlayHandoff = false;
+      this.renderer?.clearTransientFx();
+      if (this.engine && this.renderer) {
+        this.camera.fit(this.engine, this.renderer.width, this.renderer.height, true);
+      }
+      useStudioStore.getState().setScrubState(false, null);
+    }
+
     const now = performance.now();
     this.runState = 'running';
     this.lastFrameAtMs = now;
@@ -272,6 +341,7 @@ class StudioControllerImpl {
 
   pause(): void {
     if (this.exportAbort !== null) return;
+    this.pendingPlayAfterSeek = false;
     if (this.runState === 'paused' || this.runState === 'winner') return;
     this.runState = 'paused';
     this.audio?.updateRumble(false, 0, 0, false);
@@ -292,6 +362,19 @@ class StudioControllerImpl {
     if (!this.engine || !this.renderer || this.exportAbort !== null) return;
     if (this.runState === 'winner') return;
     this.pause();
+
+    // Finish any in-flight deterministic scrub sync before stepping +1 tick
+    if (this.activeSeek !== null) {
+      this.finishActiveSeekSynchronously();
+    }
+    if (this.needsCleanPlayHandoff || this.scrubPreviewView !== null) {
+      this.scrubPreviewView = null;
+      this.needsCleanPlayHandoff = false;
+      this.renderer.clearTransientFx();
+      useStudioStore.getState().setScrubState(false, null);
+    }
+    if (this.engine.winner !== null) return;
+
     this.visualStepAccum = 0;
     const t0 = performance.now();
     this.engine.stepFixed();
@@ -302,6 +385,12 @@ class StudioControllerImpl {
 
   reset(autoPlay = false): void {
     if (!this.engine || !this.renderer || this.exportAbort !== null) return;
+    this.cancelActiveSeek(true);
+    this.scrubScratch = null;
+    this.scrubScratchCache = null;
+    this.scrubPreviewView = null;
+    this.needsCleanPlayHandoff = false;
+
     const cfg = useStudioStore.getState().simConfig;
     this.engine.reset(cfg);
     useStudioStore.getState().markApplied(this.engine.config);
@@ -321,6 +410,7 @@ class StudioControllerImpl {
       this.fpsWindowStart = now;
     }
     this.pushTelemetryNow(now);
+    this.startPrebakeNow();
   }
 
   applySeed(seed: number, autoPlay = false): void {
@@ -342,7 +432,12 @@ class StudioControllerImpl {
   /** Deterministic fast-forward to a specific timestamp (bypasses slow-mo & burst SFX). */
   fastForwardTo(targetTimeSec: number): void {
     if (!this.engine || !this.renderer || this.exportAbort !== null) return;
+    if (this.activeSeek !== null) {
+      this.finishActiveSeekSynchronously();
+    }
     if (this.engine.winner !== null || targetTimeSec <= this.engine.simTime) return;
+    this.scrubPreviewView = null;
+    this.needsCleanPlayHandoff = false;
     this.visualStepAccum = 0;
     this.suppressRealtimeFx = true;
     const t0 = performance.now();
@@ -361,7 +456,12 @@ class StudioControllerImpl {
   /** Deterministic fast-forward to the next upcoming timeline event. */
   jumpToNextEvent(): void {
     if (!this.engine || !this.renderer || this.exportAbort !== null) return;
+    if (this.activeSeek !== null) {
+      this.finishActiveSeekSynchronously();
+    }
     if (this.engine.winner !== null) return;
+    this.scrubPreviewView = null;
+    this.needsCleanPlayHandoff = false;
     this.visualStepAccum = 0;
     this.suppressRealtimeFx = true;
     const t0 = performance.now();
@@ -375,6 +475,96 @@ class StudioControllerImpl {
     this.camera.fit(this.engine, this.renderer.width, this.renderer.height, true);
     this.renderer.renderFrame(1, 0, false);
     this.pushTelemetryNow(performance.now());
+  }
+
+  // ---------------------------------------------------------------------------
+  // Video-Player Scrubbing & Non-Blocking Deterministic Physics Sync
+  // ---------------------------------------------------------------------------
+  beginScrub(): void {
+    if (!this.engine || !this.renderer || this.exportAbort !== null || this.huntAbort !== null) {
+      return;
+    }
+    this.cancelActiveSeek(false);
+    this.pendingPlayAfterSeek = false;
+    if (this.runState === 'running' || this.runState === 'winner') {
+      this.runState = 'paused';
+      this.winnerDetectedAtMs = 0;
+      useStudioStore.getState().setRunState('paused');
+    }
+    this.audio?.updateRumble(false, 0, 0, false);
+    this.renderer.clearTransientFx();
+    const activeTime = this.scrubPreviewView?.simTime ?? this.engine.simTime;
+    useStudioStore.getState().setScrubState(true, activeTime);
+  }
+
+  /**
+   * 60 FPS visual preview while dragging the video-player slider.
+   * Renders materialized `ScrubCache` frames immediately with exact `Base Zoom` +
+   * `Camera Keyframe` framing; never mutates the real `SimulationEngine` mid-drag.
+   */
+  scrubToTime(timeSec: number): void {
+    if (!this.engine || !this.renderer || this.exportAbort !== null || this.huntAbort !== null) {
+      return;
+    }
+    const clamped = Math.max(0, timeSec);
+    const store = useStudioStore.getState();
+    store.setScrubState(true, clamped);
+
+    const preview = this.materializeCachedPreview(clamped);
+    if (!preview) return;
+
+    this.scrubPreviewView = preview;
+    this.needsCleanPlayHandoff = true;
+    this.camera.fit(preview, this.renderer.width, this.renderer.height, true);
+    this.renderer.renderPreviewView(preview);
+  }
+
+  /**
+   * Releases the slider at `timeSec`: keeps the scrubbed preview paused on canvas (ready for
+   * immediate `Draw Zoom Box` / `+ Keyframe`) and lazily syncs the real deterministic
+   * `SimulationEngine` to the exact integer tick via non-blocking `rAF` chunks.
+   */
+  commitScrub(timeSec: number): void {
+    if (!this.engine || !this.renderer || this.exportAbort !== null || this.huntAbort !== null) {
+      return;
+    }
+    const store = useStudioStore.getState();
+    const cache = this.prebaker.getCache();
+    const maxWinnerCap = cache?.winner ? cache.winner.timeSec : Number.POSITIVE_INFINITY;
+    const clamped = clamp(timeSec, 0, maxWinnerCap);
+
+    const isCached = cache !== null && cache.frameCount > 0 && clamped <= cache.bufferedSec + 1e-4;
+    if (isCached) {
+      const preview = this.materializeCachedPreview(clamped);
+      if (preview) {
+        this.scrubPreviewView = preview;
+        this.camera.fit(preview, this.renderer.width, this.renderer.height, true);
+        this.renderer.renderPreviewView(preview);
+      }
+      // Guardrail #1: keep cached preview locked on canvas while engine syncs in background
+      store.setScrubState(false, clamped);
+      this.startChunkedSeek(clamped, false);
+    } else {
+      // Uncached fallback: stream progress frames smoothly while deterministic seek catches up
+      this.scrubPreviewView = null;
+      store.setScrubState(false, clamped);
+      this.startChunkedSeek(clamped, true);
+    }
+  }
+
+  /** Direct jump to any timestamp (event ticks, clickable mm:ss input, keyframe popover). */
+  seekToTime(targetTimeSec: number): void {
+    if (!this.engine || !this.renderer || this.exportAbort !== null || this.huntAbort !== null) {
+      return;
+    }
+    this.cancelActiveSeek(false);
+    this.pendingPlayAfterSeek = false;
+    if (this.runState === 'running') {
+      this.pause();
+    }
+    this.audio?.updateRumble(false, 0, 0, false);
+    this.renderer.clearTransientFx();
+    this.commitScrub(targetTimeSec);
   }
 
   // ---------------------------------------------------------------------------
@@ -401,9 +591,10 @@ class StudioControllerImpl {
   }
 
   previewZoomBoxMultiplier(sx0: number, sy0: number, sx1: number, sy1: number): number | null {
-    if (!this.engine || !this.renderer) return null;
+    const activeView = this.getActiveView();
+    if (!activeView || !this.renderer) return null;
     const framed = this.camera.computeBoxFraming(
-      this.engine,
+      activeView,
       sx0,
       sy0,
       sx1,
@@ -415,10 +606,11 @@ class StudioControllerImpl {
   }
 
   commitZoomBoxSelection(sx0: number, sy0: number, sx1: number, sy1: number): CameraKeyframe | null {
-    if (!this.engine || !this.renderer || this.exportAbort !== null) return null;
+    const activeView = this.getActiveView();
+    if (!activeView || !this.renderer || this.exportAbort !== null) return null;
     const store = useStudioStore.getState();
     const framed = this.camera.computeBoxFraming(
-      this.engine,
+      activeView,
       sx0,
       sy0,
       sx1,
@@ -434,7 +626,7 @@ class StudioControllerImpl {
 
     const timeSec = existingTarget
       ? existingTarget.timeSec
-      : Math.round(this.engine.simTime * 100) / 100;
+      : Math.round(activeView.simTime * 100) / 100;
     const candidate: CameraKeyframe = {
       id: existingTarget?.id ?? `kf-${++this.keyframeSeq}-${Math.round(timeSec * 100)}`,
       timeSec,
@@ -451,8 +643,8 @@ class StudioControllerImpl {
     if (saved) {
       store.setSelectedKeyframeId(saved.id);
       this.camera.setKeyframes(useStudioStore.getState().cameraKeyframes);
-      this.camera.snapToTarget(this.engine, this.renderer.width, this.renderer.height);
-      this.renderer.renderFrame(1, 0, false);
+      this.camera.snapToTarget(activeView, this.renderer.width, this.renderer.height);
+      this.renderActiveView();
       this.showToast(
         'ok',
         `${existingTarget ? 'Updated' : 'Pinned'} Zoom Box (${saved.zoomMultiplier.toFixed(2)}x) at ${saved.timeSec.toFixed(2)}s.`,
@@ -462,10 +654,11 @@ class StudioControllerImpl {
   }
 
   addKeyframeAtCurrentPose(): CameraKeyframe | null {
-    if (!this.engine || !this.renderer || this.exportAbort !== null) return null;
+    const activeView = this.getActiveView();
+    if (!activeView || !this.renderer || this.exportAbort !== null) return null;
     const store = useStudioStore.getState();
-    const timeSec = Math.round(this.engine.simTime * 100) / 100;
-    const fitWidth = this.camera.getFitWidthZoom(this.engine, this.renderer.width);
+    const timeSec = Math.round(activeView.simTime * 100) / 100;
+    const fitWidth = this.camera.getFitWidthZoom(activeView, this.renderer.width);
     const zoomMultiplier =
       Math.round(
         clamp(
@@ -490,8 +683,8 @@ class StudioControllerImpl {
       store.setSelectedKeyframeId(saved.id);
       this.camera.setKeyframes(useStudioStore.getState().cameraKeyframes);
       if (this.runState !== 'running') {
-        this.camera.snapToTarget(this.engine, this.renderer.width, this.renderer.height);
-        this.renderer.renderFrame(1, 0, false);
+        this.camera.snapToTarget(activeView, this.renderer.width, this.renderer.height);
+        this.renderActiveView();
       }
       this.showToast(
         'ok',
@@ -520,51 +713,9 @@ class StudioControllerImpl {
     }
   }
 
-  /** Deterministically seeks simulation to `targetTimeSec` (forward or backward via clean reset) and pauses. */
+  /** Deterministically seeks simulation to `targetTimeSec` (forward or backward) and pauses. */
   jumpToKeyframeTime(targetTimeSec: number): void {
-    if (!this.engine || !this.renderer || this.exportAbort !== null) return;
-    const clampedTarget = Math.max(0, targetTimeSec);
-    if (this.runState === 'running') {
-      this.pause();
-    }
-
-    const store = useStudioStore.getState();
-    this.visualStepAccum = 0;
-    this.winnerDetectedAtMs = 0;
-
-    if (clampedTarget < this.engine.simTime - 1e-4 || this.engine.winner !== null) {
-      // Deterministic rewind via clean reset using appliedConfig + optional fast-forward
-      this.engine.reset(store.appliedConfig);
-      this.runState = 'paused';
-      store.setRunState('paused');
-      this.audio?.updateRumble(false, 0, 0, false);
-      this.renderer.setScene(this.engine, this.camera);
-    }
-
-    if (clampedTarget > this.engine.simTime + 1e-4 && this.engine.winner === null) {
-      this.suppressRealtimeFx = true;
-      const t0 = performance.now();
-      try {
-        this.engine.fastForwardTo(clampedTarget);
-      } finally {
-        this.suppressRealtimeFx = false;
-      }
-      this.lastStepMs = performance.now() - t0;
-    } else {
-      this.lastStepMs = 0;
-    }
-
-    if (this.engine.winner !== null) {
-      this.runState = 'winner';
-      store.setRunState('winner');
-    } else {
-      this.runState = 'paused';
-      store.setRunState('paused');
-    }
-
-    this.camera.snapToTarget(this.engine, this.renderer.width, this.renderer.height);
-    this.renderer.renderFrame(1, 0, false);
-    this.pushTelemetryNow(performance.now());
+    this.seekToTime(targetTimeSec);
   }
 
   // ---------------------------------------------------------------------------
@@ -606,7 +757,11 @@ class StudioControllerImpl {
     const liveEngine = this.engine;
     const renderer = this.renderer;
 
-    // 1. Detach live rAF loop & silence live rumble so preview cannot interfere
+    // 1. Terminate pre-bake worker & cancel any active seek, detach live rAF & silence rumble
+    this.clearPrebakeDebounce();
+    this.prebaker.cancel(false);
+    this.cancelActiveSeek(true);
+    this.scrubPreviewView = null;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -689,6 +844,9 @@ class StudioControllerImpl {
         this.fpsWindowStart = this.lastFrameAtMs;
         this.pushTelemetryNow(this.lastFrameAtMs);
         this.rafId = requestAnimationFrame(this.onFrame);
+        if (!this.prebaker.getCache()?.isComplete) {
+          this.startPrebakeNow();
+        }
       }
     }
   }
@@ -762,6 +920,10 @@ class StudioControllerImpl {
     const liveEngine = this.engine;
     const renderer = this.renderer;
 
+    this.clearPrebakeDebounce();
+    this.prebaker.cancel(false);
+    this.cancelActiveSeek(true);
+    this.scrubPreviewView = null;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -833,6 +995,9 @@ class StudioControllerImpl {
           this.runState = prevRunState;
           useStudioStore.getState().setRunState(prevRunState);
           this.pushTelemetryNow(this.lastFrameAtMs);
+          if (!this.prebaker.getCache()?.isComplete) {
+            this.startPrebakeNow();
+          }
         }
         if (this.rafId === null) {
           this.rafId = requestAnimationFrame(this.onFrame);
@@ -1058,7 +1223,8 @@ class StudioControllerImpl {
       engine.events.on('winnerFound', () => {
         if (this.exportAbort !== null) return;
         this.runState = 'winner';
-        this.winnerDetectedAtMs = performance.now();
+        // Avoid triggering Auto-Restart when scrubbing or seeking straight onto the winner frame
+        this.winnerDetectedAtMs = this.suppressRealtimeFx ? 0 : performance.now();
         this.visualStepAccum = 0;
         audio.updateRumble(false, 0, 0, false);
         if (!this.suppressRealtimeFx) {
@@ -1068,6 +1234,289 @@ class StudioControllerImpl {
         useStudioStore.getState().setRunState('winner');
       }),
     ];
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pre-Bake & Seek Internals
+  // ---------------------------------------------------------------------------
+  /**
+   * Guardrail #2: constructs the exact committed `SimConfig` currently active in `SimulationEngine`
+   * (applied structural config + live non-structural physics/rule params; never unapplied `isDirty` fields).
+   */
+  private getCommittedSimConfig(): SimConfig {
+    const store = useStudioStore.getState();
+    const applied = store.appliedConfig;
+    const live = store.simConfig;
+    const liveRulesById = new Map(live.rules.map((r) => [r.id, r]));
+
+    const committedRules = applied.rules.map((ar) => {
+      const lr = liveRulesById.get(ar.id);
+      if (!lr) {
+        // Rule removed in draft (structural) -> live syncConfig disabled it without removing plugin
+        return { id: ar.id, enabled: false, params: { ...ar.params } };
+      }
+      const mergedParams = { ...lr.params };
+      if (ar.id === 'infection' && ar.params['initialInfected'] !== undefined) {
+        mergedParams['initialInfected'] = ar.params['initialInfected'];
+      }
+      return {
+        id: ar.id,
+        enabled: lr.enabled,
+        params: mergedParams,
+      };
+    });
+
+    return sanitizeConfig({
+      ...applied,
+      gravity: live.gravity,
+      elasticity: live.elasticity,
+      appendages: { ...applied.appendages },
+      rules: committedRules,
+    });
+  }
+
+  private clearPrebakeDebounce(): void {
+    if (this.prebakeDebounceTimer !== null) {
+      clearTimeout(this.prebakeDebounceTimer);
+      this.prebakeDebounceTimer = null;
+    }
+  }
+
+  private scheduleDebouncedPrebake(): void {
+    this.clearPrebakeDebounce();
+    this.prebakeDebounceTimer = setTimeout(() => {
+      this.prebakeDebounceTimer = null;
+      if (!this.engine || this.exportAbort !== null || this.huntAbort !== null) return;
+      this.startPrebakeNow();
+    }, PREBAKE_DEBOUNCE_MS);
+  }
+
+  private startPrebakeNow(): void {
+    if (!this.engine || this.exportAbort !== null || this.huntAbort !== null) return;
+    this.clearPrebakeDebounce();
+    this.scrubScratch = null;
+    this.scrubScratchCache = null;
+    const gen = this.mountGeneration;
+    const committed = this.getCommittedSimConfig();
+    useStudioStore.getState().setTimelinePrebakeState(0, null);
+
+    this.prebaker.start(committed, {
+      onProgress: (bufferedSec, actualDurationSec) => {
+        if (gen !== this.mountGeneration) return;
+        useStudioStore.getState().setTimelinePrebakeState(bufferedSec, actualDurationSec);
+      },
+      onComplete: (actualDurationSec) => {
+        if (gen !== this.mountGeneration) return;
+        const bufferedSec = this.prebaker.getCache()?.bufferedSec ?? actualDurationSec;
+        useStudioStore.getState().setTimelinePrebakeState(bufferedSec, actualDurationSec);
+      },
+      onError: () => {
+        // Graceful fallback: scrubbing past buffer still runs deterministic chunked seek
+      },
+    });
+  }
+
+  private getActiveView(): SimulationView | null {
+    return this.scrubPreviewView ?? this.engine;
+  }
+
+  private renderActiveView(): void {
+    if (!this.renderer) return;
+    if (this.scrubPreviewView) {
+      this.renderer.renderPreviewView(this.scrubPreviewView);
+    } else {
+      this.renderer.renderFrame(1, 0, false);
+    }
+  }
+
+  private materializeCachedPreview(timeSec: number): SimulationView | null {
+    const engine = this.engine;
+    const cache = this.prebaker.getCache();
+    if (!engine || !cache || cache.frameCount === 0) return null;
+
+    if (this.scrubScratchCache !== cache || !this.scrubScratch) {
+      this.scrubScratch = cache.createScratch(
+        engine.arena,
+        extractEntityMeta(engine.entities),
+        engine.cloneTimelineEvents(),
+      );
+      this.scrubScratchCache = cache;
+    }
+
+    return cache.materializeSimulationView(timeSec, this.scrubScratch);
+  }
+
+  private cancelActiveSeek(clearScrubTime = true): void {
+    this.seekToken += 1;
+    this.activeSeek = null;
+    this.pendingPlayAfterSeek = false;
+    const store = useStudioStore.getState();
+    if (store.isSeeking) store.setIsSeeking(false);
+    if (clearScrubTime && (store.isScrubbing || store.scrubTimeSec !== null)) {
+      store.setScrubState(false, null);
+    }
+  }
+
+  private startChunkedSeek(targetTimeSec: number, streamIntermediateFrames: boolean): void {
+    const engine = this.engine;
+    const renderer = this.renderer;
+    if (!engine || !renderer) return;
+
+    const targetTick = Math.max(0, Math.round(targetTimeSec / FIXED_DT));
+    const token = ++this.seekToken;
+    this.visualStepAccum = 0;
+    this.winnerDetectedAtMs = 0;
+
+    // Fast path: engine is already at the exact target tick (or winner already reached at/before target)
+    if (
+      engine.tick === targetTick ||
+      (engine.winner !== null && targetTick >= engine.tick)
+    ) {
+      this.activeSeek = null;
+      this.scrubPreviewView = null;
+      this.needsCleanPlayHandoff = false;
+      const store = useStudioStore.getState();
+      store.setIsSeeking(false);
+      store.setScrubState(false, null);
+      this.runState = engine.winner !== null ? 'winner' : 'paused';
+      store.setRunState(this.runState);
+      renderer.clearTransientFx();
+      this.camera.fit(engine, renderer.width, renderer.height, true);
+      renderer.renderFrame(1, 0, false);
+      this.pushTelemetryNow(performance.now());
+      return;
+    }
+
+    // Rewind deterministically via clean reset using committed SimConfig (Guardrail #2)
+    if (targetTick < engine.tick || engine.winner !== null) {
+      engine.reset(this.getCommittedSimConfig());
+      this.runState = 'paused';
+      useStudioStore.getState().setRunState('paused');
+      this.audio?.updateRumble(false, 0, 0, false);
+      if (streamIntermediateFrames) {
+        renderer.setScene(engine, this.camera);
+      }
+    }
+
+    // If seeking straight back to 00:00, finish immediately with zero extra frames
+    if (targetTick === 0) {
+      this.activeSeek = null;
+      this.scrubPreviewView = null;
+      this.needsCleanPlayHandoff = false;
+      const store = useStudioStore.getState();
+      store.setIsSeeking(false);
+      store.setScrubState(false, null);
+      this.runState = 'paused';
+      store.setRunState('paused');
+      renderer.setScene(engine, this.camera);
+      renderer.renderFrame(1, 0, false);
+      this.pushTelemetryNow(performance.now());
+      return;
+    }
+
+    this.activeSeek = {
+      token,
+      targetTick,
+      targetTimeSec,
+      streamIntermediateFrames,
+    };
+    this.needsCleanPlayHandoff = true;
+    useStudioStore.getState().setIsSeeking(true);
+    // Run the first slice immediately so short seeks complete in a single frame
+    this.stepActiveSeek(performance.now());
+  }
+
+  private stepActiveSeek(now: number): void {
+    const seek = this.activeSeek;
+    const engine = this.engine;
+    const renderer = this.renderer;
+    if (!seek || !engine || !renderer || seek.token !== this.seekToken) return;
+
+    const sliceStart = performance.now();
+    let steps = 0;
+    this.suppressRealtimeFx = true;
+    try {
+      while (
+        engine.tick < seek.targetTick &&
+        engine.winner === null &&
+        steps < SEEK_SLICE_MAX_STEPS &&
+        performance.now() - sliceStart < SEEK_SLICE_BUDGET_MS
+      ) {
+        engine.stepFixed();
+        steps += 1;
+      }
+    } finally {
+      this.suppressRealtimeFx = false;
+    }
+
+    // Guardrail #4: stop immediately when targetTick OR winnerFound is reached
+    if (engine.tick >= seek.targetTick || engine.winner !== null) {
+      this.completeActiveSeek(now);
+      return;
+    }
+
+    // Guardrail #1: only render intermediate frames on uncached fallback; keep cached preview undisturbed
+    if (seek.streamIntermediateFrames) {
+      this.camera.fit(engine, renderer.width, renderer.height, true);
+      renderer.renderFrame(1, 0, false);
+      if (now - this.lastTelemetryAt >= TELEMETRY_INTERVAL_MS) {
+        this.pushTelemetryNow(now);
+      }
+    }
+  }
+
+  private finishActiveSeekSynchronously(): void {
+    const seek = this.activeSeek;
+    const engine = this.engine;
+    if (!seek || !engine) return;
+
+    this.suppressRealtimeFx = true;
+    try {
+      while (engine.tick < seek.targetTick && engine.winner === null) {
+        engine.stepFixed();
+      }
+    } finally {
+      this.suppressRealtimeFx = false;
+    }
+    this.completeActiveSeek(performance.now());
+  }
+
+  private completeActiveSeek(now: number): void {
+    const engine = this.engine;
+    const renderer = this.renderer;
+    if (!engine || !renderer) return;
+
+    const resumePlay = this.pendingPlayAfterSeek;
+    this.activeSeek = null;
+    this.pendingPlayAfterSeek = false;
+    this.scrubPreviewView = null;
+    this.needsCleanPlayHandoff = false;
+
+    const store = useStudioStore.getState();
+    store.setIsSeeking(false);
+    store.setScrubState(false, null);
+
+    // Guardrail #5: clear stale trails/sparks/kill-feed toasts before syncing live engine view
+    renderer.clearTransientFx();
+    this.camera.fit(engine, renderer.width, renderer.height, true);
+
+    if (engine.winner !== null) {
+      this.runState = 'winner';
+      this.winnerDetectedAtMs = 0;
+      store.setRunState('winner');
+    } else if (resumePlay) {
+      this.runState = 'running';
+      this.lastFrameAtMs = now;
+      this.fpsFrameCount = 0;
+      this.fpsWindowStart = now;
+      store.setRunState('running');
+    } else {
+      this.runState = 'paused';
+      store.setRunState('paused');
+    }
+
+    renderer.renderFrame(1, 0, false);
+    this.pushTelemetryNow(now);
   }
 
   private readonly onFrame = (now: number): void => {
@@ -1085,6 +1534,22 @@ class StudioControllerImpl {
       this.smoothedFps = (this.fpsFrameCount * 1000) / fpsElapsed;
       this.fpsFrameCount = 0;
       this.fpsWindowStart = now;
+    }
+
+    // Non-blocking deterministic post-scrub seek takes priority over idle pause rendering
+    if (this.activeSeek !== null) {
+      this.audio?.updateRumble(false, 0, 0, false);
+      this.stepActiveSeek(now);
+      return;
+    }
+
+    // While scrubbing preview is active, keep cached preview undisturbed on canvas
+    if (this.scrubPreviewView !== null) {
+      this.audio?.updateRumble(false, 0, 0, false);
+      if (now - this.lastTelemetryAt >= TELEMETRY_INTERVAL_MS) {
+        this.pushTelemetryNow(now);
+      }
+      return;
     }
 
     if (this.runState === 'winner') {
@@ -1165,23 +1630,24 @@ class StudioControllerImpl {
     const engine = this.engine;
     if (!engine) return;
     this.lastTelemetryAt = now;
-    const totalCount = engine.entities.length;
-    const aliveCount = engine.aliveCount;
+    const view = this.scrubPreviewView ?? engine;
+    const totalCount = view.entities.length;
+    const aliveCount = view.aliveCount;
     const snapshot: TelemetrySnapshot = {
       runState: this.runState,
       fps: this.smoothedFps,
       aliveCount,
       totalCount,
       eliminatedCount: totalCount - aliveCount,
-      infectedCount: engine.infectedCount,
-      simTime: engine.simTime,
-      tick: engine.tick,
-      seed: engine.seed,
+      infectedCount: view.infectedCount,
+      simTime: view.simTime,
+      tick: view.tick,
+      seed: view.seed,
       physicsStepMs: this.lastStepMs,
       memoryMb: readMemoryMb(),
-      activeStageBanner: engine.hazards.bannerText,
-      winner: engine.winner,
-      timelineEvents: engine.cloneTimelineEvents(),
+      activeStageBanner: view.hazards.bannerText,
+      winner: view.winner,
+      timelineEvents: view.timelineEvents.map((e) => ({ ...e })),
     };
     useStudioStore.getState().pushTelemetry(snapshot, this.lastStepMs);
   }

@@ -23,6 +23,7 @@
     "src/rules",
     "src/obstacles",
     "src/camera",
-    "src/hunter/DramaScorer.ts"
+    "src/hunter/DramaScorer.ts",
+    "src/timeline/ScrubCache.ts"
   ]
 }
