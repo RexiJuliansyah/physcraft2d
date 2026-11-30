@@ -1,0 +1,363 @@
+import { Application, Container } from 'pixi.js';
+import type { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
+import { DEFAULT_BRANDING_CONFIG, FIXED_DT, sanitizeBrandingConfig } from '../engine/constants';
+import type {
+  AspectRatio,
+  BgImageConfig,
+  BrandingConfig,
+  SimulationView,
+  VisualThemeId,
+} from '../engine/types';
+import { ASPECT_RESOLUTION, THEME } from './theme';
+import { BackdropLayer } from './BackdropLayer';
+import { ObstacleLayer } from './ObstacleLayer';
+import { TrailPool } from './TrailPool';
+import { CreatureLayer } from './CreatureLayer';
+import { SparkPool } from './SparkPool';
+import { HazardLayer } from './HazardLayer';
+import { HudOverlayLayer } from './HudOverlayLayer';
+import {
+  ScreenShakeController,
+  computeEliminationShakeTrauma,
+  computeMilestoneShakeTrauma,
+  type ShakeCategory,
+} from './ScreenShake';
+
+export interface RenderFx {
+  visualTheme: VisualThemeId;
+  eyeExpressions: boolean;
+  showRanksAndNames: boolean;
+  killFeedOverlay: boolean;
+  neonMotionTrails: boolean;
+  screenShake: boolean;
+}
+
+/**
+ * PixiJS v8 renderer. Ticker is disabled — StudioController (and later WebCodecsExporter)
+ * drives `renderFrame()` synchronously.
+ *
+ * app.stage
+ * ├── worldContainer (AutoDirectorCamera transform + damped Screen Shake offset)
+ * │   ├── backgroundGrid
+ * │   ├── obstacleLayer
+ * │   ├── trailLayer (TrailPool — additive pooled velocity ribbons)
+ * │   ├── creatureLayer (pooled orbs, appendages, reactive/panic eyes, pulsing infection aura)
+ * │   └── hazardLayer (animated lava waves, sudden death gate, pooled splash droplets)
+ * └── hudContainer  (In-Canvas HUD — NEVER shakes or zooms)
+ *     └── hudOverlayLayer
+ */
+export class PixiRenderer {
+  readonly app = new Application();
+  readonly worldContainer = new Container();
+  readonly hudContainer = new Container();
+
+  private readonly backdrop = new BackdropLayer();
+  private readonly obstacles = new ObstacleLayer();
+  private readonly trails = new TrailPool();
+  private readonly creatures = new CreatureLayer();
+  private readonly sparks = new SparkPool();
+  private readonly hazards = new HazardLayer();
+  private readonly hud = new HudOverlayLayer();
+
+  private initialized = false;
+  private disposed = false;
+  private scene: SimulationView | null = null;
+  private camera: AutoDirectorCamera | null = null;
+  private aspect: AspectRatio = '16:9';
+  private fx: RenderFx = {
+    visualTheme: 'industrial25d',
+    eyeExpressions: true,
+    showRanksAndNames: true,
+    killFeedOverlay: true,
+    neonMotionTrails: true,
+    screenShake: true,
+  };
+  private branding: BrandingConfig = { ...DEFAULT_BRANDING_CONFIG };
+
+  // Peak-clamped, cooldown-gated micro screen shake (applied ONLY to worldContainer, never hudContainer)
+  private readonly shake = new ScreenShakeController();
+
+  async init(host: HTMLElement, aspect: AspectRatio): Promise<boolean> {
+    this.aspect = aspect;
+    const res = ASPECT_RESOLUTION[aspect];
+    await this.app.init({
+      width: res.width,
+      height: res.height,
+      backgroundColor: THEME.bgArena,
+      antialias: true,
+      preference: 'webgl',
+      autoStart: false,
+      sharedTicker: false,
+      resolution: 1,
+      autoDensity: false,
+      preserveDrawingBuffer: false,
+    });
+    this.initialized = true;
+    if (this.disposed) {
+      this.destroyNow();
+      return false;
+    }
+    this.app.ticker.stop();
+
+    const canvas = this.app.canvas;
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.display = 'block';
+    host.replaceChildren(canvas);
+
+    // Guardrail #5: molten under-glow sits behind CreatureLayer so orbs stay at peak contrast
+    this.worldContainer.addChild(
+      this.backdrop.container,
+      this.obstacles.container,
+      this.hazards.underGlowContainer,
+      this.trails.container,
+      this.creatures.container,
+      this.sparks.container,
+      this.hazards.container,
+    );
+    this.hudContainer.addChild(this.hud.container);
+    this.app.stage.addChild(
+      this.backdrop.viewportCoverContainer,
+      this.worldContainer,
+      this.hudContainer,
+    );
+
+    this.obstacles.init(this.app.renderer);
+    this.trails.init(this.app.renderer);
+    this.creatures.init(this.app.renderer);
+    this.sparks.init(this.app.renderer);
+    this.hazards.init(this.app.renderer);
+    this.backdrop.resizeViewport(res.width, res.height);
+    this.hud.resize(res.width, res.height);
+    this.syncThemeDataset();
+    return true;
+  }
+
+  get isLavaShaderActive(): boolean {
+    return this.hazards.isLavaShaderActive;
+  }
+
+  get canvas(): HTMLCanvasElement {
+    return this.app.canvas;
+  }
+
+  get width(): number {
+    return this.app.renderer.width;
+  }
+
+  get height(): number {
+    return this.app.renderer.height;
+  }
+
+  /** Bind a fresh simulation run (after engine reset). */
+  setScene(scene: SimulationView, camera: AutoDirectorCamera): void {
+    this.scene = scene;
+    this.camera = camera;
+    this.shake.reset();
+    this.backdrop.build(scene.arena);
+    this.obstacles.build(scene.arena);
+    this.obstacles.resetFlashes();
+    this.trails.clear();
+    this.creatures.build(scene);
+    this.sparks.clear();
+    this.hazards.reset();
+    this.hud.reset();
+    camera.reset(scene, this.width, this.height);
+    this.backdrop.sync(camera);
+    this.applyCamera();
+  }
+
+  setAspect(aspect: AspectRatio): void {
+    if (!this.initialized || this.disposed || aspect === this.aspect) return;
+    this.aspect = aspect;
+    const res = ASPECT_RESOLUTION[aspect];
+    this.app.renderer.resize(res.width, res.height, 1);
+    this.backdrop.resizeViewport(res.width, res.height);
+    this.hud.resize(res.width, res.height);
+    if (this.scene && this.camera) {
+      this.camera.fit(this.scene, res.width, res.height, true);
+      this.backdrop.sync(this.camera);
+      this.applyCamera();
+    }
+  }
+
+  /**
+   * Prepares the single WebGL2 canvas for deterministic offline export.
+   * Guardrail #1: explicitly enforces `resolution = 1` so backing store === exact profile pixels.
+   * Guardrail #2: clears all stale live-preview visual state (HUD, trails, splashes, shake) before Frame 0.
+   */
+  beginExportSession(
+    width: number,
+    height: number,
+    exportScene: SimulationView,
+    exportCamera: AutoDirectorCamera,
+  ): void {
+    if (!this.initialized || this.disposed) return;
+    this.app.renderer.resize(width, height, 1);
+    this.backdrop.resizeViewport(width, height);
+    this.hud.resize(width, height);
+    this.setScene(exportScene, exportCamera);
+    this.hud.setBranding(this.branding);
+  }
+
+  /** Restores preview resolution, aspect ratio, and live simulation visuals after export or cancel. */
+  endExportSession(
+    previewAspect: AspectRatio,
+    liveScene: SimulationView,
+    liveCamera: AutoDirectorCamera,
+  ): void {
+    if (!this.initialized || this.disposed) return;
+    this.aspect = previewAspect;
+    const res = ASPECT_RESOLUTION[previewAspect];
+    this.app.renderer.resize(res.width, res.height, 1);
+    this.backdrop.resizeViewport(res.width, res.height);
+    this.hud.resize(res.width, res.height);
+
+    this.scene = liveScene;
+    this.camera = liveCamera;
+    this.shake.reset();
+    this.backdrop.build(liveScene.arena);
+    this.obstacles.build(liveScene.arena);
+    this.obstacles.resetFlashes();
+    this.trails.clear();
+    this.creatures.build(liveScene);
+    this.sparks.clear();
+    this.hazards.reset();
+    this.hud.reset();
+    this.hud.setBranding(this.branding);
+    liveCamera.fit(liveScene, res.width, res.height, false);
+    this.backdrop.sync(liveCamera);
+    this.applyCamera();
+  }
+
+  setBranding(branding: BrandingConfig): void {
+    this.branding = sanitizeBrandingConfig(branding);
+    this.hud.setBranding(this.branding);
+  }
+
+  setBgImageConfig(config: BgImageConfig): void {
+    this.backdrop.setBgImageConfig(config);
+  }
+
+  setCustomBackground(bitmap: ImageBitmap | null): void {
+    this.backdrop.setCustomBackground(bitmap);
+    this.syncThemeDataset();
+  }
+
+  setFx(fx: RenderFx): void {
+    this.fx = { ...fx };
+    this.backdrop.setTheme(fx.visualTheme);
+    this.obstacles.setTheme(fx.visualTheme);
+    this.creatures.setTheme(fx.visualTheme);
+    this.sparks.setTheme(fx.visualTheme);
+    this.hazards.setTheme(fx.visualTheme);
+    this.creatures.setEyesEnabled(fx.eyeExpressions);
+    this.trails.setEnabled(fx.neonMotionTrails);
+    this.shake.setEnabled(fx.screenShake);
+    this.syncThemeDataset();
+  }
+
+  /** Deterministic metallic impact sparks + bumper hit-flash on high-impulse collisions. */
+  notifyCollisionImpact(worldX: number, worldY: number, impulse: number, tickSalt: number): void {
+    this.obstacles.triggerBumperFlash(worldX, worldY);
+    this.sparks.spawnImpact(worldX, worldY, impulse, tickSalt);
+  }
+
+  /** Peak-clamped screen-space trauma trigger (0..1) applied only to `worldContainer`. */
+  triggerShake(targetTrauma: number, category: ShakeCategory = 'milestone'): void {
+    this.shake.trigger(targetTrauma, category);
+  }
+
+  notifyElimination(
+    entityId: number,
+    name: string,
+    colorHex: number,
+    reason: string,
+    worldX: number,
+    worldY: number,
+    simTime: number,
+    spawnVisualFx = true,
+    aliveCount = 100,
+  ): void {
+    this.trails.clearEntity(entityId);
+    this.hud.pushElimination(name, colorHex, reason, simTime);
+    if (spawnVisualFx) {
+      this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
+      this.triggerShake(computeEliminationShakeTrauma(aliveCount), 'elimination');
+    }
+  }
+
+  notifyStageBanner(
+    label: string,
+    simTime: number,
+    isHeavyEscalation = false,
+    allowShake = true,
+  ): void {
+    this.hud.pushStageBanner(label, simTime);
+    if (allowShake) {
+      this.triggerShake(
+        computeMilestoneShakeTrauma(isHeavyEscalation ? 'heavyStage' : 'stage'),
+        'milestone',
+      );
+    }
+  }
+
+  /** Synchronous draw (safe to capture `app.canvas` in the same JS turn). */
+  renderFrame(alpha: number, dtRenderSec = FIXED_DT, advanceCamera = true): void {
+    if (!this.initialized || this.disposed) return;
+    const scene = this.scene;
+    const camera = this.camera;
+    if (scene && camera) {
+      if (advanceCamera) {
+        // Guardrail #5: fixed 60 Hz camera spring stepping with visualSimTime alpha parity
+        camera.update(scene, this.width, this.height, FIXED_DT, alpha);
+      }
+      const shakeOffset = this.shake.step(dtRenderSec, this.width, this.height);
+      this.applyCamera();
+      this.backdrop.sync(camera);
+      this.obstacles.sync(scene, dtRenderSec);
+      this.trails.sync(scene, alpha);
+      this.creatures.sync(scene, alpha);
+      this.sparks.sync(dtRenderSec);
+      this.hazards.sync(scene, alpha, dtRenderSec);
+      this.hud.sync(scene, camera, alpha, this.fx, shakeOffset.x, shakeOffset.y);
+    }
+    this.app.renderer.render(this.app.stage);
+  }
+
+  destroy(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.initialized) this.destroyNow();
+  }
+
+  private destroyNow(): void {
+    this.backdrop.destroy();
+    this.obstacles.destroy();
+    this.trails.destroy();
+    this.creatures.destroy();
+    this.sparks.destroy();
+    this.hazards.destroy();
+    this.hud.destroy();
+    this.app.destroy({ removeView: true }, { children: true, texture: true });
+  }
+
+  private syncThemeDataset(): void {
+    if (!this.initialized || this.disposed) return;
+    this.app.canvas.dataset['visualTheme'] = this.fx.visualTheme;
+    this.app.canvas.dataset['lavaShader'] = this.hazards.isLavaShaderActive ? 'active' : 'fallback';
+    this.app.canvas.dataset['bgImage'] = this.backdrop.hasCustomBackground ? 'loaded' : 'none';
+  }
+
+  private applyCamera(): void {
+    const cam = this.camera;
+    if (!cam) return;
+    const opticalCenterY = cam.getOpticalCenterY(this.width, this.height);
+    this.worldContainer.scale.set(cam.zoom);
+    // Screen-space pixel offset + 9:16 optical center bias (1:1 with cam.worldToScreen); hudContainer stays (0, 0).
+    this.worldContainer.position.set(
+      this.width * 0.5 - cam.x * cam.zoom + this.shake.x,
+      opticalCenterY - cam.y * cam.zoom + this.shake.y,
+    );
+  }
+}

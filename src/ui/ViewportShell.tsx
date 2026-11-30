@@ -1,0 +1,272 @@
+import { useEffect, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
+import { Crosshair, X } from 'lucide-react';
+import { studioController } from '../controller/StudioController';
+import { clamp } from '../engine/constants';
+import { useStudioStore } from '../store/studioStore';
+
+interface DragBoxState {
+  readonly anchorX: number;
+  readonly anchorY: number;
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+  readonly previewZoom: number | null;
+}
+
+const MIN_DRAG_PX = 14;
+
+export function ViewportShell() {
+  const aspectRatio = useStudioStore((s) => s.aspectRatio);
+  const isDrawingZoomBox = useStudioStore((s) => s.isDrawingZoomBox);
+  const editingKeyframeId = useStudioStore((s) => s.editingKeyframeId);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const canvasHostRef = useRef<HTMLDivElement>(null);
+  const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [dragBox, setDragBox] = useState<DragBoxState | null>(null);
+
+  useEffect(() => {
+    const host = canvasHostRef.current;
+    if (!host) return;
+    void studioController.mount(host);
+    return () => {
+      studioController.unmount();
+    };
+  }, []);
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const ratio = aspectRatio === '16:9' ? 16 / 9 : 9 / 16;
+
+    const recompute = () => {
+      const style = window.getComputedStyle(stage);
+      const padX = Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight);
+      const padY = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+      const availW = Math.max(0, stage.clientWidth - padX);
+      const availH = Math.max(0, stage.clientHeight - padY);
+      if (availW === 0 || availH === 0) return;
+
+      let w: number;
+      let h: number;
+      if (availW / availH > ratio) {
+        h = Math.floor(availH);
+        w = Math.floor(h * ratio);
+      } else {
+        w = Math.floor(availW);
+        h = Math.floor(w / ratio);
+      }
+      setBoxSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+
+    recompute();
+    const ro = new ResizeObserver(recompute);
+    ro.observe(stage);
+    return () => {
+      ro.disconnect();
+    };
+  }, [aspectRatio]);
+
+  const activeDragBox = isDrawingZoomBox ? dragBox : null;
+
+  const computeAspectLockedBox = (
+    anchorX: number,
+    anchorY: number,
+    cursorX: number,
+    cursorY: number,
+    frameW: number,
+    frameH: number,
+  ): DragBoxState => {
+    const cx = clamp(cursorX, 0, frameW);
+    const cy = clamp(cursorY, 0, frameH);
+    const dirX = cx >= anchorX ? 1 : -1;
+    const dirY = cy >= anchorY ? 1 : -1;
+    const rawW = Math.abs(cx - anchorX);
+    const rawH = Math.abs(cy - anchorY);
+    const ratio = frameW / Math.max(1, frameH);
+
+    // Match active viewport aspect ratio cleanly while keeping opposite corner inside canvas frame
+    const desiredW = Math.max(rawW, rawH * ratio);
+    const maxW = dirX > 0 ? frameW - anchorX : anchorX;
+    const maxH = dirY > 0 ? frameH - anchorY : anchorY;
+    const width = Math.max(0, Math.min(desiredW, maxW, maxH * ratio));
+    const height = width / ratio;
+    const left = dirX > 0 ? anchorX : anchorX - width;
+    const top = dirY > 0 ? anchorY : anchorY - height;
+
+    let previewZoom: number | null = null;
+    if (width >= MIN_DRAG_PX && height >= MIN_DRAG_PX) {
+      const { width: canvasW, height: canvasH } = studioController.getCanvasResolution();
+      const sx0 = (left / frameW) * canvasW;
+      const sy0 = (top / frameH) * canvasH;
+      const sx1 = ((left + width) / frameW) * canvasW;
+      const sy1 = ((top + height) / frameH) * canvasH;
+      previewZoom = studioController.previewZoomBoxMultiplier(sx0, sy0, sx1, sy1);
+    }
+
+    return { anchorX, anchorY, left, top, width, height, previewZoom };
+  };
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isDrawingZoomBox || e.button !== 0) return;
+    const frame = frameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const ax = clamp(e.clientX - rect.left, 0, rect.width);
+    const ay = clamp(e.clientY - rect.top, 0, rect.height);
+    setDragBox({
+      anchorX: ax,
+      anchorY: ay,
+      left: ax,
+      top: ay,
+      width: 0,
+      height: 0,
+      previewZoom: null,
+    });
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isDrawingZoomBox || !dragBox) return;
+    const frame = frameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    setDragBox(
+      computeAspectLockedBox(
+        dragBox.anchorX,
+        dragBox.anchorY,
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        rect.width,
+        rect.height,
+      ),
+    );
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isDrawingZoomBox || !dragBox) return;
+    const frame = frameRef.current;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (!frame) {
+      setDragBox(null);
+      return;
+    }
+    const rect = frame.getBoundingClientRect();
+    const finalBox = computeAspectLockedBox(
+      dragBox.anchorX,
+      dragBox.anchorY,
+      e.clientX - rect.left,
+      e.clientY - rect.top,
+      rect.width,
+      rect.height,
+    );
+    setDragBox(null);
+
+    if (finalBox.width >= MIN_DRAG_PX && finalBox.height >= MIN_DRAG_PX && rect.width > 0 && rect.height > 0) {
+      const { width: canvasW, height: canvasH } = studioController.getCanvasResolution();
+      const sx0 = (finalBox.left / rect.width) * canvasW;
+      const sy0 = (finalBox.top / rect.height) * canvasH;
+      const sx1 = ((finalBox.left + finalBox.width) / rect.width) * canvasW;
+      const sy1 = ((finalBox.top + finalBox.height) / rect.height) * canvasH;
+      studioController.commitZoomBoxSelection(sx0, sy0, sx1, sy1);
+    }
+  };
+
+  return (
+    <main
+      ref={stageRef}
+      className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-bg-void p-3"
+    >
+      <div
+        ref={frameRef}
+        data-testid="viewport-canvas-frame"
+        style={
+          boxSize.w > 0 && boxSize.h > 0
+            ? { width: `${boxSize.w}px`, height: `${boxSize.h}px` }
+            : { width: '100%', height: '100%' }
+        }
+        className={`relative overflow-hidden rounded-sm border bg-bg-arena shadow-[0_0_40px_rgba(0,0,0,0.7)] ${
+          isDrawingZoomBox ? 'border-accent-cyan/75 ring-1 ring-accent-cyan/40' : 'border-slate-400/20'
+        }`}
+      >
+        <div ref={canvasHostRef} className="h-full w-full" />
+
+        {/* Interactive Draw Zoom Box Framing Overlay (React DOM — NEVER captured into MP4) */}
+        {isDrawingZoomBox ? (
+          <div
+            data-testid="zoom-box-overlay"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={() => {
+              setDragBox(null);
+            }}
+            className="absolute inset-0 z-20 cursor-crosshair select-none"
+          >
+            {/* Top-center mode prompt */}
+            <div className="pointer-events-none absolute inset-x-0 top-2.5 flex justify-center px-2">
+              <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-accent-cyan/60 bg-bg-header/92 px-3 py-1 text-[11px] font-medium text-cyan-200 shadow-lg backdrop-blur-sm">
+                <Crosshair className="h-3.5 w-3.5 text-accent-cyan" />
+                <span>
+                  {editingKeyframeId ? 'Redraw' : 'Drag'} {aspectRatio} Zoom Box
+                </span>
+                <span className="hidden text-text-muted sm:inline">• Esc to cancel</span>
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onClick={() => {
+                    setDragBox(null);
+                    studioController.cancelDrawZoomBox();
+                  }}
+                  aria-label="Cancel Draw Zoom Box"
+                  className="ml-0.5 rounded-full p-0.5 text-text-secondary transition-colors hover:bg-bg-elevated hover:text-text-primary"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+
+            {/* Aspect-locked neon framing box */}
+            {activeDragBox && activeDragBox.width >= 4 && activeDragBox.height >= 4 ? (
+              <div
+                data-testid="zoom-box-preview"
+                style={{
+                  left: `${activeDragBox.left}px`,
+                  top: `${activeDragBox.top}px`,
+                  width: `${activeDragBox.width}px`,
+                  height: `${activeDragBox.height}px`,
+                }}
+                className="pointer-events-none absolute border-2 border-accent-cyan bg-accent-cyan/10 shadow-[0_0_0_9999px_rgba(9,13,20,0.48)]"
+              >
+                {/* Corner reticle ticks */}
+                <span className="absolute -top-0.5 -left-0.5 h-2.5 w-2.5 border-t-2 border-l-2 border-cyan-200" />
+                <span className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 border-t-2 border-r-2 border-cyan-200" />
+                <span className="absolute -bottom-0.5 -left-0.5 h-2.5 w-2.5 border-b-2 border-l-2 border-cyan-200" />
+                <span className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 border-r-2 border-b-2 border-cyan-200" />
+
+                {/* Live Zoom Multiplier badge */}
+                {activeDragBox.previewZoom !== null ? (
+                  <div
+                    data-testid="zoom-box-live-badge"
+                    className="absolute top-1.5 left-1.5 rounded border border-accent-cyan/60 bg-bg-header/92 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 tabular-nums shadow"
+                  >
+                    Zoom: {activeDragBox.previewZoom.toFixed(2)}x
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </main>
+  );
+}

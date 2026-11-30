@@ -1,0 +1,342 @@
+import { attachAppendages } from './AppendageFactory';
+import { COLLISION_MASK } from './CollisionGroups';
+import type { PRNG } from './PRNG';
+import type {
+  AppendageConfig,
+  AppendagePartSnapshot,
+  Bounds,
+  EntityLookup,
+  EntityRecord,
+  HazardRenderState,
+  RapierModule,
+  RapierWorld,
+} from './types';
+
+/** Neon palette + name stems. Color & name are drawn from the seeded PRNG only. */
+const NEON_ROSTER: readonly { readonly stem: string; readonly color: number }[] = [
+  { stem: 'Cyan Spark', color: 0x22d3ee },
+  { stem: 'Lime Hopper', color: 0x84cc16 },
+  { stem: 'Fireball', color: 0xf97316 },
+  { stem: 'Magenta Wheel', color: 0xe879f9 },
+  { stem: 'Violet Ghost', color: 0xa855f7 },
+  { stem: 'Amber Bolt', color: 0xf59e0b },
+  { stem: 'Rose Comet', color: 0xf43f5e },
+  { stem: 'Teal Drifter', color: 0x2dd4bf },
+  { stem: 'Gold Nova', color: 0xfacc15 },
+  { stem: 'Sky Glider', color: 0x38bdf8 },
+  { stem: 'Mint Bubble', color: 0x4ade80 },
+  { stem: 'Coral Blaze', color: 0xfb7185 },
+  { stem: 'Indigo Pulse', color: 0x818cf8 },
+  { stem: 'Ice Shard', color: 0xa5f3fc },
+];
+
+/** Contact force threshold (N) above resting pile weight so SizeGrowth fires on real bounces. */
+const CONTACT_FORCE_THRESHOLD = 22.0;
+
+/** Distance (meters) above Rising Lava or near closing Sudden Death Gate that triggers panic eyes. */
+const LAVA_PANIC_DISTANCE_M = 8.5;
+const GATE_PANIC_DISTANCE_M = 5.0;
+
+export interface SpawnParams {
+  readonly count: number;
+  readonly radiusM: number;
+  readonly elasticity: number;
+  readonly spawn: Bounds;
+  readonly floorY: number;
+  readonly survivalRanking: boolean;
+  readonly appendages: AppendageConfig;
+}
+
+/**
+ * Owns creature lifecycle, handle→entity maps (strictly parent orb colliders only),
+ * transform snapshots (parent + appendage parts), and progress ranking.
+ * Entities are stored by ascending id (array index === id) for stable deterministic iteration.
+ */
+export class EntityManager implements EntityLookup {
+  private records: EntityRecord[] = [];
+  private readonly colliderToEntity = new Map<number, number>();
+  private ranking: number[] = [];
+  private rankingDirty = true;
+  private alive = 0;
+  private infected = 0;
+  private floorY = 100;
+  private survivalRanking = true;
+
+  get all(): readonly EntityRecord[] {
+    return this.records;
+  }
+
+  get aliveCount(): number {
+    return this.alive;
+  }
+
+  get infectedCount(): number {
+    return this.infected;
+  }
+
+  get(id: number): EntityRecord | undefined {
+    return this.records[id];
+  }
+
+  /** Strictly resolves parent orb colliders only (appendage colliders are never registered here). */
+  byCollider(handle: number): EntityRecord | undefined {
+    const id = this.colliderToEntity.get(handle);
+    return id === undefined ? undefined : this.records[id];
+  }
+
+  setSurvivalRanking(enabled: boolean): void {
+    if (this.survivalRanking !== enabled) {
+      this.survivalRanking = enabled;
+      this.rankingDirty = true;
+    }
+  }
+
+  markInfected(id: number): boolean {
+    const e = this.records[id];
+    if (!e?.alive || e.infected) return false;
+    e.infected = true;
+    this.infected += 1;
+    return true;
+  }
+
+  clear(): void {
+    this.records = [];
+    this.colliderToEntity.clear();
+    this.ranking = [];
+    this.rankingDirty = true;
+    this.alive = 0;
+    this.infected = 0;
+  }
+
+  /**
+   * Deterministically spawn creatures + optional procedural appendages.
+   * Fixed PRNG consumption order:
+   * 1) shuffle spawn grid cells, 2) per entity (ascending id): roster, jitter x, jitter y, phase, wingOffset.
+   */
+  spawnAll(world: RapierWorld, rapier: RapierModule, rng: PRNG, p: SpawnParams): void {
+    this.clear();
+    this.floorY = p.floorY;
+    this.survivalRanking = p.survivalRanking;
+
+    const r = p.radiusM;
+    const cell = Math.max(2 * r * 1.3, 0.7);
+    const width = p.spawn.maxX - p.spawn.minX;
+    const height = p.spawn.maxY - p.spawn.minY;
+    const cols = Math.max(1, Math.floor(width / cell));
+    const rows = Math.max(1, Math.floor(height / cell));
+
+    const cells: number[] = [];
+    for (let i = 0; i < cols * rows; i++) cells.push(i);
+    rng.shuffle(cells);
+    const chosen = cells.slice(0, p.count).sort((a, b) => b - a);
+    if (chosen.length < p.count) throw new Error('EntityManager: spawn region too small for count');
+
+    const jitter = Math.max(0, (cell - 2 * r) * 0.45);
+    const offsetX = p.spawn.minX + (width - cols * cell) * 0.5 + cell * 0.5;
+
+    for (let id = 0; id < p.count; id++) {
+      const cellIndex = chosen[id] as number;
+      const cx = offsetX + (cellIndex % cols) * cell;
+      const cy = p.spawn.minY + Math.floor(cellIndex / cols) * cell + cell * 0.5;
+      const roster = rng.pick(NEON_ROSTER);
+      const x = cx + rng.range(-jitter, jitter);
+      const y = cy + rng.range(-jitter, jitter);
+      const phaseOffset = rng.range(0, Math.PI * 2);
+      const wingOffsetTicks = rng.int(0, 23);
+
+      const body = world.createRigidBody(
+        rapier.RigidBodyDesc.dynamic()
+          .setTranslation(x, y)
+          .setCanSleep(false)
+          .setLinearDamping(0.02),
+      );
+      const collider = world.createCollider(
+        rapier.ColliderDesc.ball(r)
+          .setDensity(1.0)
+          .setFriction(0.15)
+          .setRestitution(p.elasticity)
+          .setRestitutionCombineRule(rapier.CoefficientCombineRule.Max)
+          .setCollisionGroups(COLLISION_MASK.CREATURE)
+          .setActiveEvents(
+            rapier.ActiveEvents.COLLISION_EVENTS | rapier.ActiveEvents.CONTACT_FORCE_EVENTS,
+          )
+          .setContactForceEventThreshold(CONTACT_FORCE_THRESHOLD),
+        body,
+      );
+
+      const appendageBodyHandles: number[] = [];
+      const appendageJointHandles: number[] = [];
+      const appendageParts: AppendagePartSnapshot[] = [];
+
+      if (p.appendages.legged || p.appendages.miniWheel) {
+        attachAppendages(
+          world,
+          rapier,
+          body,
+          x,
+          y,
+          r,
+          p.appendages,
+          appendageBodyHandles,
+          appendageJointHandles,
+          appendageParts,
+        );
+      }
+
+      const rec: EntityRecord = {
+        id,
+        name: `${roster.stem} #${id + 1}`,
+        colorHex: roster.color,
+        bodyHandle: body.handle,
+        colliderHandle: collider.handle,
+        appendageBodyHandles,
+        appendageJointHandles,
+        appendageParts,
+        hasWings: p.appendages.wings,
+        wingOffsetTicks,
+        phaseOffset,
+        alive: true,
+        infected: false,
+        isPanicking: false,
+        radius: r,
+        lastGrowthTick: -1,
+        idleTicks: 0,
+        eliminatedAtTick: null,
+        eliminatedBy: null,
+        prevX: x,
+        prevY: y,
+        prevAngle: 0,
+        x,
+        y,
+        angle: 0,
+        vx: 0,
+        vy: 0,
+        speed: 0,
+        progressScore: this.survivalRanking ? this.floorY - y : y,
+      };
+      this.records.push(rec);
+      // Only register the parent orb collider handle (Guardrail #1: rules ignore appendages).
+      this.colliderToEntity.set(collider.handle, id);
+    }
+    this.alive = p.count;
+    this.rankingDirty = true;
+  }
+
+  snapshotPrev(): void {
+    for (const e of this.records) {
+      if (!e.alive) continue;
+      e.prevX = e.x;
+      e.prevY = e.y;
+      e.prevAngle = e.angle;
+      for (const part of e.appendageParts) {
+        part.prevX = part.x;
+        part.prevY = part.y;
+        part.prevAngle = part.angle;
+      }
+    }
+  }
+
+  syncCurrent(world: RapierWorld, hazards: HazardRenderState, gateZoneY: number): void {
+    const lavaActive = hazards.lavaActive && hazards.lavaY !== null;
+    const lavaY = hazards.lavaY ?? Number.POSITIVE_INFINITY;
+    const gateActive = hazards.suddenDeathGate?.active ?? false;
+
+    for (const e of this.records) {
+      if (!e.alive) continue;
+      const body = world.getRigidBody(e.bodyHandle);
+      if (!body) continue;
+      const t = body.translation();
+      const v = body.linvel();
+      e.x = t.x;
+      e.y = t.y;
+      e.angle = body.rotation();
+      e.vx = v.x;
+      e.vy = v.y;
+      e.speed = Math.hypot(v.x, v.y);
+      e.progressScore = this.survivalRanking ? this.floorY - t.y : t.y;
+
+      const nearLava = lavaActive && lavaY - t.y < LAVA_PANIC_DISTANCE_M;
+      const nearGate = gateActive && Math.abs(t.y - gateZoneY) < GATE_PANIC_DISTANCE_M;
+      e.isPanicking = nearLava || nearGate;
+
+      if (e.speed < 0.18) e.idleTicks += 1;
+      else e.idleTicks = 0;
+
+      for (const part of e.appendageParts) {
+        const pb = world.getRigidBody(part.bodyHandle);
+        if (!pb) continue;
+        const pt = pb.translation();
+        part.x = pt.x;
+        part.y = pt.y;
+        part.angle = pb.rotation();
+      }
+    }
+    this.rankingDirty = true;
+  }
+
+  /** Alive ids sorted by progressScore desc, ties broken by ascending id. Cached per tick. */
+  getRanking(): readonly number[] {
+    if (!this.rankingDirty) return this.ranking;
+    const out = this.ranking;
+    out.length = 0;
+    for (const e of this.records) if (e.alive) out.push(e.id);
+    const recs = this.records;
+    out.sort((a, b) => {
+      const ea = recs[a] as EntityRecord;
+      const eb = recs[b] as EntityRecord;
+      return eb.progressScore - ea.progressScore || a - b;
+    });
+    this.rankingDirty = false;
+    return out;
+  }
+
+  /** Returns entities eliminated on `tick`, used for simultaneous final elimination tiebreaker. */
+  getEliminatedAtTick(tick: number): EntityRecord[] {
+    const out: EntityRecord[] = [];
+    for (const e of this.records) {
+      if (!e.alive && e.eliminatedAtTick === tick) out.push(e);
+    }
+    return out;
+  }
+
+  /** Remove an entity's joints, appendage bodies, and parent orb cleanly. ONLY call post-step. */
+  removeEntity(
+    world: RapierWorld,
+    id: number,
+    reason: string,
+    tick: number,
+  ): EntityRecord | undefined {
+    const e = this.records[id];
+    if (!e?.alive) return undefined;
+    // 1. Remove impulse joints first
+    for (const jh of e.appendageJointHandles) {
+      const joint = world.getImpulseJoint(jh);
+      if (joint) world.removeImpulseJoint(joint, true);
+    }
+    // 2. Remove appendage rigid bodies
+    for (const bh of e.appendageBodyHandles) {
+      const b = world.getRigidBody(bh);
+      if (b) world.removeRigidBody(b);
+    }
+    // 3. Remove parent orb rigid body
+    const body = world.getRigidBody(e.bodyHandle);
+    if (body) world.removeRigidBody(body);
+
+    this.colliderToEntity.delete(e.colliderHandle);
+    if (e.infected) this.infected = Math.max(0, this.infected - 1);
+    e.alive = false;
+    e.isPanicking = false;
+    e.eliminatedAtTick = tick;
+    e.eliminatedBy = reason;
+    this.alive -= 1;
+    this.rankingDirty = true;
+    return e;
+  }
+
+  setRestitutionAll(world: RapierWorld, restitution: number): void {
+    for (const e of this.records) {
+      if (!e.alive) continue;
+      world.getCollider(e.colliderHandle)?.setRestitution(restitution);
+    }
+  }
+}

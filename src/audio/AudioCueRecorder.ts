@@ -1,0 +1,136 @@
+import { mapCollisionPitch, type AudioCue } from './synthGraph';
+
+export interface RecordedAudioCue {
+  readonly timeSec: number; // Exact output video timestamp (frameIndex / 60)
+  readonly cue: AudioCue;
+}
+
+export interface RumbleSample {
+  readonly timeSec: number;
+  readonly level: number; // 0..1 normalized gain multiplier (pre-master)
+}
+
+const MAX_CONCURRENT_VOICES = 12;
+const COLLISION_VOICE_DURATION_SEC = 0.055;
+const PITCH_BAND_COOLDOWN_SEC = 0.025;
+const MIN_COLLISION_IMPULSE = 1.6;
+const ELIM_COOLDOWN_SEC = 0.04;
+
+/**
+ * Records exact output-video-timeline audio cues during offline WebCodecs export.
+ * CRITICAL: All timestamps use output video presentation time (`frameIndex / 60`), NEVER raw
+ * `engine.simTime`, so `0.25x` Auto Slow-Mo remains 100% frame-accurate in A/V sync.
+ */
+export class AudioCueRecorder {
+  private readonly recordedCues: RecordedAudioCue[] = [];
+  private readonly rumbleCurve: RumbleSample[] = [];
+  private readonly bandLastTimeSec = new Float64Array(8);
+  private readonly activeVoiceEnds: number[] = [];
+  private lastElimTimeSec = -1;
+  private lastRumbleSampleSec = -1;
+
+  constructor() {
+    this.reset();
+  }
+
+  reset(): void {
+    this.recordedCues.length = 0;
+    this.rumbleCurve.length = 0;
+    this.bandLastTimeSec.fill(-1);
+    this.activeVoiceEnds.length = 0;
+    this.lastElimTimeSec = -1;
+    this.lastRumbleSampleSec = -1;
+  }
+
+  get cues(): readonly RecordedAudioCue[] {
+    return this.recordedCues;
+  }
+
+  get rumbleSamples(): readonly RumbleSample[] {
+    return this.rumbleCurve;
+  }
+
+  recordCollision(outputTimeSec: number, impulse: number, radiusM: number): boolean {
+    if (impulse < MIN_COLLISION_IMPULSE) return false;
+
+    // Prune expired voices at outputTimeSec
+    for (let i = this.activeVoiceEnds.length - 1; i >= 0; i--) {
+      if ((this.activeVoiceEnds[i] ?? 0) <= outputTimeSec) {
+        this.activeVoiceEnds.splice(i, 1);
+      }
+    }
+    if (this.activeVoiceEnds.length >= MAX_CONCURRENT_VOICES) return false;
+
+    const { band } = mapCollisionPitch(impulse, radiusM);
+    const lastBandTime = this.bandLastTimeSec[band] ?? -1;
+    if (lastBandTime >= 0 && outputTimeSec - lastBandTime < PITCH_BAND_COOLDOWN_SEC) {
+      return false;
+    }
+
+    this.bandLastTimeSec[band] = outputTimeSec;
+    this.activeVoiceEnds.push(outputTimeSec + COLLISION_VOICE_DURATION_SEC);
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'collision', impulse, radius: radiusM },
+    });
+    return true;
+  }
+
+  recordElimination(outputTimeSec: number, reason: string): boolean {
+    if (this.lastElimTimeSec >= 0 && outputTimeSec - this.lastElimTimeSec < ELIM_COOLDOWN_SEC) {
+      return false;
+    }
+    this.lastElimTimeSec = outputTimeSec;
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'eliminated', reason },
+    });
+    return true;
+  }
+
+  recordStageChanged(outputTimeSec: number, stage: number): void {
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'stageChanged', stage },
+    });
+  }
+
+  recordWinnerFound(outputTimeSec: number): void {
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'winnerFound' },
+    });
+  }
+
+  /**
+   * Samples the continuous lava rumble envelope every ~0.1s (or immediately on state drop to 0).
+   * Matches live `ProceduralAudioEngine.updateRumble` scaling.
+   */
+  recordRumble(
+    outputTimeSec: number,
+    lavaActive: boolean,
+    lavaStage: number,
+    proximity01: number,
+    lowRumblePct: number,
+    isOutro: boolean,
+  ): void {
+    const targetLevel =
+      !lavaActive || isOutro || lowRumblePct <= 0
+        ? 0
+        : Math.max(0, Math.min(1, lowRumblePct / 100)) *
+          (0.06 + Math.min(3, Math.max(1, lavaStage)) * 0.045) *
+          (0.4 + Math.max(0, Math.min(1, proximity01)) * 0.6);
+
+    const prev = this.rumbleCurve[this.rumbleCurve.length - 1];
+    const droppedToZero = prev !== undefined && prev.level > 0 && targetLevel === 0;
+    if (
+      !droppedToZero &&
+      this.lastRumbleSampleSec >= 0 &&
+      outputTimeSec - this.lastRumbleSampleSec < 0.099
+    ) {
+      return;
+    }
+    this.lastRumbleSampleSec = outputTimeSec;
+    this.rumbleCurve.push({ timeSec: outputTimeSec, level: targetLevel });
+  }
+}

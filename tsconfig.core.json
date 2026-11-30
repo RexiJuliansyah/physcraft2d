@@ -1,0 +1,28 @@
+{
+  "//": "Guardrail: headless simulation core is type-checked WITHOUT DOM libs. Any window/document/rAF usage is a compile error.",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": []
+  },
+  "include": [
+    "src/engine",
+    "src/rules",
+    "src/obstacles",
+    "src/camera",
+    "src/hunter/DramaScorer.ts"
+  ]
+}

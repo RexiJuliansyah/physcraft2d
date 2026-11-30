@@ -1,0 +1,463 @@
+import RAPIER from '@dimforge/rapier2d-compat';
+import { driveAppendagesPreStep, rescaleAppendageAnchors } from './AppendageFactory';
+import { ensureRapierInit } from './rapierInit';
+import { PRNG } from './PRNG';
+import { EventBus } from './EventBus';
+import { EntityManager } from './EntityManager';
+import { TimelineScheduler } from './TimelineScheduler';
+import { FIXED_DT, MAX_FAST_FORWARD_TICKS, PIXELS_PER_METER, sanitizeConfig } from './constants';
+import type {
+  Arena,
+  ArenaFactory,
+  EntityRecord,
+  HazardRenderState,
+  RapierWorld,
+  RuleConfigEntry,
+  RuleContext,
+  RulePlugin,
+  RuleStackConfig,
+  SimConfig,
+  SimulationView,
+  TimelineEvent,
+  WinnerRecord,
+} from './types';
+
+type EventQueue = InstanceType<typeof RAPIER.EventQueue>;
+
+/** Consecutive low-speed ticks (1.5s) before applying deterministic anti-stall nudge above basin. */
+const IDLE_NUDGE_THRESHOLD_TICKS = 90;
+
+export interface RuleRunner {
+  load(config: RuleStackConfig): void;
+  isEnabled(id: RuleConfigEntry['id']): boolean;
+  hasEliminationRule(): boolean;
+  syncConfig(config: RuleStackConfig): void;
+  onInit(ctx: RuleContext): void;
+  onPreStep(ctx: RuleContext): void;
+  onCollision(ctx: RuleContext, aHandle: number, bHandle: number, impulse: number): void;
+  onContactForce(ctx: RuleContext, aHandle: number, bHandle: number, forceMagnitude: number): void;
+  onPostStep(ctx: RuleContext): void;
+  getHazardState(): HazardRenderState;
+}
+
+const EMPTY_HAZARDS: HazardRenderState = {
+  lavaActive: false,
+  lavaY: null,
+  lavaStage: 0,
+  bannerText: null,
+  suddenDeathGate: null,
+};
+
+/**
+ * Canonical fixed-timestep orchestrator (headless — no DOM, no renderer, no store).
+ *
+ * Tick lifecycle (AGENTS.md):
+ *   snapshotPrev → rules.onPreStep → driveAppendagesPreStep → antiIdleNudge → arena.preStep
+ *   → world.step → drainCollisionEvents + drainContactForceEvents (queue only)
+ *   → processQueuedEvents → flushDeferredWorldMutations → syncCurrent
+ *   → rules.onPostStep → flushDeferredWorldMutations → tick++ → evaluateWinner → timeline.evaluate
+ */
+export class SimulationEngine implements SimulationView {
+  readonly events = new EventBus();
+  private readonly entityManager = new EntityManager();
+  private readonly timeline = new TimelineScheduler();
+
+  private world: RapierWorld | null = null;
+  private eventQueue: EventQueue | null = null;
+  private currentArena: Arena | null = null;
+  private rng = new PRNG(0);
+  private cfg: SimConfig;
+  private tickCount = 0;
+  private winnerRecord: WinnerRecord | null = null;
+
+  private readonly pendingCollisions: number[] = []; // flat [h1, h2, ...]
+  private readonly pendingContactForces: number[] = []; // flat [h1, h2, force, ...]
+  private readonly pendingRemovals = new Map<number, string>();
+  private readonly pendingRadius = new Map<number, number>();
+
+  private constructor(
+    private readonly arenaFactory: ArenaFactory,
+    private readonly rules: RuleRunner | null,
+    config: SimConfig,
+  ) {
+    this.cfg = sanitizeConfig(config);
+  }
+
+  static async create(
+    arenaFactory: ArenaFactory,
+    config: SimConfig,
+    rules: RuleRunner | null = null,
+  ): Promise<SimulationEngine> {
+    await ensureRapierInit();
+    const engine = new SimulationEngine(arenaFactory, rules, config);
+    engine.reset(config);
+    return engine;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Read-only view
+  // ---------------------------------------------------------------------------
+  get entities(): readonly EntityRecord[] {
+    return this.entityManager.all;
+  }
+  get arena(): Arena {
+    if (!this.currentArena) throw new Error('SimulationEngine: not initialized');
+    return this.currentArena;
+  }
+  get tick(): number {
+    return this.tickCount;
+  }
+  get simTime(): number {
+    return this.tickCount * FIXED_DT;
+  }
+  get seed(): number {
+    return this.cfg.seed;
+  }
+  get aliveCount(): number {
+    return this.entityManager.aliveCount;
+  }
+  get infectedCount(): number {
+    return this.entityManager.infectedCount;
+  }
+  get hazards(): HazardRenderState {
+    return this.rules ? this.rules.getHazardState() : EMPTY_HAZARDS;
+  }
+  get winner(): WinnerRecord | null {
+    return this.winnerRecord;
+  }
+  get timelineEvents(): readonly TimelineEvent[] {
+    return this.timeline.getEvents();
+  }
+  get config(): Readonly<SimConfig> {
+    return this.cfg;
+  }
+  getRanking(): readonly number[] {
+    return this.entityManager.getRanking();
+  }
+  cloneTimelineEvents(): TimelineEvent[] {
+    return this.timeline.cloneEvents();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+  reset(config: SimConfig): void {
+    this.cfg = sanitizeConfig(config);
+    this.freeWorld();
+
+    const world = new RAPIER.World({ x: 0, y: this.cfg.gravity });
+    world.timestep = FIXED_DT;
+    this.world = world;
+    this.eventQueue = new RAPIER.EventQueue(true);
+    this.rng = new PRNG(this.cfg.seed);
+    this.tickCount = 0;
+    this.winnerRecord = null;
+    this.pendingCollisions.length = 0;
+    this.pendingContactForces.length = 0;
+    this.pendingRemovals.clear();
+    this.pendingRadius.clear();
+
+    const radiusM = this.cfg.baseRadiusPx / PIXELS_PER_METER;
+    // Fixed PRNG consumption order: 1) arena, 2) entities + appendages, 3) rule initialization.
+    const arena = this.arenaFactory({
+      world,
+      rapier: RAPIER,
+      rng: this.rng,
+      presetId: this.cfg.presetId,
+      spacingM: this.cfg.obstacleSpacingPx / PIXELS_PER_METER,
+      spawnCount: this.cfg.count,
+      creatureRadiusM: radiusM,
+    });
+    this.currentArena = arena;
+
+    const risingLavaEnabled =
+      this.cfg.rules.find((r) => r.id === 'rising-lava')?.enabled ?? false;
+    this.entityManager.spawnAll(world, RAPIER, this.rng, {
+      count: this.cfg.count,
+      radiusM,
+      elasticity: this.cfg.elasticity,
+      spawn: arena.spawn,
+      floorY: arena.bounds.maxY,
+      survivalRanking: risingLavaEnabled,
+      appendages: this.cfg.appendages,
+    });
+
+    this.timeline.reset(this.cfg.rules);
+    if (this.rules) {
+      this.rules.load(this.cfg.rules);
+      this.rules.onInit(this.buildRuleContext(world, arena));
+    }
+  }
+
+  dispose(): void {
+    this.freeWorld();
+    this.events.clear();
+  }
+
+  private freeWorld(): void {
+    this.eventQueue?.free();
+    this.world?.free();
+    this.eventQueue = null;
+    this.world = null;
+    this.entityManager.clear();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Live parameters (no reset required)
+  // ---------------------------------------------------------------------------
+  setGravity(gravity: number): void {
+    this.cfg = sanitizeConfig({ ...this.cfg, gravity });
+    if (this.world) this.world.gravity = { x: 0, y: this.cfg.gravity };
+  }
+
+  setElasticity(elasticity: number): void {
+    this.cfg = sanitizeConfig({ ...this.cfg, elasticity });
+    if (this.world) this.entityManager.setRestitutionAll(this.world, this.cfg.elasticity);
+  }
+
+  syncRules(rules: RuleStackConfig): void {
+    this.cfg = sanitizeConfig({ ...this.cfg, rules });
+    this.rules?.syncConfig(this.cfg.rules);
+    const risingLavaEnabled =
+      this.cfg.rules.find((r) => r.id === 'rising-lava')?.enabled ?? false;
+    this.entityManager.setSurvivalRanking(risingLavaEnabled);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deferred mutation API (NEVER called inside Rapier drain callbacks directly)
+  // ---------------------------------------------------------------------------
+  queueEntityRemoval = (entityId: number, reason: string): void => {
+    if (!this.pendingRemovals.has(entityId)) this.pendingRemovals.set(entityId, reason);
+  };
+
+  queueRadiusUpdate = (entityId: number, newRadius: number): void => {
+    this.pendingRadius.set(entityId, newRadius);
+  };
+
+  // ---------------------------------------------------------------------------
+  // Fixed step & deterministic fast-forward
+  // ---------------------------------------------------------------------------
+  stepFixed(): void {
+    const world = this.world;
+    const queue = this.eventQueue;
+    const arena = this.currentArena;
+    if (!world || !queue || !arena) return;
+
+    this.entityManager.snapshotPrev();
+    const ctx = this.buildRuleContext(world, arena);
+
+    this.rules?.onPreStep(ctx);
+    driveAppendagesPreStep(world, this.entityManager.all, this.simTime, this.tickCount);
+    this.applyAntiStallNudges(world, arena);
+    arena.preStep((this.tickCount + 1) * FIXED_DT);
+
+    world.step(queue);
+
+    // Queue only — never mutate world while Rapier holds the event borrow.
+    queue.drainCollisionEvents((h1, h2, started) => {
+      if (started) this.pendingCollisions.push(h1, h2);
+    });
+    queue.drainContactForceEvents((ev) => {
+      this.pendingContactForces.push(ev.collider1(), ev.collider2(), ev.totalForceMagnitude());
+    });
+
+    this.processQueuedEvents(ctx);
+    this.flushDeferredWorldMutations(world);
+
+    this.entityManager.syncCurrent(world, this.hazards, arena.gateZoneY);
+    this.rules?.onPostStep(ctx);
+    this.flushDeferredWorldMutations(world);
+
+    this.tickCount += 1;
+    this.evaluateWinner();
+    this.timeline.evaluate(this.simTime, this.events.emit);
+  }
+
+  /** Run `n` fixed steps back-to-back (used for 2x/4x/8x batching and headless tests). */
+  stepFixedBatch(n: number): void {
+    for (let i = 0; i < n; i++) this.stepFixed();
+  }
+
+  /**
+   * Deterministic headless fast-forward to `targetTimeSec`.
+   * Stops early if a winner is found and enforces `maxTicks` safety cap.
+   */
+  fastForwardTo(targetTimeSec: number, maxTicks = MAX_FAST_FORWARD_TICKS): number {
+    let steps = 0;
+    while (
+      steps < maxTicks &&
+      this.simTime < targetTimeSec - 1e-6 &&
+      this.winnerRecord === null
+    ) {
+      this.stepFixed();
+      steps += 1;
+    }
+    return steps;
+  }
+
+  /** Fast-forwards to the next untriggered scheduled timeline event. */
+  jumpToNextEvent(maxTicks = MAX_FAST_FORWARD_TICKS): TimelineEvent | null {
+    const next = this.timeline.getNextPendingEvent(this.simTime);
+    if (!next) return null;
+    this.fastForwardTo(next.timeSec, maxTicks);
+    return next;
+  }
+
+  /**
+   * Deterministic anti-stall safeguard (Polish Fix #1): nudges any orb that sits nearly stationary
+   * on an upper ledge or pin apex above the catch basin for >= 1.5s. Uses bit-hash sign (zero PRNG calls).
+   */
+  private applyAntiStallNudges(world: RapierWorld, arena: Arena): void {
+    const basinThresholdY = arena.bounds.maxY - 14;
+    const midX = (arena.bounds.minX + arena.bounds.maxX) * 0.5;
+    for (const e of this.entityManager.all) {
+      if (!e.alive || e.idleTicks < IDLE_NUDGE_THRESHOLD_TICKS) continue;
+      if (e.y >= basinThresholdY) continue;
+      const body = world.getRigidBody(e.bodyHandle);
+      if (!body) continue;
+      // Nudge gently inward toward track center + downward so top corners always clear.
+      const toCenter = e.x < midX ? 1 : -1;
+      const jitterSign = ((e.id * 31 + this.tickCount) & 1) === 0 ? 1 : -1;
+      const dirX = Math.abs(e.x - midX) > 4 ? toCenter : jitterSign;
+      const mass = body.mass();
+      body.applyImpulse({ x: dirX * mass * 2.2, y: mass * 1.1 }, true);
+      e.idleTicks = 0;
+    }
+  }
+
+  private buildRuleContext(world: RapierWorld, arena: Arena): RuleContext {
+    return {
+      world,
+      rapier: RAPIER,
+      arena,
+      entities: this.entityManager,
+      simTime: this.simTime,
+      tick: this.tickCount,
+      dt: FIXED_DT,
+      rng: this.rng,
+      emit: this.events.emit,
+      queueEntityRemoval: this.queueEntityRemoval,
+      queueRadiusUpdate: this.queueRadiusUpdate,
+    };
+  }
+
+  private processQueuedEvents(ctx: RuleContext): void {
+    const pc = this.pendingCollisions;
+    const emitCollision = this.events.has('collision');
+    for (let i = 0; i < pc.length; i += 2) {
+      const h1 = pc[i] as number;
+      const h2 = pc[i + 1] as number;
+      const a = this.entityManager.byCollider(h1);
+      const b = this.entityManager.byCollider(h2);
+      const src = a ?? b;
+      const rvx = src ? src.vx - (a && b ? b.vx : 0) : 0;
+      const rvy = src ? src.vy - (a && b ? b.vy : 0) : 0;
+      const impulse = Math.hypot(rvx, rvy);
+
+      this.rules?.onCollision(ctx, h1, h2, impulse);
+      if (emitCollision && src) {
+        this.events.emit('collision', {
+          x: src.x,
+          y: src.y,
+          impulse,
+          radius: src.radius,
+          ...(a ? { entityA: a.id } : {}),
+          ...(b ? { entityB: b.id } : {}),
+        });
+      }
+    }
+    pc.length = 0;
+
+    const pf = this.pendingContactForces;
+    if (this.rules) {
+      for (let i = 0; i < pf.length; i += 3) {
+        const h1 = pf[i] as number;
+        const h2 = pf[i + 1] as number;
+        const force = pf[i + 2] as number;
+        this.rules.onContactForce(ctx, h1, h2, force);
+      }
+    }
+    pf.length = 0;
+  }
+
+  private flushDeferredWorldMutations(world: RapierWorld): void {
+    if (this.pendingRemovals.size > 0) {
+      // Ascending id order for strict determinism.
+      const ids = [...this.pendingRemovals.keys()].sort((a, b) => a - b);
+      for (const id of ids) {
+        const reason = this.pendingRemovals.get(id) ?? 'Hazard';
+        const e = this.entityManager.removeEntity(world, id, reason, this.tickCount);
+        if (e) {
+          this.events.emit('eliminated', {
+            entityId: e.id,
+            name: e.name,
+            colorHex: e.colorHex,
+            reason,
+            x: e.x,
+            y: e.y,
+            tick: this.tickCount,
+          });
+        }
+      }
+      this.pendingRemovals.clear();
+    }
+
+    if (this.pendingRadius.size > 0) {
+      const ids = [...this.pendingRadius.keys()].sort((a, b) => a - b);
+      for (const id of ids) {
+        const e = this.entityManager.get(id);
+        const r = this.pendingRadius.get(id);
+        if (!e?.alive || r === undefined) continue;
+        const collider = world.getCollider(e.colliderHandle);
+        if (!collider) continue;
+        const oldRadius = e.radius;
+        collider.setRadius(r);
+        rescaleAppendageAnchors(world, e, oldRadius, r);
+        e.radius = r;
+        this.events.emit('sizeChanged', { entityId: id, newRadius: r });
+      }
+      this.pendingRadius.clear();
+    }
+  }
+
+  /**
+   * Crowns a single winner when `aliveCount <= 1` and an elimination rule is active.
+   * Tiebreaker (FSD §6.1): if multiple final creatures are eliminated on the exact same tick,
+   * highest vertical position (`smallest prevY`, farthest from bottom lava) wins; ties break by lowest id.
+   */
+  private evaluateWinner(): void {
+    if (this.winnerRecord !== null) return;
+    if (!this.rules?.hasEliminationRule()) return;
+    if (this.entityManager.all.length <= 1) return;
+
+    const alive = this.entityManager.aliveCount;
+    if (alive > 1) return;
+
+    let champ: EntityRecord | undefined;
+    if (alive === 1) {
+      champ = this.entityManager.all.find((e) => e.alive);
+    } else {
+      const finalTickElims = this.entityManager.getEliminatedAtTick(this.tickCount - 1);
+      finalTickElims.sort((a, b) => a.prevY - b.prevY || a.id - b.id);
+      champ = finalTickElims[0];
+    }
+
+    if (!champ) return;
+    this.winnerRecord = {
+      id: champ.id,
+      name: champ.name,
+      colorHex: champ.colorHex,
+      timeSec: this.simTime,
+      seed: this.cfg.seed,
+    };
+    this.events.emit('winnerFound', {
+      entityId: champ.id,
+      name: champ.name,
+      colorHex: champ.colorHex,
+      simTime: this.simTime,
+      seed: this.cfg.seed,
+    });
+  }
+}
+
+export type { RulePlugin };

@@ -1,0 +1,299 @@
+import { DEFAULT_AUDIO_CONFIG } from '../engine/constants';
+import type { AudioConfig } from '../engine/types';
+import {
+  createBrownNoiseBuffer,
+  createMasterAudioChain,
+  mapCollisionPitch,
+  synthesizeCue,
+  type MasterAudioChain,
+} from './synthGraph';
+
+const MAX_CONCURRENT_COLLISION_VOICES = 12;
+const PITCH_BAND_COOLDOWN_MS = 25;
+const MIN_COLLISION_IMPULSE = 1.6;
+
+/**
+ * Live Web Audio API procedural sound engine.
+ * - Lazy autoplay unlock on first user interaction
+ * - Voice polyphony cap (max 12) + 25ms cooldown across 8 pitch bands
+ * - Continuous Low Rumble Bass smoothly gated by lava stage, run state & tab visibility (Guardrail #4)
+ * - Clean node teardown & AudioContext.close() on dispose
+ */
+export class ProceduralAudioEngine {
+  private ctx: AudioContext | null = null;
+  private chain: MasterAudioChain | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
+
+  // Continuous Low Rumble Bass nodes
+  private rumbleNoiseSrc: AudioBufferSourceNode | null = null;
+  private rumbleSubOsc: OscillatorNode | null = null;
+  private rumbleGain: GainNode | null = null;
+
+  private config: AudioConfig = { ...DEFAULT_AUDIO_CONFIG };
+  private activeCollisionVoices = 0;
+  private readonly bandLastPlayedMs = new Float64Array(8);
+  private lastElimSoundMs = 0;
+  private disposed = false;
+
+  private readonly onVisibilityChange = (): void => {
+    if (document.hidden) {
+      this.rampRumbleTo(0);
+    }
+  };
+
+  constructor() {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+  }
+
+  /** Must be called from a user gesture (`pointerdown` / `keydown`) to satisfy browser autoplay policy. */
+  unlock(): void {
+    if (this.disposed || typeof window === 'undefined') return;
+    const AudioCtx =
+      window.AudioContext ??
+      (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    if (!this.ctx) {
+      try {
+        const ctx = new AudioCtx();
+        this.ctx = ctx;
+        this.chain = createMasterAudioChain(ctx, this.config.masterVolume);
+        this.noiseBuffer = createBrownNoiseBuffer(ctx, 2.0);
+        this.initRumbleBus(ctx, this.chain.input, this.noiseBuffer);
+      } catch {
+        return;
+      }
+    }
+
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {
+        // Ignore browser gesture rejections cleanly
+      });
+    }
+  }
+
+  setConfig(next: AudioConfig): void {
+    this.config = { ...next };
+    if (this.ctx && this.chain) {
+      const target = Math.max(0, Math.min(1, this.config.masterVolume / 100));
+      this.chain.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.02);
+      if (this.config.lowRumble <= 0 || this.config.masterVolume <= 0) {
+        this.rampRumbleTo(0);
+      }
+    }
+  }
+
+  playCollision(impulse: number, radiusM: number): void {
+    if (
+      this.disposed ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      this.config.collisionPop <= 0 ||
+      impulse < MIN_COLLISION_IMPULSE
+    ) {
+      return;
+    }
+
+    if (this.activeCollisionVoices >= MAX_CONCURRENT_COLLISION_VOICES) return;
+
+    const nowMs = performance.now();
+    const { band } = mapCollisionPitch(impulse, radiusM);
+    const lastMs = this.bandLastPlayedMs[band] ?? 0;
+    if (nowMs - lastMs < PITCH_BAND_COOLDOWN_MS) return;
+
+    this.bandLastPlayedMs[band] = nowMs;
+    const osc = synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'collision', impulse, radius: radiusM },
+      this.config,
+      this.ctx.currentTime,
+    );
+    if (osc) {
+      this.activeCollisionVoices += 1;
+      osc.onended = () => {
+        this.activeCollisionVoices = Math.max(0, this.activeCollisionVoices - 1);
+      };
+    }
+  }
+
+  playElimination(reason: string): void {
+    if (
+      this.disposed ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      this.config.collisionPop <= 0
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastElimSoundMs < 40) return;
+    this.lastElimSoundMs = nowMs;
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'eliminated', reason },
+      this.config,
+      this.ctx.currentTime,
+      this.noiseBuffer ?? undefined,
+    );
+  }
+
+  playStageChanged(stage: number): void {
+    if (
+      this.disposed ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0
+    ) {
+      return;
+    }
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'stageChanged', stage },
+      this.config,
+      this.ctx.currentTime,
+    );
+  }
+
+  playWinnerFound(): void {
+    if (
+      this.disposed ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0
+    ) {
+      return;
+    }
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'winnerFound' },
+      this.config,
+      this.ctx.currentTime,
+    );
+  }
+
+  /**
+   * Smoothly modulates continuous Low Rumble Bass gain.
+   * Guardrail #4: automatically ramps to 0 when paused, winner found, hidden tab, or lava inactive.
+   */
+  updateRumble(
+    lavaActive: boolean,
+    lavaStage: number,
+    proximity01: number,
+    isRunning: boolean,
+  ): void {
+    if (
+      this.disposed ||
+      !this.ctx ||
+      !this.rumbleGain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      !isRunning ||
+      !lavaActive ||
+      this.config.lowRumble <= 0 ||
+      this.config.masterVolume <= 0
+    ) {
+      this.rampRumbleTo(0);
+      return;
+    }
+
+    const level = Math.max(0, Math.min(1, this.config.lowRumble / 100));
+    const stageFactor = 0.06 + Math.min(3, Math.max(1, lavaStage)) * 0.045;
+    const proxFactor = 0.4 + Math.max(0, Math.min(1, proximity01)) * 0.6;
+    this.rampRumbleTo(level * stageFactor * proxFactor);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
+
+    try {
+      this.rumbleNoiseSrc?.stop();
+      this.rumbleNoiseSrc?.disconnect();
+    } catch {
+      // Node already stopped
+    }
+    try {
+      this.rumbleSubOsc?.stop();
+      this.rumbleSubOsc?.disconnect();
+    } catch {
+      // Node already stopped
+    }
+    try {
+      this.rumbleGain?.disconnect();
+      this.chain?.compressor.disconnect();
+      this.chain?.masterGain.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+
+    this.rumbleNoiseSrc = null;
+    this.rumbleSubOsc = null;
+    this.rumbleGain = null;
+    this.chain = null;
+    this.noiseBuffer = null;
+
+    if (this.ctx) {
+      const closing = this.ctx;
+      this.ctx = null;
+      void closing.close().catch(() => {
+        // Ignore close errors
+      });
+    }
+  }
+
+  private initRumbleBus(ctx: AudioContext, destination: AudioNode, noiseBuffer: AudioBuffer): void {
+    const rumbleGain = ctx.createGain();
+    rumbleGain.gain.value = 0;
+
+    // Filtered low-frequency noise
+    const noiseSrc = ctx.createBufferSource();
+    noiseSrc.buffer = noiseBuffer;
+    noiseSrc.loop = true;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 115;
+    noiseSrc.connect(lp);
+    lp.connect(rumbleGain);
+
+    // 55 Hz sub-bass oscillator
+    const subOsc = ctx.createOscillator();
+    subOsc.type = 'sine';
+    subOsc.frequency.value = 55;
+    const subGain = ctx.createGain();
+    subGain.gain.value = 0.45;
+    subOsc.connect(subGain);
+    subGain.connect(rumbleGain);
+
+    rumbleGain.connect(destination);
+    noiseSrc.start();
+    subOsc.start();
+
+    this.rumbleNoiseSrc = noiseSrc;
+    this.rumbleSubOsc = subOsc;
+    this.rumbleGain = rumbleGain;
+  }
+
+  private rampRumbleTo(target: number): void {
+    if (!this.ctx || !this.rumbleGain) return;
+    this.rumbleGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.07);
+  }
+}

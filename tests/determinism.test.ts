@@ -1,0 +1,135 @@
+import { describe, expect, it } from 'vitest';
+import { SimulationEngine } from '../src/engine/SimulationEngine';
+import { DEFAULT_SIM_CONFIG, createDefaultRuleStack } from '../src/engine/constants';
+import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
+import { RuleRegistry } from '../src/rules/RulePlugin';
+import type { SimConfig } from '../src/engine/types';
+
+// 2100 ticks = 35s simulated time (past 00:25 Lava Onset with all 4 rules + all 3 appendages active)
+const TICKS = 2100;
+const CONFIG: SimConfig = {
+  ...DEFAULT_SIM_CONFIG,
+  seed: 9421,
+  count: 250,
+  appendages: { legged: true, miniWheel: true, wings: true },
+  rules: createDefaultRuleStack(),
+};
+
+interface Fingerprint {
+  readonly tick: number;
+  readonly states: readonly (readonly [
+    number,
+    number,
+    number,
+    number,
+    boolean,
+    boolean,
+    number | null,
+    readonly (readonly [number, number, number])[],
+  ])[];
+  readonly ranking: readonly number[];
+  readonly names: readonly string[];
+  readonly winnerId: number | null;
+}
+
+function fingerprint(engine: SimulationEngine): Fingerprint {
+  return {
+    tick: engine.tick,
+    states: engine.entities.map(
+      (e) =>
+        [
+          e.x,
+          e.y,
+          e.angle,
+          e.radius,
+          e.alive,
+          e.infected,
+          e.eliminatedAtTick,
+          e.appendageParts.map((p) => [p.x, p.y, p.angle] as const),
+        ] as const,
+    ),
+    ranking: [...engine.getRanking()],
+    names: engine.entities.map((e) => `${e.name}|${e.colorHex}`),
+    winnerId: engine.winner?.id ?? null,
+  };
+}
+
+function runAtSpeed(engine: SimulationEngine, totalTicks: number, ticksPerFrame: number): void {
+  let done = 0;
+  while (done < totalTicks) {
+    const batch = Math.min(ticksPerFrame, totalTicks - done);
+    engine.stepFixedBatch(batch);
+    done += batch;
+  }
+}
+
+describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + all 4 rules active', () => {
+  it('produces bit-identical orb + appendage positions, radii, infection, eliminations & rankings at 1x vs 8x and after reset', async () => {
+    const a = await SimulationEngine.create(buildProceduralTrack, CONFIG, new RuleRegistry());
+    const b = await SimulationEngine.create(buildProceduralTrack, CONFIG, new RuleRegistry());
+    expect(a.entities).toHaveLength(250);
+
+    const elimsA: number[] = [];
+    const elimsB: number[] = [];
+    a.events.on('eliminated', (ev) => elimsA.push(ev.entityId));
+    b.events.on('eliminated', (ev) => elimsB.push(ev.entityId));
+
+    runAtSpeed(a, TICKS, 1); // 1x
+    runAtSpeed(b, TICKS, 8); // 8x
+    const fa = fingerprint(a);
+    const fb = fingerprint(b);
+
+    expect(fa.tick).toBe(TICKS);
+    expect(fb.tick).toBe(TICKS);
+    expect(fb.names).toEqual(fa.names);
+    expect(fb.ranking).toEqual(fa.ranking);
+    expect(elimsB).toEqual(elimsA);
+    for (let i = 0; i < fa.states.length; i++) {
+      expect(fb.states[i]).toEqual(fa.states[i]);
+    }
+
+    // Reset same engine instance (frees WASM world + joints) and replay at 4x → identical.
+    a.reset(CONFIG);
+    expect(a.tick).toBe(0);
+    runAtSpeed(a, TICKS, 4);
+    const fc = fingerprint(a);
+    expect(fc.ranking).toEqual(fa.ranking);
+    for (let i = 0; i < fa.states.length; i++) {
+      expect(fc.states[i]).toEqual(fa.states[i]);
+    }
+
+    a.dispose();
+    b.dispose();
+  });
+
+  it('diverges for a different seed', async () => {
+    const a = await SimulationEngine.create(buildProceduralTrack, CONFIG, new RuleRegistry());
+    const c = await SimulationEngine.create(
+      buildProceduralTrack,
+      { ...CONFIG, seed: 1234 },
+      new RuleRegistry(),
+    );
+    runAtSpeed(a, 180, 1);
+    runAtSpeed(c, 180, 1);
+    expect(fingerprint(c).states).not.toEqual(fingerprint(a).states);
+    a.dispose();
+    c.dispose();
+  });
+
+  it('paces Seed #9421 naturally with default Legged Marbles + all 4 rules and crowns a deterministic winner', async () => {
+    const defaultCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 250,
+      rules: createDefaultRuleStack(),
+    };
+    const e = await SimulationEngine.create(buildProceduralTrack, defaultCfg, new RuleRegistry());
+    e.fastForwardTo(180);
+
+    expect(e.winner).not.toBeNull();
+    expect(e.winner?.timeSec).toBeGreaterThan(25);
+    expect(e.winner?.timeSec).toBeLessThanOrEqual(180);
+    expect(e.aliveCount).toBeLessThanOrEqual(1);
+    e.dispose();
+  });
+});

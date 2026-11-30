@@ -1,0 +1,329 @@
+/**
+ * Canonical domain contracts (docs/ARCHITECTURE.md §3).
+ * Pure type module — no runtime imports.
+ */
+import type RAPIER from '@dimforge/rapier2d-compat';
+import type { PRNG } from './PRNG';
+import type { EventBus } from './EventBus';
+
+export type RapierModule = typeof RAPIER;
+export type RapierWorld = InstanceType<RapierModule['World']>;
+
+export type AppendageType = 'legged' | 'miniWheel' | 'wings';
+export type CameraMode = 'smartDirector' | 'leadCluster' | 'followLeader' | 'fullArena';
+export type FollowWeightKey = 'low' | 'medium' | 'high' | 'locked';
+export type SpeedMultiplier = 1 | 2 | 4 | 8 | 'MAX';
+export type ExportProfileId = '1080p-16:9' | '4k-16:9' | 'shorts-9:16';
+export type AspectRatio = '16:9' | '9:16';
+export type ObstaclePresetId = 'abyssal-plunge' | 'spinner-gauntlet' | 'pinball-drop';
+export type RuleId = 'rising-lava' | 'infection' | 'size-growth' | 'sudden-death-gate';
+export type WatermarkPosition = 'top-left' | 'bottom-left' | 'bottom-center';
+export type VisualThemeId = 'industrial25d' | 'blueprintFlat';
+export type BgImageMode = 'cover' | 'tile';
+
+export interface BgImageConfig {
+  enabled: boolean;
+  mode: BgImageMode;
+  dim: number; // 0.0–0.85
+  parallax: number; // 0.0–0.50
+}
+
+export interface BrandingConfig {
+  watermarkEnabled: boolean;
+  watermarkText: string;
+  watermarkOpacity: number; // 0.20–0.80
+  watermarkPosition: WatermarkPosition;
+  endCardEnabled: boolean;
+  endCardCta: string;
+}
+
+export interface Vec2 {
+  x: number;
+  y: number;
+}
+
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface AppendageConfig {
+  legged: boolean;
+  miniWheel: boolean;
+  wings: boolean;
+}
+
+export interface AudioConfig {
+  collisionPop: number; // 0–100
+  lowRumble: number; // 0–100
+  masterVolume: number; // 0–100
+}
+
+export interface RuleConfigEntry {
+  id: RuleId;
+  enabled: boolean;
+  params: Record<string, number>;
+}
+
+export type RuleStackConfig = RuleConfigEntry[];
+
+export type CameraKeyframeType = 'manual' | 'auto';
+export type CameraKeyframeTransition = 'smooth' | 'linear' | 'cut';
+
+export interface CameraKeyframe {
+  id: string;
+  timeSec: number; // >= 0, sorted chronologically
+  type: CameraKeyframeType;
+  worldX?: number; // world pixels (required when type === 'manual')
+  worldY?: number; // world pixels (required when type === 'manual')
+  zoomMultiplier: number; // 0.7–5.0 relative to fitWidthZoom
+  autoMode?: CameraMode; // used when type === 'auto'
+  transition: CameraKeyframeTransition; // easing from previous keyframe into this keyframe
+  label?: string;
+}
+
+export interface CameraConfig {
+  mode: CameraMode;
+  baseZoom: number; // 0.8–3.5 (default 1.0)
+  smoothZoom: number;
+  followWeight: FollowWeightKey;
+  autoSlowMo: boolean;
+}
+
+/** Engine-level simulation configuration (structural + live physics params + appendages + rule stack). */
+export interface SimConfig {
+  seed: number;
+  count: number;
+  baseRadiusPx: number;
+  elasticity: number;
+  gravity: number;
+  presetId: ObstaclePresetId;
+  obstacleSpacingPx: number;
+  appendages: AppendageConfig;
+  rules: RuleStackConfig;
+}
+
+/** Transform snapshot for a rigid-body appendage part (leg capsule or mini wheel). */
+export interface AppendagePartSnapshot {
+  readonly kind: 'leg' | 'wheel';
+  readonly bodyHandle: number;
+  readonly jointHandle: number;
+  readonly legIndex: number; // 0 or 1 for legs; 0 for wheel
+  readonly radius: number; // meters
+  readonly halfHeight: number; // meters (capsule half-height; 0 for wheel)
+  prevX: number;
+  prevY: number;
+  prevAngle: number;
+  x: number;
+  y: number;
+  angle: number;
+}
+
+export interface EntityRecord {
+  readonly id: number;
+  readonly name: string;
+  readonly colorHex: number;
+  readonly bodyHandle: number;
+  readonly colliderHandle: number;
+  readonly appendageBodyHandles: number[];
+  readonly appendageJointHandles: number[];
+  readonly appendageParts: AppendagePartSnapshot[];
+  readonly hasWings: boolean;
+  readonly wingOffsetTicks: number;
+  readonly phaseOffset: number;
+
+  // Dynamic simulation state
+  alive: boolean;
+  infected: boolean;
+  isPanicking: boolean;
+  radius: number; // meters
+  lastGrowthTick: number;
+  idleTicks: number;
+  eliminatedAtTick: number | null;
+  eliminatedBy: string | null;
+
+  // Transform snapshots (meters / radians) for deterministic visual interpolation
+  prevX: number;
+  prevY: number;
+  prevAngle: number;
+  x: number;
+  y: number;
+  angle: number;
+  vx: number;
+  vy: number;
+  speed: number;
+  progressScore: number; // Higher = closer to lead
+}
+
+export interface TimelineEvent {
+  readonly id: string;
+  readonly timeSec: number;
+  readonly label: string;
+  readonly category: 'spawn' | 'hazard' | 'gate' | 'showdown';
+  triggered: boolean;
+}
+
+export interface WinnerRecord {
+  readonly id: number;
+  readonly name: string;
+  readonly colorHex: number;
+  readonly timeSec: number;
+  readonly seed: number;
+}
+
+export interface SuddenDeathGateRenderState {
+  readonly active: boolean;
+  readonly progress: number;
+  readonly leftWall: Rect;
+  readonly rightWall: Rect;
+}
+
+export interface HazardRenderState {
+  readonly lavaActive: boolean;
+  readonly lavaY: number | null;
+  readonly lavaStage: number;
+  readonly bannerText: string | null;
+  readonly suddenDeathGate: SuddenDeathGateRenderState | null;
+}
+
+export type RunState = 'running' | 'paused' | 'winner' | 'exporting';
+
+export interface TelemetrySnapshot {
+  runState: RunState;
+  fps: number;
+  aliveCount: number;
+  totalCount: number;
+  eliminatedCount: number;
+  infectedCount: number;
+  simTime: number;
+  tick: number;
+  seed: number;
+  physicsStepMs: number;
+  memoryMb: number | null;
+  activeStageBanner: string | null;
+  winner: WinnerRecord | null;
+  timelineEvents: TimelineEvent[];
+}
+
+// ---------------------------------------------------------------------------
+// RulePlugin contracts (Layer 2 `src/rules/`)
+// ---------------------------------------------------------------------------
+
+export interface EntityLookup {
+  readonly all: readonly EntityRecord[];
+  readonly aliveCount: number;
+  get(id: number): EntityRecord | undefined;
+  byCollider(handle: number): EntityRecord | undefined;
+  markInfected(id: number): boolean;
+}
+
+export interface RuleContext {
+  readonly world: RapierWorld;
+  readonly rapier: RapierModule;
+  readonly arena: Arena;
+  readonly entities: EntityLookup;
+  readonly simTime: number;
+  readonly tick: number;
+  readonly dt: number;
+  readonly rng: PRNG;
+  readonly emit: EventBus['emit'];
+  readonly queueEntityRemoval: (entityId: number, reason: string) => void;
+  readonly queueRadiusUpdate: (entityId: number, newRadius: number) => void;
+}
+
+export interface RuleHazardInfo {
+  readonly active: boolean;
+  readonly stage: number;
+  readonly lavaY?: number;
+  readonly bannerText?: string;
+  readonly suddenDeathGate?: SuddenDeathGateRenderState;
+}
+
+export interface RulePlugin {
+  readonly id: RuleId;
+  readonly label: string;
+  enabled: boolean;
+  params: Record<string, number>;
+  onInit?(ctx: RuleContext): void;
+  onPreStep?(ctx: RuleContext): void;
+  onCollision?(ctx: RuleContext, aHandle: number, bHandle: number, impulse: number): void;
+  onContactForce?(ctx: RuleContext, aHandle: number, bHandle: number, forceMagnitude: number): void;
+  onPostStep?(ctx: RuleContext): void;
+  getHazardLevel?(): RuleHazardInfo;
+}
+
+// ---------------------------------------------------------------------------
+// Arena contracts (implemented by Layer 2 `src/obstacles/`, injected into engine)
+// ---------------------------------------------------------------------------
+
+export type ObstacleKind = 'wall' | 'ramp' | 'funnel' | 'splitter' | 'basin' | 'spinner' | 'peg';
+
+export interface Bounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+/** Static obstacle polygon in world meters (closed, convex). */
+export interface StaticObstacleShape {
+  readonly id: number;
+  readonly kind: Exclude<ObstacleKind, 'spinner'>;
+  readonly points: readonly Vec2[];
+}
+
+/** Kinematic rotating obstacle. `angle` is updated by `Arena.preStep`. */
+export interface KinematicObstacle {
+  readonly id: number;
+  readonly kind: 'spinner';
+  readonly centerX: number;
+  readonly centerY: number;
+  readonly radius: number;
+  readonly localPolygons: readonly (readonly Vec2[])[];
+  angle: number;
+}
+
+export interface Arena {
+  readonly presetId: ObstaclePresetId;
+  readonly label: string;
+  /** Interior playable bounds (meters). */
+  readonly bounds: Bounds;
+  /** Region where creatures are spawned (meters). */
+  readonly spawn: Bounds;
+  /** Vertical elevation (meters) where SuddenDeathGate crusher walls mount. */
+  readonly gateZoneY: number;
+  readonly statics: readonly StaticObstacleShape[];
+  readonly kinematics: readonly KinematicObstacle[];
+  /** Drive kinematic bodies toward their pose at `nextSimTime` (called before world.step). */
+  preStep(nextSimTime: number): void;
+}
+
+export interface ArenaBuildParams {
+  readonly world: RapierWorld;
+  readonly rapier: RapierModule;
+  readonly rng: PRNG;
+  readonly presetId: ObstaclePresetId;
+  readonly spacingM: number;
+  readonly spawnCount: number;
+  readonly creatureRadiusM: number;
+}
+
+export type ArenaFactory = (params: ArenaBuildParams) => Arena;
+
+/** Read-only view of the simulation consumed by the renderer / camera / controller. */
+export interface SimulationView {
+  readonly entities: readonly EntityRecord[];
+  readonly arena: Arena;
+  readonly tick: number;
+  readonly simTime: number;
+  readonly seed: number;
+  readonly aliveCount: number;
+  readonly infectedCount: number;
+  readonly hazards: HazardRenderState;
+  readonly winner: WinnerRecord | null;
+  readonly timelineEvents: readonly TimelineEvent[];
+  /** Alive entity ids ordered by rank (#1 first). */
+  getRanking(): readonly number[];
+}

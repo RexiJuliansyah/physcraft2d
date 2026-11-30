@@ -1,0 +1,80 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-bg-void: #090d14;
+  --color-bg-arena: #0d1117;
+  --color-bg-panel: #111827;
+  --color-bg-header: #0f1624;
+  --color-bg-card: #161f30;
+  --color-bg-elevated: #1e293b;
+  --color-border-subtle: rgba(148, 163, 184, 0.14);
+  --color-border-active: rgba(34, 211, 238, 0.45);
+  --color-text-primary: #f8fafc;
+  --color-text-secondary: #94a3b8;
+  --color-text-muted: #64748b;
+  --color-accent-cyan: #22d3ee;
+  --color-accent-lime: #84cc16;
+  --color-accent-lava: #f97316;
+  --color-accent-crimson: #f43f5e;
+  --color-accent-violet: #a855f7;
+  --color-accent-amber: #f59e0b;
+
+  --font-display: 'Space Grotesk', 'Inter', system-ui, sans-serif;
+  --font-sans: 'Inter', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--color-bg-void);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+}
+
+/* Thin dark scrollbars (panels only). */
+.panel-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #334155 transparent;
+}
+.panel-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.panel-scroll::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+.panel-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Slim slider: 4px track, cyan progress, 12px thumb. Progress via --pct. */
+input[type='range'].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(to right, #22d3ee 0%, #22d3ee var(--pct, 0%), #1e293b var(--pct, 0%), #1e293b 100%);
+  outline: none;
+  cursor: pointer;
+}
+input[type='range'].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #e0f7fb;
+  border: 2px solid #22d3ee;
+}
+input[type='range'].studio-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #e0f7fb;
+  border: 2px solid #22d3ee;
+}

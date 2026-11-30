@@ -1,0 +1,349 @@
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_BG_IMAGE_CONFIG,
+  DEFAULT_BRANDING_CONFIG,
+  sanitizeBrandingConfig,
+  sanitizeBrandingLive,
+} from '../src/engine/constants';
+import {
+  STUDIO_CONFIG_VERSION,
+  createDefaultExportBundle,
+  parseStudioConfigJson,
+  serializeStudioConfig,
+} from '../src/store/configSchema';
+import { useStudioStore } from '../src/store/studioStore';
+
+describe('Config JSON Portability & Schema Validation', () => {
+  it('round-trips a customized studio config bundle losslessly', () => {
+    const bundle = createDefaultExportBundle();
+    bundle.simConfig.seed = 77777;
+    bundle.simConfig.count = 320;
+    bundle.simConfig.baseRadiusPx = 15;
+    bundle.simConfig.elasticity = 0.9;
+    bundle.simConfig.gravity = 16.5;
+    bundle.simConfig.presetId = 'pinball-drop';
+    bundle.simConfig.obstacleSpacingPx = 85;
+    bundle.simConfig.appendages = { legged: true, miniWheel: true, wings: true };
+    bundle.aspectRatio = '9:16';
+    bundle.camera = {
+      mode: 'followLeader',
+      baseZoom: 1.75,
+      smoothZoom: 0.65,
+      followWeight: 'locked',
+      autoSlowMo: false,
+    };
+    bundle.cameraKeyframes = [
+      {
+        id: 'kf-1',
+        timeSec: 4.5,
+        type: 'manual',
+        worldX: 640,
+        worldY: 2200,
+        zoomMultiplier: 2.6,
+        transition: 'smooth',
+        label: 'Spinner Close-Up',
+      },
+      {
+        id: 'kf-2',
+        timeSec: 12.0,
+        type: 'auto',
+        autoMode: 'smartDirector',
+        zoomMultiplier: 1.15,
+        transition: 'cut',
+      },
+    ];
+    bundle.fx.visualTheme = 'blueprintFlat';
+    bundle.fx.neonMotionTrails = false;
+    bundle.audio = { collisionPop: 55, lowRumble: 90, masterVolume: 40 };
+    bundle.branding = {
+      watermarkEnabled: true,
+      watermarkText: '@physcraft_custom',
+      watermarkOpacity: 0.65,
+      watermarkPosition: 'bottom-center',
+      endCardEnabled: false,
+      endCardCta: 'DROP A LIKE FOR ROUND 2!',
+    };
+    bundle.bgImage = {
+      enabled: true,
+      mode: 'cover',
+      dim: 0.55,
+      parallax: 0.35,
+    };
+    bundle.autoRestartOnWinner = true;
+
+    const json = serializeStudioConfig(bundle);
+    const parsed = parseStudioConfigJson(json);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle).toEqual(bundle);
+    }
+  });
+
+  it('clamps out-of-range numeric values safely into documented FSD bounds', () => {
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 42,
+        count: 9999,
+        baseRadiusPx: 2,
+        elasticity: 5.0,
+        gravity: -10,
+        presetId: 'spinner-gauntlet',
+        obstacleSpacingPx: 999,
+        appendages: { legged: false, miniWheel: true, wings: false },
+        rules: [
+          { id: 'rising-lava', enabled: true, params: { baseSpeed: 50, onsetTime: -5 } },
+          { id: 'size-growth', enabled: true, params: { growthPerBounce: 99, maxRadius: 200, cooldownMs: 1 } },
+        ],
+      },
+      camera: { mode: 'fullArena', smoothZoom: 4, followWeight: 'low', autoSlowMo: true },
+      audio: { collisionPop: 500, lowRumble: -20, masterVolume: 120 },
+    });
+
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const { simConfig, camera, audio } = parsed.bundle;
+      expect(simConfig.count).toBe(500);
+      expect(simConfig.baseRadiusPx).toBe(6);
+      expect(simConfig.elasticity).toBe(1.0);
+      expect(simConfig.gravity).toBe(0);
+      expect(simConfig.obstacleSpacingPx).toBe(120);
+      expect(simConfig.rules[0]?.params['baseSpeed']).toBe(8.0);
+      expect(simConfig.rules[0]?.params['onsetTime']).toBe(0);
+      expect(simConfig.rules[1]?.params['maxRadius']).toBe(48);
+      expect(simConfig.rules[1]?.params['cooldownMs']).toBe(50);
+      expect(camera.smoothZoom).toBe(1.0);
+      expect(audio).toEqual({ collisionPop: 100, lowRumble: 0, masterVolume: 100 });
+    }
+  });
+
+  it('gracefully rejects malformed JSON, wrong version, or missing simConfig', () => {
+    expect(parseStudioConfigJson('{bad json').ok).toBe(false);
+    expect(parseStudioConfigJson('[]').ok).toBe(false);
+    expect(parseStudioConfigJson(JSON.stringify({ version: 99, simConfig: {} })).ok).toBe(false);
+    expect(parseStudioConfigJson(JSON.stringify({ version: 1 })).ok).toBe(false);
+  });
+
+  it('defaults branding cleanly when importing legacy v1 JSON without branding field', () => {
+    const legacyV1 = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: { seed: 1234, count: 100 },
+      aspectRatio: '16:9',
+      camera: { mode: 'leadCluster', smoothZoom: 0.85, followWeight: 'high', autoSlowMo: true },
+    });
+    const parsed = parseStudioConfigJson(legacyV1);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle.branding).toEqual(DEFAULT_BRANDING_CONFIG);
+      expect(parsed.bundle.bgImage).toEqual(DEFAULT_BG_IMAGE_CONFIG);
+      expect(parsed.bundle.camera.mode).toBe('leadCluster');
+      expect(parsed.bundle.camera.baseZoom).toBe(1.0);
+      expect(parsed.bundle.cameraKeyframes).toEqual([]);
+      expect(parsed.bundle.fx.visualTheme).toBe('industrial25d');
+    }
+
+    // Config omitting camera.mode defaults to Camera System v2 `smartDirector`
+    const omittedCamera = parseStudioConfigJson(
+      JSON.stringify({ version: STUDIO_CONFIG_VERSION, simConfig: { seed: 42 } }),
+    );
+    expect(omittedCamera.ok).toBe(true);
+    if (omittedCamera.ok) {
+      expect(omittedCamera.bundle.camera.mode).toBe('smartDirector');
+    }
+  });
+
+  it('clamps branding opacity/lengths on parse and preserves live spaces/empty text while typing', () => {
+    // Guardrail #1: live sanitizer does NOT trim or empty-fallback
+    const live = sanitizeBrandingLive({
+      watermarkText: '',
+      endCardCta: 'WATCH MORE ',
+      watermarkOpacity: 1.5,
+      watermarkPosition: 'bottom-left',
+    });
+    expect(live.watermarkText).toBe('');
+    expect(live.endCardCta).toBe('WATCH MORE ');
+    expect(live.watermarkOpacity).toBe(0.8);
+
+    // Committed sanitizer trims & restores defaults when empty
+    const committed = sanitizeBrandingConfig(live);
+    expect(committed.watermarkText).toBe(DEFAULT_BRANDING_CONFIG.watermarkText);
+    expect(committed.endCardCta).toBe('WATCH MORE');
+
+    // Out-of-bounds parse payload gets clamped and sanitized
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: { seed: 42 },
+      branding: {
+        watermarkEnabled: true,
+        watermarkText: '   ',
+        watermarkOpacity: 0.01,
+        watermarkPosition: 'invalid-corner',
+        endCardEnabled: true,
+        endCardCta: 'A'.repeat(120),
+      },
+    });
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle.branding.watermarkText).toBe(DEFAULT_BRANDING_CONFIG.watermarkText);
+      expect(parsed.bundle.branding.watermarkOpacity).toBe(0.2);
+      expect(parsed.bundle.branding.watermarkPosition).toBe(DEFAULT_BRANDING_CONFIG.watermarkPosition);
+      expect(parsed.bundle.branding.endCardCta.length).toBe(56);
+    }
+  });
+
+  it('never marks simulation isDirty when updating branding live (Guardrail #5)', () => {
+    const store = useStudioStore.getState();
+    store.applyImportedBundle(createDefaultExportBundle());
+    expect(useStudioStore.getState().isDirty).toBe(false);
+
+    useStudioStore.getState().setBranding({
+      watermarkText: '  ',
+      watermarkPosition: 'bottom-center',
+      watermarkOpacity: 0.7,
+      endCardCta: 'SUBSCRIBE ',
+    });
+    expect(useStudioStore.getState().isDirty).toBe(false);
+    expect(useStudioStore.getState().branding.endCardCta).toBe('SUBSCRIBE ');
+
+    useStudioStore.getState().commitBranding();
+    expect(useStudioStore.getState().isDirty).toBe(false);
+    expect(useStudioStore.getState().branding.watermarkText).toBe(
+      DEFAULT_BRANDING_CONFIG.watermarkText,
+    );
+    expect(useStudioStore.getState().branding.endCardCta).toBe('SUBSCRIBE');
+
+    // Switching Visual Style (`industrial25d` <-> `blueprintFlat`) must never mark isDirty
+    useStudioStore.getState().setVisualTheme('blueprintFlat');
+    expect(useStudioStore.getState().fx.visualTheme).toBe('blueprintFlat');
+    expect(useStudioStore.getState().isDirty).toBe(false);
+    useStudioStore.getState().setVisualTheme('industrial25d');
+    expect(useStudioStore.getState().isDirty).toBe(false);
+
+    // Updating custom background image settings must never mark isDirty
+    useStudioStore.getState().setBgImage({
+      enabled: true,
+      mode: 'cover',
+      dim: 0.65,
+      parallax: 0.4,
+    });
+    expect(useStudioStore.getState().bgImage).toEqual({
+      enabled: true,
+      mode: 'cover',
+      dim: 0.65,
+      parallax: 0.4,
+    });
+    expect(useStudioStore.getState().isDirty).toBe(false);
+    useStudioStore.getState().setBgImage(DEFAULT_BG_IMAGE_CONFIG);
+    expect(useStudioStore.getState().isDirty).toBe(false);
+
+    // Updating Base Zoom, camera keyframes, and Draw Zoom Box state must NEVER mark isDirty
+    useStudioStore.getState().setBaseZoom(2.4);
+    expect(useStudioStore.getState().camera.baseZoom).toBe(2.4);
+    expect(useStudioStore.getState().isDirty).toBe(false);
+
+    useStudioStore.getState().upsertCameraKeyframe({
+      id: 'k-a',
+      timeSec: 5.0,
+      type: 'manual',
+      worldX: 600,
+      worldY: 1800,
+      zoomMultiplier: 2.8,
+      transition: 'smooth',
+    });
+    // Guardrail #2: upserting within 0.05s replaces existing keyframe in place
+    useStudioStore.getState().upsertCameraKeyframe({
+      id: 'k-b',
+      timeSec: 5.03,
+      type: 'manual',
+      worldX: 620,
+      worldY: 1900,
+      zoomMultiplier: 3.1,
+      transition: 'cut',
+    });
+    expect(useStudioStore.getState().cameraKeyframes).toHaveLength(1);
+    expect(useStudioStore.getState().cameraKeyframes[0]?.zoomMultiplier).toBe(3.1);
+    expect(useStudioStore.getState().isDirty).toBe(false);
+
+    // Guardrail #5: switching aspect ratio or opening modals exits Draw Zoom Box cleanly
+    useStudioStore.getState().setZoomBoxMode(true, 'k-a');
+    expect(useStudioStore.getState().isDrawingZoomBox).toBe(true);
+    useStudioStore.getState().setAspectRatio('9:16');
+    expect(useStudioStore.getState().isDrawingZoomBox).toBe(false);
+
+    useStudioStore.getState().setZoomBoxMode(true, null);
+    useStudioStore.getState().setExportModalOpen(true);
+    expect(useStudioStore.getState().isDrawingZoomBox).toBe(false);
+    useStudioStore.getState().setExportModalOpen(false);
+
+    useStudioStore.getState().setZoomBoxMode(true, null);
+    useStudioStore.getState().setSeedHunterModalOpen(true);
+    expect(useStudioStore.getState().isDrawingZoomBox).toBe(false);
+    useStudioStore.getState().setSeedHunterModalOpen(false);
+
+    useStudioStore.getState().clearCameraKeyframes();
+    useStudioStore.getState().setBaseZoom(1.0);
+    useStudioStore.getState().setAspectRatio('16:9');
+    expect(useStudioStore.getState().isDirty).toBe(false);
+  });
+
+  it('clamps camera baseZoom & cameraKeyframes and drops invalid manual entries on JSON parse', () => {
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: { seed: 42 },
+      camera: { mode: 'smartDirector', baseZoom: 9.9, smoothZoom: 0.85, followWeight: 'high', autoSlowMo: true },
+      cameraKeyframes: [
+        { id: 'late', timeSec: 18, type: 'auto', autoMode: 'followLeader', zoomMultiplier: 0.1, transition: 'linear' },
+        { id: 'broken-manual', timeSec: 2, type: 'manual', zoomMultiplier: 2.0, transition: 'smooth' }, // missing worldX/worldY -> dropped
+        { id: 'early', timeSec: -5, type: 'manual', worldX: 500, worldY: 900, zoomMultiplier: 12.0, transition: 'bogus' },
+      ],
+    });
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle.camera.baseZoom).toBe(3.5);
+      expect(parsed.bundle.cameraKeyframes).toHaveLength(2);
+      expect(parsed.bundle.cameraKeyframes[0]).toEqual({
+        id: 'early',
+        timeSec: 0,
+        type: 'manual',
+        worldX: 500,
+        worldY: 900,
+        zoomMultiplier: 5.0,
+        transition: 'smooth',
+      });
+      expect(parsed.bundle.cameraKeyframes[1]).toEqual({
+        id: 'late',
+        timeSec: 18,
+        type: 'auto',
+        autoMode: 'followLeader',
+        zoomMultiplier: 0.7,
+        transition: 'linear',
+      });
+    }
+  });
+
+  it('clamps bgImage dim/parallax and falls back invalid mode safely on JSON parse', () => {
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: { seed: 42 },
+      bgImage: {
+        enabled: false,
+        mode: 'stretch-invalid',
+        dim: 2.5,
+        parallax: -0.4,
+      },
+    });
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle.bgImage).toEqual({
+        enabled: false,
+        mode: 'tile',
+        dim: 0.85,
+        parallax: 0,
+      });
+    }
+  });
+});

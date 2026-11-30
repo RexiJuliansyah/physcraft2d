@@ -1,0 +1,362 @@
+import { describe, expect, it } from 'vitest';
+import { AudioCueRecorder } from '../src/audio/AudioCueRecorder';
+import {
+  DEFAULT_AUDIO_CONFIG,
+  DEFAULT_BRANDING_CONFIG,
+  DEFAULT_CAMERA_CONFIG,
+  DEFAULT_SIM_CONFIG,
+  createDefaultRuleStack,
+} from '../src/engine/constants';
+import { SimulationEngine } from '../src/engine/SimulationEngine';
+import {
+  EXPORT_PROFILES,
+  formatExportFilename,
+  resolveAudioConfig,
+  resolveVideoConfig,
+} from '../src/export/ExportProfiles';
+import {
+  runWebCodecsExport,
+  type ExportProgressSnapshot,
+  type ExportRenderTarget,
+} from '../src/export/WebCodecsExporter';
+import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
+import { RuleRegistry } from '../src/rules/RulePlugin';
+import type { BrandingConfig, SimConfig } from '../src/engine/types';
+
+function createMockRenderTarget(): ExportRenderTarget & {
+  beginCalls: number;
+  renderCalls: number;
+  lastBranding: BrandingConfig | null;
+} {
+  const state = {
+    canvas: {} as HTMLCanvasElement,
+    beginCalls: 0,
+    renderCalls: 0,
+    lastBranding: null as BrandingConfig | null,
+    setFx() {},
+    setBranding(branding: BrandingConfig) {
+      state.lastBranding = branding;
+    },
+    beginExportSession() {
+      state.beginCalls += 1;
+    },
+    notifyElimination() {},
+    notifyStageBanner() {},
+    notifyCollisionImpact() {},
+    triggerShake() {},
+    renderFrame() {
+      state.renderCalls += 1;
+    },
+  };
+  return state;
+}
+
+describe('ExportProfiles & Capability Probing', () => {
+  it('falls back across hardwareAcceleration preferences and codec candidates (Guardrail #3)', async () => {
+    const probed: string[] = [];
+    const resolved = await resolveVideoConfig(EXPORT_PROFILES['4k-16:9'], (cfg) => {
+      probed.push(`${cfg.hardwareAcceleration}:${cfg.codec}`);
+      // Reject all prefer-hardware & no-preference; accept prefer-software avc1.640033
+      const supported =
+        cfg.hardwareAcceleration === 'prefer-software' && cfg.codec === 'avc1.640033';
+      return Promise.resolve({ supported, config: cfg });
+    });
+
+    expect(resolved?.codec).toBe('avc1.640033');
+    expect(resolved?.hardwareAcceleration).toBe('prefer-software');
+    expect(resolved?.width).toBe(3840);
+    expect(resolved?.height).toBe(2160);
+    expect(probed[0]).toBe('prefer-hardware:avc1.640034');
+  });
+
+  it('gracefully returns null when AAC AudioEncoder is unsupported', async () => {
+    const audio = await resolveAudioConfig((cfg) => Promise.resolve({ supported: false, config: cfg }));
+    expect(audio).toBeNull();
+    expect(formatExportFilename(9421, '1080p-16:9')).toBe('physcraft-9421-1080p-16-9.mp4');
+    expect(formatExportFilename(9421, 'shorts-9:16')).toBe('physcraft-9421-shorts-9-16.mp4');
+  });
+});
+
+describe('AudioCueRecorder (Output-Timeline Sync & Polyphony Cap)', () => {
+  it('enforces max 12 concurrent collision voices and 25ms pitch-band cooldown on output timestamps', () => {
+    const rec = new AudioCueRecorder();
+    let accepted = 0;
+    // Try firing 25 collisions at t = 1.000s across distinct impulses/radii
+    for (let i = 0; i < 25; i++) {
+      const ok = rec.recordCollision(1.0, 2 + (i % 12), 0.15 + (i % 5) * 0.15);
+      if (ok) accepted += 1;
+    }
+    // 8 pitch bands max within a single 25ms window, strictly <= 12 concurrent voices
+    expect(accepted).toBeGreaterThan(0);
+    expect(accepted).toBeLessThanOrEqual(12);
+
+    // Same pitch band within 20ms must be rejected; after 30ms accepted
+    const rec2 = new AudioCueRecorder();
+    expect(rec2.recordCollision(2.0, 8.0, 0.3)).toBe(true);
+    expect(rec2.recordCollision(2.02, 8.0, 0.3)).toBe(false);
+    expect(rec2.recordCollision(2.03, 8.0, 0.3)).toBe(true);
+  });
+
+  it('records lava rumble envelope and drops immediately to 0 during winner outro', () => {
+    const rec = new AudioCueRecorder();
+    rec.recordRumble(25.0, true, 1, 0.6, 60, false);
+    rec.recordRumble(25.1, true, 2, 0.8, 60, false);
+    rec.recordRumble(25.15, true, 2, 0.8, 60, true); // outro begins
+    expect(rec.rumbleSamples.length).toBe(3);
+    expect(rec.rumbleSamples[0]?.level).toBeGreaterThan(0);
+    expect(rec.rumbleSamples[2]?.level).toBe(0);
+  });
+});
+
+describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed Parity)', () => {
+  it('closes every VideoFrame, emits 120-frame keyframes, flushes before finalize, and matches 8x winner', async () => {
+    const simConfig: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 25,
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) =>
+        r.id === 'rising-lava' ? { ...r, params: { baseSpeed: 8.0, onsetTime: 0 } } : r,
+      ),
+    };
+
+    // Baseline headless 8x winner for Seed #9421
+    const baseline = await SimulationEngine.create(buildProceduralTrack, simConfig, new RuleRegistry());
+    while (baseline.winner === null && baseline.tick < 6000) {
+      baseline.stepFixedBatch(8);
+    }
+    const expectedWinner = baseline.winner?.name ?? null;
+    baseline.dispose();
+    expect(expectedWinner).not.toBeNull();
+
+    const target = createMockRenderTarget();
+    let framesCreated = 0;
+    let framesClosed = 0;
+    const keyFrameIndices: number[] = [];
+    const lifecycleOrder: string[] = [];
+
+    class MockEncodedVideoChunk {
+      readonly type: 'key' | 'delta';
+      readonly timestamp: number;
+      readonly duration: number;
+      readonly byteLength = 16;
+      constructor(type: 'key' | 'delta', timestamp: number) {
+        this.type = type;
+        this.timestamp = timestamp;
+        this.duration = 16667;
+      }
+      copyTo(dest: BufferSource): void {
+        const view = new Uint8Array(
+          ArrayBuffer.isView(dest) ? dest.buffer : dest,
+          ArrayBuffer.isView(dest) ? dest.byteOffset : 0,
+          16,
+        );
+        view.fill(0x11);
+      }
+    }
+
+    const prevEVC = (globalThis as Record<string, unknown>)['EncodedVideoChunk'];
+    (globalThis as Record<string, unknown>)['EncodedVideoChunk'] = MockEncodedVideoChunk;
+
+    const mockVideoEncoder = (init: VideoEncoderInit): VideoEncoder => {
+      let encodedCount = 0;
+      const enc = {
+        state: 'configured',
+        encodeQueueSize: 0,
+        configure() {},
+        encode(_frame: VideoFrame, opts?: VideoEncoderEncodeOptions) {
+          if (opts?.keyFrame) keyFrameIndices.push(encodedCount);
+          const ts = Math.round((encodedCount * 1_000_000) / 60);
+          const fakeChunk = new MockEncodedVideoChunk(
+            opts?.keyFrame ? 'key' : 'delta',
+            ts,
+          ) as unknown as EncodedVideoChunk;
+          const meta: EncodedVideoChunkMetadata =
+            encodedCount === 0
+              ? {
+                  decoderConfig: {
+                    codec: 'avc1.640028',
+                    codedWidth: 1920,
+                    codedHeight: 1080,
+                    description: new Uint8Array([
+                      1, 100, 0, 40, 255, 225, 0, 4, 103, 100, 0, 40, 1, 0, 2, 104, 238,
+                    ]),
+                  },
+                }
+              : {};
+          encodedCount += 1;
+          init.output(fakeChunk, meta);
+        },
+        flush() {
+          lifecycleOrder.push('videoFlush');
+          return Promise.resolve();
+        },
+        close() {
+          lifecycleOrder.push('videoClose');
+          enc.state = 'closed';
+        },
+      };
+      return enc as unknown as VideoEncoder;
+    };
+
+    const ac = new AbortController();
+    const phases: ExportProgressSnapshot['phase'][] = [];
+
+    let result: Awaited<ReturnType<typeof runWebCodecsExport>>;
+    try {
+      result = await runWebCodecsExport(
+        {
+          profileId: '1080p-16:9',
+          durationMode: 'winner',
+          fixedDurationSec: 5,
+          maxDurationSec: 90,
+          outroFrames: 30, // 0.5s outro for fast unit test
+          simConfig,
+          cameraConfig: { ...DEFAULT_CAMERA_CONFIG, autoSlowMo: true },
+          fx: {
+            visualTheme: 'industrial25d',
+            eyeExpressions: true,
+            showRanksAndNames: true,
+            killFeedOverlay: true,
+            neonMotionTrails: true,
+            screenShake: true,
+          },
+          audioConfig: { ...DEFAULT_AUDIO_CONFIG, masterVolume: 0 }, // video-only for Node test
+          branding: {
+            ...DEFAULT_BRANDING_CONFIG,
+            watermarkPosition: 'bottom-center',
+            endCardCta: 'SUBSCRIBE NOW!',
+          },
+        },
+        target,
+        ac.signal,
+        (snap) => phases.push(snap.phase),
+        {
+          checkWebCodecs: () => true,
+          checkAudioEncoder: () => false,
+          probeVideo: (p) =>
+            Promise.resolve({
+              codec: 'avc1.640028',
+              width: p.width,
+              height: p.height,
+              bitrate: p.bitrate,
+              framerate: 60,
+            }),
+          createVideoEncoder: mockVideoEncoder,
+          createVideoFrame: () => {
+            framesCreated += 1;
+            return {
+              close() {
+                framesClosed += 1;
+              },
+            } as unknown as VideoFrame;
+          },
+        },
+      );
+    } finally {
+      if (prevEVC === undefined) {
+        delete (globalThis as Record<string, unknown>)['EncodedVideoChunk'];
+      } else {
+        (globalThis as Record<string, unknown>)['EncodedVideoChunk'] = prevEVC;
+      }
+    }
+
+    expect(result).not.toBeNull();
+    expect(target.lastBranding?.watermarkPosition).toBe('bottom-center');
+    expect(target.lastBranding?.endCardCta).toBe('SUBSCRIBE NOW!');
+    expect(result?.winnerName).toBe(expectedWinner);
+    expect(framesCreated).toBe(result?.totalFrames);
+    expect(framesClosed).toBe(framesCreated); // Guardrail: 100% VideoFrame.close() parity
+    expect(keyFrameIndices[0]).toBe(0);
+    if ((result?.totalFrames ?? 0) > 120) {
+      expect(keyFrameIndices).toContain(120); // Guardrail #3: 2s GOP keyframes
+    }
+    expect(lifecycleOrder).toEqual(['videoFlush', 'videoClose']); // Guardrail #5
+    expect(phases).toContain('done');
+    expect(result?.bytes).toBeGreaterThan(200);
+
+    // Verify fastStart ISO-BMFF structure: `ftyp` header + `moov` atom preceding `mdat`
+    const mp4Bytes = new Uint8Array(await (result?.blob.arrayBuffer() ?? Promise.resolve(new ArrayBuffer(0))));
+    const latin = Array.from(mp4Bytes.subarray(0, Math.min(mp4Bytes.length, 4096)))
+      .map((b) => String.fromCharCode(b))
+      .join('');
+    expect(latin.includes('ftyp')).toBe(true);
+    expect(latin.includes('moov')).toBe(true);
+  });
+
+  it('cancels cleanly via AbortSignal with zero leaked frames or encoders', async () => {
+    const target = createMockRenderTarget();
+    const ac = new AbortController();
+    let framesCreated = 0;
+    let framesClosed = 0;
+    let encoderClosed = false;
+
+    const result = await runWebCodecsExport(
+      {
+        profileId: 'shorts-9:16',
+        durationMode: 'fixed',
+        fixedDurationSec: 10,
+        maxDurationSec: 30,
+        outroFrames: 30,
+        simConfig: {
+          ...DEFAULT_SIM_CONFIG,
+          count: 20,
+          appendages: { legged: false, miniWheel: false, wings: false },
+        },
+        cameraConfig: { ...DEFAULT_CAMERA_CONFIG },
+        fx: {
+          visualTheme: 'industrial25d',
+          eyeExpressions: true,
+          showRanksAndNames: true,
+          killFeedOverlay: true,
+          neonMotionTrails: true,
+          screenShake: true,
+        },
+        audioConfig: { ...DEFAULT_AUDIO_CONFIG, masterVolume: 0 },
+        branding: { ...DEFAULT_BRANDING_CONFIG },
+      },
+      target,
+      ac.signal,
+      (snap) => {
+        if (snap.renderedFrames >= 16) ac.abort();
+      },
+      {
+        checkWebCodecs: () => true,
+        checkAudioEncoder: () => false,
+        probeVideo: (p) =>
+          Promise.resolve({
+            codec: 'avc1.640028',
+            width: p.width,
+            height: p.height,
+            bitrate: p.bitrate,
+            framerate: 60,
+          }),
+        createVideoEncoder: () =>
+          ({
+            state: 'configured',
+            encodeQueueSize: 0,
+            configure() {},
+            encode() {},
+            flush: () => Promise.resolve(),
+            close() {
+              encoderClosed = true;
+            },
+          }) as unknown as VideoEncoder,
+        createVideoFrame: () => {
+          framesCreated += 1;
+          return {
+            close() {
+              framesClosed += 1;
+            },
+          } as unknown as VideoFrame;
+        },
+      },
+    );
+
+    expect(result).toBeNull();
+    expect(framesCreated).toBeGreaterThanOrEqual(16);
+    expect(framesCreated).toBeLessThan(600);
+    expect(framesClosed).toBe(framesCreated);
+    expect(encoderClosed).toBe(true);
+  });
+});

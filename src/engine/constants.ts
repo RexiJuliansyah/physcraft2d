@@ -1,0 +1,520 @@
+/**
+ * Shared engine constants. Pure TS — safe for headless (Node/Vitest) use.
+ */
+import type {
+  AppendageConfig,
+  AudioConfig,
+  BgImageConfig,
+  BgImageMode,
+  BrandingConfig,
+  CameraConfig,
+  CameraKeyframe,
+  CameraKeyframeTransition,
+  CameraKeyframeType,
+  CameraMode,
+  FollowWeightKey,
+  RuleConfigEntry,
+  RuleId,
+  RuleStackConfig,
+  SimConfig,
+  WatermarkPosition,
+} from './types';
+
+/** Locked fixed physics timestep. NEVER mutate during slow-mo or fast-forward. */
+export const FIXED_DT = 1 / 60;
+
+/** Rapier is tuned for meter-scale units; convert to pixels only at the renderer boundary. */
+export const PIXELS_PER_METER = 40;
+
+export const MAX_ENTITIES = 500;
+
+/** Maximum ticks allowed in a single fast-forward call (safety cap: 5 simulated minutes). */
+export const MAX_FAST_FORWARD_TICKS = 60 * 300;
+
+export const CONFIG_LIMITS = {
+  count: { min: 10, max: 500, step: 10 },
+  baseRadiusPx: { min: 6, max: 24, step: 1 },
+  elasticity: { min: 0.1, max: 1.0, step: 0.05 },
+  gravity: { min: 0, max: 25, step: 0.5 },
+  obstacleSpacingPx: { min: 35, max: 120, step: 5 },
+} as const;
+
+export interface RuleParamDef {
+  readonly key: string;
+  readonly label: string;
+  readonly min: number;
+  readonly max: number;
+  readonly step: number;
+  readonly defaultValue: number;
+  readonly unit: string;
+  readonly structural?: boolean;
+}
+
+export interface RuleMetadata {
+  readonly id: RuleId;
+  readonly label: string;
+  readonly accentHex: string;
+  readonly params: readonly RuleParamDef[];
+}
+
+export const RULE_CATALOG: readonly RuleMetadata[] = [
+  {
+    id: 'rising-lava',
+    label: 'Rising Lava Hazard',
+    accentHex: '#F97316',
+    params: [
+      { key: 'baseSpeed', label: 'Base Speed', min: 0.5, max: 8.0, step: 0.1, defaultValue: 2.8, unit: 'm/s' },
+      { key: 'onsetTime', label: 'Onset Time', min: 0, max: 120, step: 5, defaultValue: 25, unit: 's' },
+    ],
+  },
+  {
+    id: 'infection',
+    label: 'Infection on Touch',
+    accentHex: '#A855F7',
+    params: [
+      {
+        key: 'initialInfected',
+        label: 'Initial Infected',
+        min: 1,
+        max: 10,
+        step: 1,
+        defaultValue: 1,
+        unit: '',
+        structural: true,
+      },
+      { key: 'speedBoost', label: 'Speed Boost', min: 1.0, max: 1.5, step: 0.05, defaultValue: 1.15, unit: 'x' },
+    ],
+  },
+  {
+    id: 'size-growth',
+    label: 'Size Growth on Bounce',
+    accentHex: '#22D3EE',
+    params: [
+      { key: 'growthPerBounce', label: 'Growth / Bounce', min: 0.2, max: 2.0, step: 0.1, defaultValue: 0.5, unit: 'px' },
+      { key: 'maxRadius', label: 'Max Radius', min: 18, max: 48, step: 2, defaultValue: 32, unit: 'px' },
+      { key: 'cooldownMs', label: 'Cooldown', min: 50, max: 500, step: 25, defaultValue: 150, unit: 'ms' },
+    ],
+  },
+  {
+    id: 'sudden-death-gate',
+    label: 'Sudden Death Gate',
+    accentHex: '#F43F5E',
+    params: [
+      { key: 'triggerTime', label: 'Trigger Time', min: 30, max: 180, step: 5, defaultValue: 55, unit: 's' },
+      { key: 'closeDuration', label: 'Close Duration', min: 5, max: 30, step: 1, defaultValue: 15, unit: 's' },
+    ],
+  },
+];
+
+export function createDefaultRuleEntry(id: RuleId): RuleConfigEntry {
+  const meta = RULE_CATALOG.find((r) => r.id === id);
+  const params: Record<string, number> = {};
+  if (meta) {
+    for (const p of meta.params) params[p.key] = p.defaultValue;
+  }
+  return { id, enabled: true, params };
+}
+
+export function createDefaultRuleStack(): RuleStackConfig {
+  return RULE_CATALOG.map((r) => createDefaultRuleEntry(r.id));
+}
+
+export const FOLLOW_WEIGHT_MAP: Readonly<Record<FollowWeightKey, number>> = {
+  low: 0.04,
+  medium: 0.08,
+  high: 0.14,
+  locked: 0.35,
+};
+
+/** Critically damped spring angular frequencies (rad/s) for Camera System v2 pan tracking. */
+export const FOLLOW_SPRING_OMEGA_MAP: Readonly<Record<FollowWeightKey, number>> = {
+  low: 3.2,
+  medium: 5.6,
+  high: 9.2,
+  locked: 22.0,
+};
+
+export const CAMERA_LIMITS = {
+  baseZoom: { min: 0.8, max: 3.5, step: 0.05 },
+  smoothZoom: { min: 0.1, max: 1.0, step: 0.05 },
+  keyframeZoom: { min: 0.7, max: 5.0, step: 0.05 },
+  maxZoomHeadroom: 5.0,
+  maxKeyframes: 64,
+  maxKeyframeLabelLen: 32,
+  keyframeTimeMergeEpsSec: 0.05,
+} as const;
+
+export const DEFAULT_CAMERA_CONFIG: Readonly<CameraConfig> = {
+  mode: 'smartDirector',
+  baseZoom: 1.0,
+  smoothZoom: 0.85,
+  followWeight: 'high',
+  autoSlowMo: true,
+};
+
+/** FSD §2.2 defaults: Legged Marbles enabled, Mini Wheel & Wings disabled. */
+export const DEFAULT_APPENDAGES: Readonly<AppendageConfig> = {
+  legged: true,
+  miniWheel: false,
+  wings: false,
+};
+
+/** FSD §4.4 defaults. */
+export const DEFAULT_AUDIO_CONFIG: Readonly<AudioConfig> = {
+  collisionPop: 75,
+  lowRumble: 60,
+  masterVolume: 80,
+};
+
+export const BRANDING_LIMITS = {
+  watermarkOpacity: { min: 0.2, max: 0.8, step: 0.05 },
+  maxWatermarkTextLen: 32,
+  maxEndCardCtaLen: 56,
+} as const;
+
+export const DEFAULT_BRANDING_CONFIG: Readonly<BrandingConfig> = {
+  watermarkEnabled: true,
+  watermarkText: '@physcraft2d',
+  watermarkOpacity: 0.45,
+  watermarkPosition: 'top-left',
+  endCardEnabled: true,
+  endCardCta: 'SUBSCRIBE FOR MORE PHYSICS BATTLES!',
+};
+
+export const BG_IMAGE_LIMITS = {
+  dim: { min: 0, max: 0.85, step: 0.05 },
+  parallax: { min: 0, max: 0.5, step: 0.05 },
+} as const;
+
+export const DEFAULT_BG_IMAGE_CONFIG: Readonly<BgImageConfig> = {
+  enabled: true,
+  mode: 'tile',
+  dim: 0.4,
+  parallax: 0.25,
+};
+
+export const DEFAULT_SIM_CONFIG: Readonly<SimConfig> = {
+  seed: 9421,
+  count: 250,
+  baseRadiusPx: 12,
+  elasticity: 0.75,
+  gravity: 12.0,
+  presetId: 'abyssal-plunge',
+  obstacleSpacingPx: 65,
+  appendages: { ...DEFAULT_APPENDAGES },
+  rules: createDefaultRuleStack(),
+};
+
+export function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
+  const meta = RULE_CATALOG.find((r) => r.id === entry.id);
+  const params: Record<string, number> = {};
+  if (meta) {
+    for (const p of meta.params) {
+      const raw = entry.params[p.key];
+      const val = typeof raw === 'number' && Number.isFinite(raw) ? raw : p.defaultValue;
+      params[p.key] = clamp(val, p.min, p.max);
+    }
+  }
+  return { id: entry.id, enabled: entry.enabled, params };
+}
+
+export function sanitizeAudioConfig(audio: Partial<AudioConfig> | undefined): AudioConfig {
+  return {
+    collisionPop: Math.round(
+      clamp(
+        typeof audio?.collisionPop === 'number' && Number.isFinite(audio.collisionPop)
+          ? audio.collisionPop
+          : DEFAULT_AUDIO_CONFIG.collisionPop,
+        0,
+        100,
+      ),
+    ),
+    lowRumble: Math.round(
+      clamp(
+        typeof audio?.lowRumble === 'number' && Number.isFinite(audio.lowRumble)
+          ? audio.lowRumble
+          : DEFAULT_AUDIO_CONFIG.lowRumble,
+        0,
+        100,
+      ),
+    ),
+    masterVolume: Math.round(
+      clamp(
+        typeof audio?.masterVolume === 'number' && Number.isFinite(audio.masterVolume)
+          ? audio.masterVolume
+          : DEFAULT_AUDIO_CONFIG.masterVolume,
+        0,
+        100,
+      ),
+    ),
+  };
+}
+
+function isWatermarkPosition(v: unknown): v is WatermarkPosition {
+  return v === 'top-left' || v === 'bottom-left' || v === 'bottom-center';
+}
+
+/**
+ * Live-typing sanitizer (Guardrail #1): clamps opacity and enforces max string lengths
+ * WITHOUT trimming or applying empty-string fallbacks so users can type spaces and clear inputs.
+ */
+export function sanitizeBrandingLive(
+  branding: Partial<BrandingConfig> | null | undefined,
+): BrandingConfig {
+  const rawOpacity =
+    typeof branding?.watermarkOpacity === 'number' && Number.isFinite(branding.watermarkOpacity)
+      ? branding.watermarkOpacity
+      : DEFAULT_BRANDING_CONFIG.watermarkOpacity;
+  const clampedOpacity =
+    Math.round(
+      clamp(
+        rawOpacity,
+        BRANDING_LIMITS.watermarkOpacity.min,
+        BRANDING_LIMITS.watermarkOpacity.max,
+      ) * 100,
+    ) / 100;
+
+  const posRaw: unknown = branding?.watermarkPosition;
+  const watermarkPosition: WatermarkPosition = isWatermarkPosition(posRaw)
+    ? posRaw
+    : DEFAULT_BRANDING_CONFIG.watermarkPosition;
+
+  const watermarkText =
+    typeof branding?.watermarkText === 'string'
+      ? branding.watermarkText.slice(0, BRANDING_LIMITS.maxWatermarkTextLen)
+      : DEFAULT_BRANDING_CONFIG.watermarkText;
+
+  const endCardCta =
+    typeof branding?.endCardCta === 'string'
+      ? branding.endCardCta.slice(0, BRANDING_LIMITS.maxEndCardCtaLen)
+      : DEFAULT_BRANDING_CONFIG.endCardCta;
+
+  return {
+    watermarkEnabled:
+      typeof branding?.watermarkEnabled === 'boolean'
+        ? branding.watermarkEnabled
+        : DEFAULT_BRANDING_CONFIG.watermarkEnabled,
+    watermarkText,
+    watermarkOpacity: clampedOpacity,
+    watermarkPosition,
+    endCardEnabled:
+      typeof branding?.endCardEnabled === 'boolean'
+        ? branding.endCardEnabled
+        : DEFAULT_BRANDING_CONFIG.endCardEnabled,
+    endCardCta,
+  };
+}
+
+/**
+ * Committed sanitizer used on input blur, inside `HudOverlayLayer` rendering, and in
+ * `configSchema.ts` serialize/parse: trims text and applies default fallbacks when empty.
+ */
+export function sanitizeBrandingConfig(
+  branding: Partial<BrandingConfig> | null | undefined,
+): BrandingConfig {
+  const live = sanitizeBrandingLive(branding);
+  const trimmedHandle = live.watermarkText.trim();
+  const trimmedCta = live.endCardCta.trim();
+  return {
+    ...live,
+    watermarkText: trimmedHandle.length > 0 ? trimmedHandle : DEFAULT_BRANDING_CONFIG.watermarkText,
+    endCardCta: trimmedCta.length > 0 ? trimmedCta : DEFAULT_BRANDING_CONFIG.endCardCta,
+  };
+}
+
+function isBgImageMode(v: unknown): v is BgImageMode {
+  return v === 'cover' || v === 'tile';
+}
+
+export function sanitizeBgImageConfig(
+  input: Partial<BgImageConfig> | null | undefined,
+): BgImageConfig {
+  const modeRaw: unknown = input?.mode;
+  const rawDim =
+    typeof input?.dim === 'number' && Number.isFinite(input.dim)
+      ? input.dim
+      : DEFAULT_BG_IMAGE_CONFIG.dim;
+  const rawParallax =
+    typeof input?.parallax === 'number' && Number.isFinite(input.parallax)
+      ? input.parallax
+      : DEFAULT_BG_IMAGE_CONFIG.parallax;
+  return {
+    enabled:
+      typeof input?.enabled === 'boolean' ? input.enabled : DEFAULT_BG_IMAGE_CONFIG.enabled,
+    mode: isBgImageMode(modeRaw) ? modeRaw : DEFAULT_BG_IMAGE_CONFIG.mode,
+    dim:
+      Math.round(clamp(rawDim, BG_IMAGE_LIMITS.dim.min, BG_IMAGE_LIMITS.dim.max) * 100) / 100,
+    parallax:
+      Math.round(
+        clamp(rawParallax, BG_IMAGE_LIMITS.parallax.min, BG_IMAGE_LIMITS.parallax.max) * 100,
+      ) / 100,
+  };
+}
+
+function isCameraMode(v: unknown): v is CameraMode {
+  return v === 'smartDirector' || v === 'leadCluster' || v === 'followLeader' || v === 'fullArena';
+}
+
+function isFollowWeight(v: unknown): v is FollowWeightKey {
+  return v === 'low' || v === 'medium' || v === 'high' || v === 'locked';
+}
+
+function isCameraKeyframeType(v: unknown): v is CameraKeyframeType {
+  return v === 'manual' || v === 'auto';
+}
+
+function isCameraKeyframeTransition(v: unknown): v is CameraKeyframeTransition {
+  return v === 'smooth' || v === 'linear' || v === 'cut';
+}
+
+export function sanitizeCameraConfig(
+  input: Partial<CameraConfig> | null | undefined,
+): CameraConfig {
+  const modeRaw: unknown = input?.mode;
+  const weightRaw: unknown = input?.followWeight;
+  const rawBaseZoom =
+    typeof input?.baseZoom === 'number' && Number.isFinite(input.baseZoom)
+      ? input.baseZoom
+      : DEFAULT_CAMERA_CONFIG.baseZoom;
+  const rawSmoothZoom =
+    typeof input?.smoothZoom === 'number' && Number.isFinite(input.smoothZoom)
+      ? input.smoothZoom
+      : DEFAULT_CAMERA_CONFIG.smoothZoom;
+
+  return {
+    mode: isCameraMode(modeRaw) ? modeRaw : DEFAULT_CAMERA_CONFIG.mode,
+    baseZoom:
+      Math.round(clamp(rawBaseZoom, CAMERA_LIMITS.baseZoom.min, CAMERA_LIMITS.baseZoom.max) * 100) /
+      100,
+    smoothZoom:
+      Math.round(
+        clamp(rawSmoothZoom, CAMERA_LIMITS.smoothZoom.min, CAMERA_LIMITS.smoothZoom.max) * 100,
+      ) / 100,
+    followWeight: isFollowWeight(weightRaw) ? weightRaw : DEFAULT_CAMERA_CONFIG.followWeight,
+    autoSlowMo:
+      typeof input?.autoSlowMo === 'boolean' ? input.autoSlowMo : DEFAULT_CAMERA_CONFIG.autoSlowMo,
+  };
+}
+
+export function sanitizeCameraKeyframe(
+  raw: unknown,
+  fallbackId: string,
+): CameraKeyframe | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const timeRaw = rec['timeSec'];
+  if (typeof timeRaw !== 'number' || !Number.isFinite(timeRaw)) return null;
+  const timeSec = Math.round(Math.max(0, timeRaw) * 1000) / 1000;
+
+  const typeRaw: unknown = rec['type'];
+  const type: CameraKeyframeType = isCameraKeyframeType(typeRaw) ? typeRaw : 'manual';
+
+  const wxRaw = rec['worldX'];
+  const wyRaw = rec['worldY'];
+  const hasWorldCoords =
+    typeof wxRaw === 'number' &&
+    Number.isFinite(wxRaw) &&
+    typeof wyRaw === 'number' &&
+    Number.isFinite(wyRaw);
+
+  if (type === 'manual' && !hasWorldCoords) return null;
+
+  const zoomRaw = rec['zoomMultiplier'];
+  const zoomMultiplier =
+    Math.round(
+      clamp(
+        typeof zoomRaw === 'number' && Number.isFinite(zoomRaw) ? zoomRaw : 1.0,
+        CAMERA_LIMITS.keyframeZoom.min,
+        CAMERA_LIMITS.keyframeZoom.max,
+      ) * 100,
+    ) / 100;
+
+  const transRaw: unknown = rec['transition'];
+  const transition: CameraKeyframeTransition = isCameraKeyframeTransition(transRaw)
+    ? transRaw
+    : 'smooth';
+
+  const idRaw = rec['id'];
+  const id = typeof idRaw === 'string' && idRaw.trim().length > 0 ? idRaw.trim().slice(0, 64) : fallbackId;
+
+  const autoModeRaw: unknown = rec['autoMode'];
+  const labelRaw = rec['label'];
+  const label =
+    typeof labelRaw === 'string' && labelRaw.trim().length > 0
+      ? labelRaw.trim().slice(0, CAMERA_LIMITS.maxKeyframeLabelLen)
+      : undefined;
+
+  const out: CameraKeyframe = {
+    id,
+    timeSec,
+    type,
+    zoomMultiplier,
+    transition,
+  };
+
+  if (type === 'manual' && hasWorldCoords) {
+    out.worldX = Math.round(wxRaw * 100) / 100;
+    out.worldY = Math.round(wyRaw * 100) / 100;
+  } else if (type === 'auto' && isCameraMode(autoModeRaw)) {
+    out.autoMode = autoModeRaw;
+  }
+  if (label !== undefined) {
+    out.label = label;
+  }
+  return out;
+}
+
+/** Validates, deduplicates by ID, caps to maxKeyframes, and sorts chronologically by `timeSec`. */
+export function sanitizeCameraKeyframes(input: unknown): CameraKeyframe[] {
+  if (!Array.isArray(input)) return [];
+  const seenIds = new Set<string>();
+  const out: CameraKeyframe[] = [];
+
+  for (let i = 0; i < input.length && out.length < CAMERA_LIMITS.maxKeyframes; i++) {
+    const item: unknown = input[i];
+    const kf = sanitizeCameraKeyframe(item, `kf-${i + 1}`);
+    if (!kf) continue;
+    let uniqueId = kf.id;
+    let suffix = 2;
+    while (seenIds.has(uniqueId)) {
+      uniqueId = `${kf.id}-${suffix}`;
+      suffix += 1;
+    }
+    seenIds.add(uniqueId);
+    out.push(uniqueId === kf.id ? kf : { ...kf, id: uniqueId });
+  }
+
+  out.sort((a, b) => a.timeSec - b.timeSec || a.id.localeCompare(b.id));
+  return out;
+}
+
+/** Clamp every structural/live parameter, appendages, and rule stack into documented FSD ranges. */
+export function sanitizeConfig(c: SimConfig): SimConfig {
+  const L = CONFIG_LIMITS;
+  const seen = new Set<RuleId>();
+  const rules: RuleStackConfig = [];
+  for (const r of c.rules) {
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
+    rules.push(sanitizeRuleEntry(r));
+  }
+  return {
+    seed: c.seed >>> 0,
+    count: Math.round(clamp(c.count, L.count.min, L.count.max)),
+    baseRadiusPx: clamp(c.baseRadiusPx, L.baseRadiusPx.min, L.baseRadiusPx.max),
+    elasticity: clamp(c.elasticity, L.elasticity.min, L.elasticity.max),
+    gravity: clamp(c.gravity, L.gravity.min, L.gravity.max),
+    presetId: c.presetId,
+    obstacleSpacingPx: clamp(c.obstacleSpacingPx, L.obstacleSpacingPx.min, L.obstacleSpacingPx.max),
+    appendages: {
+      legged: c.appendages.legged,
+      miniWheel: c.appendages.miniWheel,
+      wings: c.appendages.wings,
+    },
+    rules,
+  };
+}
