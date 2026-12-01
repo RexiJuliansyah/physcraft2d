@@ -401,6 +401,8 @@ describe('Config JSON Portability & Schema Validation', () => {
         coreRadius: 56,
         mode: 1,
         drift: 0,
+        anchorX: 0.5,
+        anchorY: 0.5,
       });
 
       // Lossless serialize -> parse round-trip
@@ -567,5 +569,62 @@ describe('Config JSON Portability & Schema Validation', () => {
     });
     const legacyParsed = parseStudioConfigJson(legacy);
     expect(legacyParsed.ok).toBe(true);
+  });
+
+  it('supports multi-direction rising-lava (numeric, string, risingLava alias) and blackHole anchorX/anchorY clamping with legacy fallback', () => {
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 77,
+        rules: [
+          {
+            id: 'risingLava', // camelCase alias
+            enabled: true,
+            params: { baseSpeed: 4.0, onsetTime: 10, direction: 'left' },
+          },
+          {
+            id: 'blackHole',
+            enabled: true,
+            params: {
+              onsetTime: 5,
+              drift: false,
+              anchorX: -0.5, // clamps to 0.1
+              anchorY: 1.8, // clamps to 0.9
+            },
+          },
+        ],
+      },
+    });
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const lava = parsed.bundle.simConfig.rules.find((r) => r.id === 'rising-lava');
+      expect(lava?.params['direction']).toBe(2); // 'left'
+      const bh = parsed.bundle.simConfig.rules.find((r) => r.id === 'blackHole');
+      expect(bh?.params['anchorX']).toBe(0.1);
+      expect(bh?.params['anchorY']).toBe(0.9);
+
+      const reparsed = parseStudioConfigJson(serializeStudioConfig(parsed.bundle));
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.bundle.simConfig.rules).toEqual(parsed.bundle.simConfig.rules);
+      }
+    }
+
+    // Legacy v1 JSON omitting direction on rising-lava defaults cleanly to 0 ('auto')
+    const legacyLava = parseStudioConfigJson(
+      JSON.stringify({
+        version: STUDIO_CONFIG_VERSION,
+        simConfig: {
+          seed: 9421,
+          rules: [{ id: 'rising-lava', enabled: true, params: { baseSpeed: 2.8, onsetTime: 25 } }],
+        },
+      }),
+    );
+    expect(legacyLava.ok).toBe(true);
+    if (legacyLava.ok) {
+      const lava = legacyLava.bundle.simConfig.rules.find((r) => r.id === 'rising-lava');
+      expect(lava?.params['direction']).toBe(0);
+    }
   });
 });

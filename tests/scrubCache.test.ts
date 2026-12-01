@@ -397,6 +397,7 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         laserMeta: new Uint8Array([0, 0]),
         laserData: new Float32Array(2 * 10),
         lavaY: new Float32Array([Number.NaN, Number.NaN]),
+        lavaDirection: new Uint8Array([0, 0]),
         lavaStage: new Uint8Array([0, 0]),
         aliveCounts: new Uint16Array([0, 0]),
         infectedCounts: new Uint16Array([0, 0]),
@@ -738,6 +739,109 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
 
       // Idle again after sweep finishes (t=5.4s) -> null
       expect(cache.materializeSimulationView(5.4, scratch)?.laserSweeper).toBeNull();
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  it('captures & interpolates horizontal Left-to-Right lava fronts and never blends mismatched directions (Guardrail #5)', async () => {
+    const cfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 30,
+      presetId: 'hydraulic-crusher',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) =>
+        r.id === 'rising-lava'
+          ? { ...r, enabled: true, params: { baseSpeed: 6.0, onsetTime: 1, direction: 0 } }
+          : { ...r, enabled: false },
+      ),
+    };
+    const engine = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    try {
+      const entityMeta = extractEntityMeta(engine.entities);
+      const baseEvents = engine.cloneTimelineEvents();
+      const cache = new ScrubCache({
+        seed: engine.seed,
+        entityCount: engine.entities.length,
+        kinematicCount: engine.arena.kinematics.length,
+        pistonCount: engine.pistons.length,
+        survivalRanking: false,
+      });
+      const builder = new ScrubChunkBuilder(
+        engine.entities.length,
+        engine.arena.kinematics.length,
+        32,
+        engine.pistons.length,
+      );
+      builder.captureFrame(engine);
+      for (let i = 0; i < 15; i++) {
+        engine.stepFixedBatch(SCRUB_SAMPLE_STRIDE_TICKS);
+        builder.captureFrame(engine);
+      }
+      const chunk = builder.flush();
+      expect(chunk).not.toBeNull();
+      if (chunk) {
+        const xfers = collectChunkTransferables(chunk);
+        expect(xfers).toContain(chunk.lavaDirection.buffer);
+        cache.appendChunk(chunk);
+        expect(cache.estimatedBytes).toBeGreaterThanOrEqual(chunk.lavaDirection.byteLength);
+      }
+
+      const scratch = cache.createScratch(engine.arena, entityMeta, baseEvents);
+      // Before onset (t=0.4s) -> inactive
+      const pre = cache.materializeSimulationView(0.4, scratch);
+      expect(pre?.hazards.lavaActive).toBe(false);
+      expect(pre?.hazards.lavaFront).toBeNull();
+
+      // Active left->right sweep at t=2.0s and t=2.2s -> midpoint 2.1s smoothly interpolated, lavaY === null
+      const f0 = cache.materializeSimulationView(2.0, scratch)?.hazards.lavaFront ?? 0;
+      const f1 = cache.materializeSimulationView(2.2, scratch)?.hazards.lavaFront ?? 0;
+      const mid = cache.materializeSimulationView(2.1, scratch);
+      expect(mid?.hazards.lavaActive).toBe(true);
+      expect(mid?.hazards.lavaDirection).toBe('left');
+      expect(mid?.hazards.lavaY).toBeNull();
+      expect(mid?.hazards.lavaFront).toBeCloseTo((f0 + f1) * 0.5, 4);
+
+      // Guardrail #5: mismatched direction frames (left=2 -> bottom=1) snap cleanly without blending X & Y
+      const synth = new ScrubCache({ seed: 1, entityCount: 0, kinematicCount: 0, survivalRanking: false });
+      synth.appendChunk({
+        frameCount: 2,
+        entityCount: 0,
+        kinematicCount: 0,
+        pistonCount: 0,
+        ticks: new Int32Array([0, 60]),
+        simTimes: new Float32Array([0, 1]),
+        entityData: new Float32Array(0),
+        spinnerAngles: new Float32Array(0),
+        pistonPositions: new Float32Array(0),
+        gateData: new Float32Array(2 * 10),
+        blackHoleData: new Float32Array(2 * 6),
+        blackHoleMode: new Uint8Array([0, 0]),
+        gravityFlipPhase: new Uint8Array([0, 0]),
+        gravityFlipData: new Float32Array(2 * 3),
+        laserPhase: new Uint8Array([0, 0]),
+        laserMeta: new Uint8Array([0, 0]),
+        laserData: new Float32Array(2 * 10),
+        lavaY: new Float32Array([15.0, 90.0]),
+        lavaDirection: new Uint8Array([2, 1]),
+        lavaStage: new Uint8Array([1, 1]),
+        aliveCounts: new Uint16Array([0, 0]),
+        infectedCounts: new Uint16Array([0, 0]),
+        top3Ids: new Int32Array([-1, -1, -1, -1, -1, -1]),
+        bannerIndices: new Int16Array([-1, -1]),
+        bannerTable: [],
+      });
+      const sScratch = synth.createScratch(engine.arena, [], []);
+      const at04 = synth.materializeSimulationView(0.4, sScratch);
+      expect(at04?.hazards.lavaDirection).toBe('left');
+      expect(at04?.hazards.lavaFront).toBe(15.0);
+      expect(at04?.hazards.lavaY).toBeNull();
+
+      const at06 = synth.materializeSimulationView(0.6, sScratch);
+      expect(at06?.hazards.lavaDirection).toBe('bottom');
+      expect(at06?.hazards.lavaFront).toBe(90.0);
+      expect(at06?.hazards.lavaY).toBe(90.0);
     } finally {
       engine.dispose();
     }

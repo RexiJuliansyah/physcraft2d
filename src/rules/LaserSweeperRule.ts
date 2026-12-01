@@ -371,8 +371,15 @@ export class LaserSweeperRule implements RulePlugin {
         sumX += e.x;
         count += 1;
       }
-      const maxAnchorX = (arena.finishLineX ?? b.maxX) - 10;
-      const minAnchorX = Math.min(maxAnchorX, b.minX + 12);
+      const lavaDir = ctx.activeLavaDirection ?? 'bottom';
+      const lavaFront = ctx.activeLavaFront ?? null;
+      let maxAnchorX = (arena.finishLineX ?? b.maxX) - 10;
+      let minAnchorX = Math.min(maxAnchorX, b.minX + 12);
+      if (lavaFront !== null && lavaDir === 'left') {
+        minAnchorX = Math.min(maxAnchorX, Math.max(minAnchorX, lavaFront + LAVA_CLEARANCE_M));
+      } else if (lavaFront !== null && lavaDir === 'right') {
+        maxAnchorX = Math.max(minAnchorX, Math.min(maxAnchorX, lavaFront - LAVA_CLEARANCE_M));
+      }
       const rawX = count > 0 ? sumX / count : (minAnchorX + maxAnchorX) * 0.5;
       this.lockedAnchor = clamp(rawX, minAnchorX, maxAnchorX);
     } else {
@@ -383,12 +390,15 @@ export class LaserSweeperRule implements RulePlugin {
         sumY += e.y;
         count += 1;
       }
-      const minAnchorY = b.minY + 10;
-      const lavaCapY =
-        ctx.activeLavaY !== undefined && ctx.activeLavaY !== null
-          ? ctx.activeLavaY - LAVA_CLEARANCE_M
-          : b.maxY - 8;
-      const maxAnchorY = Math.max(minAnchorY, Math.min(b.maxY - 8, lavaCapY));
+      const lavaDir = ctx.activeLavaDirection ?? 'bottom';
+      const lavaFront = ctx.activeLavaFront ?? ctx.activeLavaY ?? null;
+      let minAnchorY = b.minY + 10;
+      let maxAnchorY = b.maxY - 8;
+      if (lavaFront !== null && lavaDir === 'bottom') {
+        maxAnchorY = Math.max(minAnchorY, Math.min(maxAnchorY, lavaFront - LAVA_CLEARANCE_M));
+      } else if (lavaFront !== null && lavaDir === 'top') {
+        minAnchorY = Math.min(maxAnchorY, Math.max(minAnchorY, lavaFront + LAVA_CLEARANCE_M));
+      }
       const rawY = count > 0 ? sumY / count : (minAnchorY + maxAnchorY) * 0.5;
       this.lockedAnchor = clamp(rawY, minAnchorY, maxAnchorY);
     }

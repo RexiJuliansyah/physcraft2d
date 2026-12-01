@@ -15,19 +15,44 @@ import {
   decodeBlackHoleParams,
   decodeGravityFlipParams,
   decodeLaserSweeperParams,
+  decodeLavaDirectionSetting,
   encodeBlackHoleMode,
   encodeLaserSweeperMode,
+  encodeLavaDirectionSetting,
   type RuleMetadata,
 } from '../engine/constants';
 import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
 import { useStudioStore } from '../store/studioStore';
 import { SectionCard, SliderControl, ToggleRow } from './controls';
-import type { ObstaclePresetId, RuleConfigEntry, RuleId } from '../engine/types';
+import type {
+  LavaDirectionSetting,
+  ObstaclePresetId,
+  RuleConfigEntry,
+  RuleId,
+} from '../engine/types';
+
+const LAVA_DIR_OPTIONS: readonly { readonly id: LavaDirectionSetting; readonly label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'bottom', label: 'Bot' },
+  { id: 'left', label: 'Left' },
+  { id: 'right', label: 'Right' },
+  { id: 'top', label: 'Top' },
+];
+
+const LAVA_DIR_SUMMARY: Readonly<Record<LavaDirectionSetting, string>> = {
+  auto: 'Auto',
+  bottom: 'Bottom',
+  left: 'Left',
+  right: 'Right',
+  top: 'Top',
+};
 
 function formatRuleSummary(entry: RuleConfigEntry): string {
   switch (entry.id) {
-    case 'rising-lava':
-      return `+${(entry.params['baseSpeed'] ?? 2.8).toFixed(1)} m/s • onset ${Math.round(entry.params['onsetTime'] ?? 25)}s`;
+    case 'rising-lava': {
+      const dir = decodeLavaDirectionSetting(entry.params['direction']);
+      return `+${(entry.params['baseSpeed'] ?? 2.8).toFixed(1)} m/s • @${Math.round(entry.params['onsetTime'] ?? 25)}s • ${LAVA_DIR_SUMMARY[dir]}`;
+    }
     case 'infection':
       return `${Math.round(entry.params['initialInfected'] ?? 1)} init • ${(entry.params['speedBoost'] ?? 1.15).toFixed(2)}x speed`;
     case 'size-growth':
@@ -128,10 +153,85 @@ function RuleRow({
 
       {expanded ? (
         <div className="space-y-2 border-t border-border-subtle px-2.5 py-2">
-          {entry.id === 'blackHole' ? (
+          {entry.id === 'rising-lava' ? (
+            (() => {
+              const dir = decodeLavaDirectionSetting(entry.params['direction']);
+              const sliderParams = meta.params.filter((p) => p.key !== 'direction');
+              return (
+                <>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Direction</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Rising Lava Direction"
+                      className="grid grid-cols-5 gap-0.5 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      {LAVA_DIR_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-label={`Lava Direction ${LAVA_DIR_SUMMARY[opt.id]}`}
+                          aria-pressed={dir === opt.id}
+                          onClick={() => {
+                            onUpdateParam('direction', encodeLavaDirectionSetting(opt.id));
+                          }}
+                          className={`rounded px-1 py-1 text-[10px] font-medium transition-colors ${
+                            dir === opt.id
+                              ? 'bg-orange-500/25 text-orange-200 ring-1 ring-orange-400/60'
+                              : 'text-text-secondary hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {sliderParams.map((p) => {
+                    const val = entry.params[p.key] ?? p.defaultValue;
+                    const formatted =
+                      p.step < 1
+                        ? `${val.toFixed(p.step <= 0.05 ? 2 : 1)}${p.unit ? ` ${p.unit}` : ''}`
+                        : `${Math.round(val)}${p.unit}`;
+                    return (
+                      <SliderControl
+                        key={p.key}
+                        label={p.label}
+                        value={val}
+                        min={p.min}
+                        max={p.max}
+                        step={p.step}
+                        displayValue={formatted}
+                        onChange={(next) => {
+                          onUpdateParam(p.key, next);
+                        }}
+                        live={!p.structural}
+                      />
+                    );
+                  })}
+                </>
+              );
+            })()
+          ) : entry.id === 'blackHole' ? (
             (() => {
               const bh = decodeBlackHoleParams(entry.params);
-              const sliderParams = meta.params.filter((p) => p.key !== 'mode' && p.key !== 'drift');
+              const sliderParams = meta.params.filter(
+                (p) =>
+                  p.key !== 'mode' &&
+                  p.key !== 'drift' &&
+                  p.key !== 'anchorX' &&
+                  p.key !== 'anchorY',
+              );
               return (
                 <>
                   <div className="space-y-1">
@@ -213,6 +313,35 @@ function RuleRow({
                     }}
                     title="Deterministic sinusoidal patrol inside safe inner arena bounds"
                   />
+
+                  {!bh.drift ? (
+                    <>
+                      <SliderControl
+                        label="Anchor X"
+                        value={bh.anchorX}
+                        min={0.1}
+                        max={0.9}
+                        step={0.05}
+                        displayValue={`${Math.round(bh.anchorX * 100)}%`}
+                        onChange={(next) => {
+                          onUpdateParam('anchorX', next);
+                        }}
+                        live
+                      />
+                      <SliderControl
+                        label="Anchor Y"
+                        value={bh.anchorY}
+                        min={0.1}
+                        max={0.9}
+                        step={0.05}
+                        displayValue={`${Math.round(bh.anchorY * 100)}%`}
+                        onChange={(next) => {
+                          onUpdateParam('anchorY', next);
+                        }}
+                        live
+                      />
+                    </>
+                  ) : null}
                 </>
               );
             })()

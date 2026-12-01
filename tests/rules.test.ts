@@ -7,6 +7,7 @@ import {
   createDefaultRuleStack,
   encodeBlackHoleMode,
   encodeLaserSweeperMode,
+  encodeLavaDirectionSetting,
 } from '../src/engine/constants';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
 import {
@@ -733,5 +734,223 @@ describe('Modular Rule Stack (AC-2)', () => {
       expect(Number.isFinite(e.y)).toBe(true);
     }
     deflectEngine.dispose();
+  });
+
+  it('Multi-Direction Rising Lava supports auto/left/right/top/bottom, respects onsetTime on live direction toggle, and updates panic eyes', async () => {
+    // 1. Horizontal Hydraulic Crusher + Rising Lava Auto -> resolves to 'left' (left->right chase), lavaY === null
+    const horizAutoCfg = makeConfig(
+      ['rising-lava'],
+      {
+        count: 30,
+        seed: 9421,
+        presetId: 'hydraulic-crusher',
+        appendages: { legged: false, miniWheel: false, wings: false },
+      },
+      {
+        'rising-lava': {
+          baseSpeed: 8.0,
+          onsetTime: 3,
+          direction: encodeLavaDirectionSetting('auto'),
+        },
+      },
+    );
+    const hEng = await SimulationEngine.create(buildProceduralTrack, horizAutoCfg, new RuleRegistry());
+    // Guardrail #2: live direction switch BEFORE onsetTime stays inactive (lavaFront === null)
+    hEng.fastForwardTo(1.5);
+    expect(hEng.hazards.lavaActive).toBe(false);
+    expect(hEng.hazards.lavaFront).toBeNull();
+    expect(hEng.hazards.lavaDirection).toBe('left');
+
+    hEng.syncRules(
+      horizAutoCfg.rules.map((r) =>
+        r.id === 'rising-lava'
+          ? { ...r, params: { ...r.params, direction: encodeLavaDirectionSetting('right') } }
+          : r,
+      ),
+    );
+    hEng.stepFixed();
+    expect(hEng.hazards.lavaActive).toBe(false);
+    expect(hEng.hazards.lavaFront).toBeNull();
+    expect(hEng.hazards.lavaDirection).toBe('right');
+
+    // Switch back to Auto ('left') before onset, advance past onset -> sweeps +X and eliminates orbs!
+    hEng.syncRules(horizAutoCfg.rules);
+    let lavaElims = 0;
+    hEng.events.on('eliminated', (ev) => {
+      if (ev.reason === 'Lava') lavaElims += 1;
+    });
+    hEng.fastForwardTo(3.5);
+    expect(hEng.hazards.lavaActive).toBe(true);
+    expect(hEng.hazards.lavaDirection).toBe('left');
+    expect(hEng.hazards.lavaY).toBeNull();
+    const front1 = hEng.hazards.lavaFront ?? -1;
+    expect(front1).toBeGreaterThan(hEng.arena.bounds.minX);
+
+    hEng.fastForwardTo(7.0);
+    expect((hEng.hazards.lavaFront ?? 0) > front1).toBe(true);
+    expect(lavaElims).toBeGreaterThan(0);
+
+    // Live direction toggle AFTER onset resets cleanly to new wall ('top')
+    hEng.syncRules(
+      horizAutoCfg.rules.map((r) =>
+        r.id === 'rising-lava'
+          ? { ...r, params: { ...r.params, direction: encodeLavaDirectionSetting('top') } }
+          : r,
+      ),
+    );
+    hEng.stepFixed();
+    expect(hEng.hazards.lavaDirection).toBe('top');
+    expect(hEng.hazards.lavaFront).toBeCloseTo(hEng.arena.bounds.minY, 0);
+    hEng.dispose();
+
+    // 2. Test 'top' and 'right' eliminations on a compact vertical box
+    for (const dir of ['top', 'right'] as const) {
+      const cfg = makeConfig(
+        ['rising-lava'],
+        { count: 20, seed: 101, appendages: { legged: false, miniWheel: false, wings: false } },
+        {
+          'rising-lava': {
+            baseSpeed: 8.0,
+            onsetTime: 0,
+            direction: encodeLavaDirectionSetting(dir),
+          },
+        },
+      );
+      const eng = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+      let countElim = 0;
+      eng.events.on('eliminated', (ev) => {
+        if (ev.reason === 'Lava') countElim += 1;
+      });
+      eng.fastForwardTo(6.0);
+      expect(eng.hazards.lavaDirection).toBe(dir);
+      expect(eng.hazards.lavaActive).toBe(true);
+      expect(countElim).toBeGreaterThan(0);
+      eng.dispose();
+    }
+  });
+
+  it('Black Hole (drift & custom anchorX/anchorY) and Gravity Flip operate cleanly on horizontal Hydraulic Crusher', async () => {
+    // 1. Custom anchorX/anchorY & safe finishLineX clamp on horizontal 108m x 19m corridor
+    const bhCfg = makeConfig(
+      ['blackHole'],
+      {
+        count: 24,
+        seed: 555,
+        presetId: 'hydraulic-crusher',
+        appendages: { legged: false, miniWheel: false, wings: false },
+      },
+      {
+        blackHole: {
+          onsetTime: 0,
+          pullRadius: 240,
+          pullStrength: 1.5,
+          coreRadius: 30,
+          mode: encodeBlackHoleMode('slingshot'),
+          drift: 0,
+          anchorX: 0.25,
+          anchorY: 0.35,
+        },
+      },
+    );
+    const bhEng = await SimulationEngine.create(buildProceduralTrack, bhCfg, new RuleRegistry());
+    bhEng.fastForwardTo(2.0);
+    const bh = bhEng.blackHole;
+    expect(bh?.active).toBe(true);
+    const finishX = bhEng.arena.finishLineX ?? bhEng.arena.bounds.maxX;
+    // anchorX = 0.25 -> ~25m inside [0, 100m]
+    expect(bh?.x ?? 0).toBeCloseTo(finishX * 0.25, 1);
+    expect(bh?.x ?? 0).toBeLessThan(finishX);
+
+    // Switch live to drift: true -> never crosses finishLineX and stays strictly finite
+    bhEng.syncRules(
+      bhCfg.rules.map((r) =>
+        r.id === 'blackHole' ? { ...r, params: { ...r.params, drift: 1 } } : r,
+      ),
+    );
+    bhEng.fastForwardTo(6.0);
+    expect(Number.isFinite(bhEng.blackHole?.x)).toBe(true);
+    expect(Number.isFinite(bhEng.blackHole?.y)).toBe(true);
+    expect(bhEng.blackHole?.x ?? 999).toBeLessThan(finishX);
+    bhEng.dispose();
+
+    // 2. Guardrail #4: extreme coreRadius on narrow 4m-tall corridor falls back cleanly to midY (zero NaN/inversion)
+    const narrowArena = ({ world, rapier }: Parameters<typeof buildProceduralTrack>[0]) => {
+      world.createCollider(rapier.ColliderDesc.cuboid(10, 0.2).setTranslation(10, 4.2));
+      return {
+        presetId: 'hydraulic-crusher' as const,
+        label: 'Narrow',
+        orientation: 'horizontal' as const,
+        conveyorSpeed: 0,
+        finishLineX: 18,
+        bounds: { minX: 0, minY: 0, maxX: 20, maxY: 4 },
+        spawn: { minX: 2, minY: 1, maxX: 8, maxY: 3 },
+        gateZoneY: 2,
+        statics: [],
+        kinematics: [],
+        pistons: [],
+        boostPads: [],
+        preStep() {},
+      };
+    };
+    const narrowCfg = makeConfig(
+      ['blackHole'],
+      { count: 10, appendages: { legged: false, miniWheel: false, wings: false } },
+      {
+        blackHole: {
+          onsetTime: 0,
+          pullRadius: 200,
+          pullStrength: 1.5,
+          coreRadius: 56, // 1.4m + 1.5m margin = 2.9m > halfHeight (2.0m) -> safeSpanY = 0
+          mode: encodeBlackHoleMode('slingshot'),
+          drift: 0,
+          anchorX: 0.9,
+          anchorY: 0.9,
+        },
+      },
+    );
+    const narrowEng = await SimulationEngine.create(narrowArena, narrowCfg, new RuleRegistry());
+    narrowEng.fastForwardTo(1.0);
+    expect(narrowEng.blackHole?.y).toBeCloseTo(2.0, 4);
+    expect(Number.isFinite(narrowEng.blackHole?.x)).toBe(true);
+    narrowEng.dispose();
+
+    // 3. Gravity Flip on horizontal Hydraulic Crusher cleanly lifts orbs off the floor toward ceiling
+    const gfCfg = makeConfig(
+      ['gravityFlip'],
+      {
+        count: 24,
+        seed: 2025,
+        presetId: 'hydraulic-crusher',
+        appendages: { legged: false, miniWheel: false, wings: false },
+      },
+      {
+        gravityFlip: {
+          onsetTime: 2,
+          intervalSec: 10,
+          flipDurationSec: 3,
+          warningSec: 1,
+          flipStrength: 1.2,
+        },
+      },
+    );
+    const gfEng = await SimulationEngine.create(buildProceduralTrack, gfCfg, new RuleRegistry());
+    gfEng.fastForwardTo(1.8);
+    const aliveBefore = gfEng.entities.filter((e) => e.alive);
+    const avgYBefore = aliveBefore.reduce((s, e) => s + e.y, 0) / Math.max(1, aliveBefore.length);
+
+    gfEng.fastForwardTo(3.4);
+    expect(gfEng.gravityFlip?.phase).toBe('flipped');
+    const aliveDuring = gfEng.entities.filter((e) => e.alive);
+    const avgYDuring = aliveDuring.reduce((s, e) => s + e.y, 0) / Math.max(1, aliveDuring.length);
+    // Orbs cleanly lifted upward toward ceiling (y=1m) from floor (~17m)
+    expect(avgYDuring).toBeLessThan(avgYBefore - 4.0);
+
+    // Restores cleanly back toward floor
+    gfEng.fastForwardTo(6.8);
+    expect(gfEng.gravityFlip?.phase).toBe('normal');
+    const aliveAfter = gfEng.entities.filter((e) => e.alive);
+    const avgYAfter = aliveAfter.reduce((s, e) => s + e.y, 0) / Math.max(1, aliveAfter.length);
+    expect(avgYAfter).toBeGreaterThan(avgYDuring + 4.0);
+    gfEng.dispose();
   });
 });

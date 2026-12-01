@@ -5,6 +5,7 @@ import {
   createDefaultRuleStack,
   encodeBlackHoleMode,
   encodeLaserSweeperMode,
+  encodeLavaDirectionSetting,
 } from '../src/engine/constants';
 import {
   buildProceduralTrack,
@@ -618,5 +619,64 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
     expect(fingerprint(hb)).toEqual(fingerprint(ha));
     ha.dispose();
     hb.dispose();
+  });
+
+  it('replays horizontal Hydraulic Crusher stacked with Auto Left-to-Right Lava, Black Hole & Gravity Flip bit-identically at 1x vs 8x', async () => {
+    const cfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 60,
+      presetId: 'hydraulic-crusher',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) => {
+        if (r.id === 'rising-lava') {
+          return {
+            ...r,
+            enabled: true,
+            params: { baseSpeed: 5.0, onsetTime: 2, direction: encodeLavaDirectionSetting('auto') },
+          };
+        }
+        if (r.id === 'blackHole') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 1,
+              pullRadius: 240,
+              pullStrength: 1.6,
+              coreRadius: 28,
+              mode: encodeBlackHoleMode('slingshot'),
+              drift: 0,
+              anchorX: 0.3,
+              anchorY: 0.45,
+            },
+          };
+        }
+        if (r.id === 'gravityFlip') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 3,
+              intervalSec: 9,
+              flipDurationSec: 2.5,
+              warningSec: 1.5,
+              flipStrength: 1.1,
+            },
+          };
+        }
+        return { ...r, enabled: false };
+      }),
+    };
+
+    const a = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    const b = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    runAtSpeed(a, 420, 1);
+    runAtSpeed(b, 420, 8);
+    expect(a.hazards.lavaDirection).toBe('left');
+    expect(a.hazards.lavaActive).toBe(true);
+    expect(fingerprint(b)).toEqual(fingerprint(a));
+    a.dispose();
+    b.dispose();
   });
 });

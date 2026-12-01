@@ -1,5 +1,6 @@
 import { attachAppendages } from './AppendageFactory';
 import { COLLISION_MASK } from './CollisionGroups';
+import { computeLavaDistanceM } from './constants';
 import type { PRNG } from './PRNG';
 import type {
   AppendageConfig,
@@ -272,8 +273,9 @@ export class EntityManager implements EntityLookup {
     gateZoneY: number,
     pistons: readonly PistonObstacle[] = [],
   ): void {
-    const lavaActive = hazards.lavaActive && hazards.lavaY !== null;
-    const lavaY = hazards.lavaY ?? Number.POSITIVE_INFINITY;
+    const lavaFront = hazards.lavaFront ?? hazards.lavaY;
+    const lavaActive = hazards.lavaActive && lavaFront !== null;
+    const lavaDir = hazards.lavaDirection;
     const gateActive = hazards.suddenDeathGate?.active ?? false;
     const bh = hazards.blackHole;
     const bhPanicActive = Boolean(bh?.active && bh.mode === 'eventHorizon' && bh.intensity > 0.05);
@@ -300,7 +302,10 @@ export class EntityManager implements EntityLookup {
       e.speed = Math.hypot(v.x, v.y);
       e.progressScore = isHorizontal ? t.x : this.survivalRanking ? this.floorY - t.y : t.y;
 
-      const nearLava = lavaActive && lavaY - t.y < LAVA_PANIC_DISTANCE_M;
+      const nearLava =
+        lavaActive &&
+        lavaFront !== null &&
+        computeLavaDistanceM(lavaDir, lavaFront, t.x, t.y) < LAVA_PANIC_DISTANCE_M;
       const nearGate = gateActive && Math.abs(t.y - gateZoneY) < GATE_PANIC_DISTANCE_M;
       const nearBlackHole =
         bhPanicActive && bh !== null && (t.x - bh.x) ** 2 + (t.y - bh.y) ** 2 < bhPanicRadiusSq;

@@ -58,6 +58,8 @@ export interface RuleRunner {
 
 const EMPTY_HAZARDS: HazardRenderState = {
   lavaActive: false,
+  lavaDirection: 'bottom',
+  lavaFront: null,
   lavaY: null,
   lavaStage: 0,
   bannerText: null,
@@ -435,6 +437,8 @@ export class SimulationEngine implements SimulationView {
   private applyConveyorDrive(world: RapierWorld, arena: Arena): void {
     const targetVx = arena.conveyorSpeed;
     if (targetVx <= 0) return;
+    // Skip floor conveyor drive while anti-gravity (Gravity Flip) is active so orbs lift cleanly
+    if (world.gravity.y < 0) return;
     const floorY = arena.bounds.maxY;
     const bandY = floorY - 0.38;
     for (const e of this.entityManager.all) {
@@ -550,6 +554,8 @@ export class SimulationEngine implements SimulationView {
       entities: this.entityManager,
       baseGravity: this.cfg.gravity,
       activeLavaY: h.lavaActive ? h.lavaY : null,
+      activeLavaDirection: h.lavaDirection,
+      activeLavaFront: h.lavaActive ? h.lavaFront : null,
       simTime: this.simTime,
       tick: this.tickCount,
       dt: FIXED_DT,

@@ -735,7 +735,10 @@ export class AutoDirectorCamera {
           : horizBaseZoom * 1.16;
         const tensioned = this.applyLavaTension(
           view,
+          targetX,
           targetY,
+          stableLeader.x * PPM,
+          stableLeader.x * PPM,
           stableLeader.y * PPM,
           stableLeader.y * PPM,
           zoom,
@@ -744,6 +747,7 @@ export class AutoDirectorCamera {
           canvasH,
           vpScale,
         );
+        targetX = tensioned.x;
         targetY = tensioned.y;
         zoom = tensioned.zoom;
         zoom = this.applyDynamicZoomModifiers(zoom, false);
@@ -761,7 +765,10 @@ export class AutoDirectorCamera {
 
       const tensioned = this.applyLavaTension(
         view,
+        targetX,
         targetY,
+        stableLeader.x * PPM,
+        stableLeader.x * PPM,
         stableLeader.y * PPM,
         stableLeader.y * PPM,
         zoom,
@@ -770,6 +777,7 @@ export class AutoDirectorCamera {
         canvasH,
         vpScale,
       );
+      targetX = tensioned.x;
       targetY = tensioned.y;
       zoom = tensioned.zoom;
       zoom = this.applyDynamicZoomModifiers(zoom, false);
@@ -876,12 +884,15 @@ export class AutoDirectorCamera {
       // Bias cleanly toward stable leader so camera leads the pack into upcoming presses
       const leaderBiasX =
         stableLeader ? (stableLeader.x * PPM - clusterX) * (isSmart ? 0.36 : 0.25) : 0;
-      const targetX = clusterX + leaderBiasX + lookAheadX;
+      let targetX = clusterX + leaderBiasX + lookAheadX;
       let targetY = clusterY * 0.22 + centerY * 0.78;
 
       const tensioned = this.applyLavaTension(
         view,
+        targetX,
         targetY,
+        minX,
+        maxX,
         minY,
         maxY,
         desiredZoom,
@@ -890,6 +901,7 @@ export class AutoDirectorCamera {
         canvasH,
         vpScale,
       );
+      targetX = tensioned.x;
       targetY = tensioned.y;
       desiredZoom = tensioned.zoom;
       desiredZoom = this.applyDynamicZoomModifiers(desiredZoom, isSmart);
@@ -918,12 +930,16 @@ export class AutoDirectorCamera {
     // Blend subtle anchor toward stable leader (hysteresis-smoothed) during mid-race
     const leaderBiasX =
       isSmart && stableLeader ? (stableLeader.x * PPM - clusterX) * 0.14 * introEase : 0;
-    const targetX = (clusterX + leaderBiasX + lookAheadX) * 0.4 + centerX * 0.6;
+    const targetX0 = (clusterX + leaderBiasX + lookAheadX) * 0.4 + centerX * 0.6;
+    let targetX = targetX0;
     let targetY = clusterY + lookAheadY;
 
     const tensioned = this.applyLavaTension(
       view,
+      targetX,
       targetY,
+      minX,
+      maxX,
       minY,
       maxY,
       desiredZoom,
@@ -932,6 +948,7 @@ export class AutoDirectorCamera {
       canvasH,
       vpScale,
     );
+    targetX = tensioned.x;
     targetY = tensioned.y;
     desiredZoom = tensioned.zoom;
     desiredZoom = this.applyDynamicZoomModifiers(desiredZoom, isSmart);
@@ -1026,12 +1043,15 @@ export class AutoDirectorCamera {
     const boxCenterX = (minX + maxX) * 0.5 + lookX;
     const boxCenterY = (minY + maxY) * 0.5 + lookY;
 
-    const targetX = isHorizontal ? boxCenterX : boxCenterX * 0.65 + centerX * 0.35;
+    let targetX = isHorizontal ? boxCenterX : boxCenterX * 0.65 + centerX * 0.35;
     let targetY = isHorizontal ? boxCenterY * 0.25 + centerY * 0.75 : boxCenterY;
 
     const tensioned = this.applyLavaTension(
       view,
+      targetX,
       targetY,
+      minX,
+      maxX,
       minY,
       maxY,
       desiredZoom,
@@ -1040,6 +1060,7 @@ export class AutoDirectorCamera {
       canvasH,
       vpScale,
     );
+    targetX = tensioned.x;
     targetY = tensioned.y;
     desiredZoom = tensioned.zoom;
     desiredZoom = this.applyDynamicZoomModifiers(desiredZoom, true);
@@ -1139,14 +1160,18 @@ export class AutoDirectorCamera {
   }
 
   /**
-   * Hazard-Aware Tension Framing:
-   * When Rising Lava is active within `< 20m` below the tracked focus, smoothly biases camera Y
-   * downward and widens zoom slightly so both the tracked pack/finalists and the glowing lava
-   * crest stay visible in the bottom ~15–20% of the safe viewport.
+   * Hazard-Aware Tension Framing (Guardrail #1 — all 4 lava sweep directions):
+   * - `'bottom'`: keeps rising lava crest framed in the bottom ~15–20% of the safe viewport.
+   * - `'top'`: keeps descending top lava front framed in the upper safe band.
+   * - `'left'` / `'right'`: pulls horizontal pan gently toward an approaching molten magma wall
+   *   and widens zoom slightly so both racing orbs and the chasing lava wall stay in frame.
    */
   private applyLavaTension(
     view: SimulationView,
+    targetX: number,
     targetY: number,
+    focusLeftPx: number,
+    focusRightPx: number,
     focusTopPx: number,
     focusBottomPx: number,
     zoom: number,
@@ -1154,39 +1179,93 @@ export class AutoDirectorCamera {
     canvasW: number,
     canvasH: number,
     vpScale: number,
-  ): { readonly y: number; readonly zoom: number } {
+  ): { readonly x: number; readonly y: number; readonly zoom: number } {
     const h = view.hazards;
-    if (!h.lavaActive || h.lavaY === null) return { y: targetY, zoom };
+    const lavaFront = h.lavaFront ?? h.lavaY;
+    if (!h.lavaActive || lavaFront === null) return { x: targetX, y: targetY, zoom };
 
-    const focusBottomM = focusBottomPx / PPM;
-    const lavaDistM = h.lavaY - focusBottomM;
-    if (lavaDistM < -4 || lavaDistM >= LAVA_TENSION_RANGE_M) {
-      return { y: targetY, zoom };
+    const dir = h.lavaDirection;
+    const isPortrait = canvasH > canvasW;
+
+    if (dir === 'bottom') {
+      const focusBottomM = focusBottomPx / PPM;
+      const lavaDistM = lavaFront - focusBottomM;
+      if (lavaDistM < -4 || lavaDistM >= LAVA_TENSION_RANGE_M) {
+        return { x: targetX, y: targetY, zoom };
+      }
+
+      const tension = smoothstep01(1 - Math.max(0, lavaDistM) / LAVA_TENSION_RANGE_M);
+      const opticalCenterY = this.getOpticalCenterY(canvasW, canvasH);
+      const topKeepPx = isPortrait ? 190 * vpScale : 96 * vpScale;
+      const lavaScreenTargetY = isPortrait ? canvasH - 360 * vpScale : canvasH * 0.85;
+      const lavaWorldPx = lavaFront * PPM;
+
+      const neededSpanPx = Math.max(240, lavaWorldPx - focusTopPx);
+      const fitBothZoom = (lavaScreenTargetY - topKeepPx) / neededSpanPx;
+      const minTensionZoom = fitWidthZoom * 0.68;
+      const desiredTensionZoom = Math.max(minTensionZoom, Math.min(zoom * 0.88, fitBothZoom));
+      const widenedZoom = zoom + (desiredTensionZoom - zoom) * tension;
+
+      const camYForLava = lavaWorldPx - (lavaScreenTargetY - opticalCenterY) / widenedZoom;
+      const maxCamYForTop = focusTopPx + (opticalCenterY - topKeepPx) / widenedZoom;
+      const safeCamYForLava = Math.min(camYForLava, maxCamYForTop);
+
+      const yPull = clamp(tension * 1.15, 0, 0.92);
+      const nextY =
+        safeCamYForLava > targetY ? targetY + (safeCamYForLava - targetY) * yPull : targetY;
+      return { x: targetX, y: nextY, zoom: widenedZoom };
     }
 
-    const tension = smoothstep01(1 - Math.max(0, lavaDistM) / LAVA_TENSION_RANGE_M);
-    const isPortrait = canvasH > canvasW;
-    const opticalCenterY = this.getOpticalCenterY(canvasW, canvasH);
-    const topKeepPx = isPortrait ? 190 * vpScale : 96 * vpScale;
-    // Keep lava surface near bottom 15–20% of the safe viewport (above Shorts 320px bottom chrome)
-    const lavaScreenTargetY = isPortrait ? canvasH - 360 * vpScale : canvasH * 0.85;
-    const lavaWorldPx = h.lavaY * PPM;
+    if (dir === 'top') {
+      const focusTopM = focusTopPx / PPM;
+      const lavaDistM = focusTopM - lavaFront;
+      if (lavaDistM < -4 || lavaDistM >= LAVA_TENSION_RANGE_M) {
+        return { x: targetX, y: targetY, zoom };
+      }
+      const tension = smoothstep01(1 - Math.max(0, lavaDistM) / LAVA_TENSION_RANGE_M);
+      const opticalCenterY = this.getOpticalCenterY(canvasW, canvasH);
+      const lavaScreenTargetY = isPortrait ? 200 * vpScale : canvasH * 0.16;
+      const bottomKeepPx = isPortrait ? canvasH - 340 * vpScale : canvasH * 0.86;
+      const lavaWorldPx = lavaFront * PPM;
 
-    // Fit both the top of the focus and the approaching lava crest smoothly without excessive zoom-out
-    const neededSpanPx = Math.max(240, lavaWorldPx - focusTopPx);
-    const fitBothZoom = (lavaScreenTargetY - topKeepPx) / neededSpanPx;
-    const minTensionZoom = fitWidthZoom * 0.68;
-    const desiredTensionZoom = Math.max(minTensionZoom, Math.min(zoom * 0.88, fitBothZoom));
+      const neededSpanPx = Math.max(240, focusBottomPx - lavaWorldPx);
+      const fitBothZoom = (bottomKeepPx - lavaScreenTargetY) / neededSpanPx;
+      const minTensionZoom = fitWidthZoom * 0.68;
+      const desiredTensionZoom = Math.max(minTensionZoom, Math.min(zoom * 0.88, fitBothZoom));
+      const widenedZoom = zoom + (desiredTensionZoom - zoom) * tension;
+
+      const camYForLava = lavaWorldPx + (opticalCenterY - lavaScreenTargetY) / widenedZoom;
+      const yPull = clamp(tension * 0.9, 0, 0.85);
+      const nextY =
+        camYForLava < targetY ? targetY + (camYForLava - targetY) * yPull : targetY;
+      return { x: targetX, y: nextY, zoom: widenedZoom };
+    }
+
+    // Horizontal lava sweeps ('left' -> right, or 'right' -> left)
+    const isLeft = dir === 'left';
+    const focusEdgeM = (isLeft ? focusLeftPx : focusRightPx) / PPM;
+    const lavaDistM = isLeft ? focusEdgeM - lavaFront : lavaFront - focusEdgeM;
+    if (lavaDistM < -4 || lavaDistM >= LAVA_TENSION_RANGE_M) {
+      return { x: targetX, y: targetY, zoom };
+    }
+    const tension = smoothstep01(1 - Math.max(0, lavaDistM) / LAVA_TENSION_RANGE_M);
+    const lavaWorldPx = lavaFront * PPM;
+    const edgeScreenX = isLeft ? canvasW * 0.16 : canvasW * 0.84;
+    const keepOppositeX = isLeft ? canvasW * 0.82 : canvasW * 0.18;
+    const neededSpanPx = Math.max(
+      240,
+      isLeft ? focusRightPx - lavaWorldPx : lavaWorldPx - focusLeftPx,
+    );
+    const fitBothZoom = Math.abs(keepOppositeX - edgeScreenX) / neededSpanPx;
+    const minTensionZoom = fitWidthZoom * 0.76;
+    const desiredTensionZoom = Math.max(minTensionZoom, Math.min(zoom * 0.9, fitBothZoom));
     const widenedZoom = zoom + (desiredTensionZoom - zoom) * tension;
 
-    const camYForLava = lavaWorldPx - (lavaScreenTargetY - opticalCenterY) / widenedZoom;
-    const maxCamYForTop = focusTopPx + (opticalCenterY - topKeepPx) / widenedZoom;
-    const safeCamYForLava = Math.min(camYForLava, maxCamYForTop);
-
-    const yPull = clamp(tension * 1.15, 0, 0.92);
-    const nextY =
-      safeCamYForLava > targetY ? targetY + (safeCamYForLava - targetY) * yPull : targetY;
-    return { y: nextY, zoom: widenedZoom };
+    const camXForLava = lavaWorldPx + (canvasW * 0.5 - edgeScreenX) / widenedZoom;
+    const xPull = clamp(tension * 0.75, 0, 0.75);
+    const pullMatchesDir = isLeft ? camXForLava < targetX : camXForLava > targetX;
+    const nextX = pullMatchesDir ? targetX + (camXForLava - targetX) * xPull : targetX;
+    return { x: nextX, y: targetY, zoom: widenedZoom };
   }
 
   /**

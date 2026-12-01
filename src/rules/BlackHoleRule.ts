@@ -114,14 +114,21 @@ export class BlackHoleRule implements RulePlugin {
     this.active = true;
     this.intensity = intensity;
 
-    // Guardrail #1: convert pixel margin once and add to already-converted coreRadiusM
+    // Guardrail #1 & #4: convert pixel margin once, bound horizontal arenas cleanly before finishLineX,
+    // and guard narrow corridors (minClamp >= maxClamp -> clean fallback to midX / midY).
     const marginM = coreRadiusM + WALL_MARGIN_PX / PIXELS_PER_METER;
     const b = ctx.arena.bounds;
     this.bounds = b;
-    const midX = (b.minX + b.maxX) * 0.5;
+    const effMaxX =
+      ctx.arena.orientation === 'horizontal' && ctx.arena.finishLineX !== null
+        ? Math.min(b.maxX, ctx.arena.finishLineX)
+        : b.maxX;
+    const spanX = Math.max(0, effMaxX - b.minX);
+    const spanY = Math.max(0, b.maxY - b.minY);
+    const midX = (b.minX + effMaxX) * 0.5;
     const midY = (b.minY + b.maxY) * 0.5;
-    const safeSpanX = Math.max(0, (b.maxX - b.minX) * 0.5 - marginM);
-    const safeSpanY = Math.max(0, (b.maxY - b.minY) * 0.5 - marginM);
+    const safeSpanX = Math.max(0, spanX * 0.5 - marginM);
+    const safeSpanY = Math.max(0, spanY * 0.5 - marginM);
     const minClampX = midX - safeSpanX;
     const maxClampX = midX + safeSpanX;
     const minClampY = midY - safeSpanY;
@@ -130,11 +137,17 @@ export class BlackHoleRule implements RulePlugin {
     if (p.drift) {
       const rawX = midX + Math.sin(elapsed * 0.55) * safeSpanX;
       const rawY = midY + Math.sin(elapsed * 0.37 + 1.1) * safeSpanY;
-      this.x = clamp(rawX, minClampX, maxClampX);
-      this.y = clamp(rawY, minClampY, maxClampY);
-    } else {
+      this.x = minClampX >= maxClampX ? midX : clamp(rawX, minClampX, maxClampX);
+      this.y = minClampY >= maxClampY ? midY : clamp(rawY, minClampY, maxClampY);
+    } else if (p.anchorX === 0.5 && p.anchorY === 0.5 && effMaxX === b.maxX) {
+      // Exact bit-identical center placement for legacy stationary default
       this.x = midX;
       this.y = midY;
+    } else {
+      const rawX = b.minX + spanX * p.anchorX;
+      const rawY = b.minY + spanY * p.anchorY;
+      this.x = minClampX >= maxClampX ? midX : clamp(rawX, minClampX, maxClampX);
+      this.y = minClampY >= maxClampY ? midY : clamp(rawY, minClampY, maxClampY);
     }
 
     if (!this.announced) {

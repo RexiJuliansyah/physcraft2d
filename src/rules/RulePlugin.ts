@@ -11,6 +11,7 @@ import type {
   GravityFlipViewState,
   HazardRenderState,
   LaserSweeperViewState,
+  LavaDirection,
   RapierWorld,
   RuleConfigEntry,
   RuleContext,
@@ -116,6 +117,8 @@ export class RuleRegistry {
 
   getHazardState(): HazardRenderState {
     let lavaActive = false;
+    let lavaDirection: LavaDirection = 'bottom';
+    let lavaFront: number | null = null;
     let lavaY: number | null = null;
     let lavaStage = 0;
     let bannerText: string | null = null;
@@ -129,6 +132,8 @@ export class RuleRegistry {
       if (!info) continue;
       if (p.id === 'rising-lava') {
         lavaActive = info.active;
+        lavaDirection = info.lavaDirection ?? 'bottom';
+        lavaFront = info.lavaFront ?? info.lavaY ?? null;
         lavaY = info.lavaY ?? null;
         lavaStage = info.stage;
         if (info.bannerText) bannerText = info.bannerText;
@@ -145,6 +150,8 @@ export class RuleRegistry {
 
     return {
       lavaActive,
+      lavaDirection,
+      lavaFront,
       lavaY,
       lavaStage,
       bannerText,

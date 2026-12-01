@@ -111,6 +111,8 @@ function makeMockView(opts: {
     infectedCount: 0,
     hazards: {
       lavaActive: false,
+      lavaDirection: 'bottom',
+      lavaFront: opts.hazards?.lavaFront ?? opts.hazards?.lavaY ?? null,
       lavaY: null,
       lavaStage: 0,
       bannerText: null,
@@ -640,5 +642,49 @@ describe('Camera System v2 — Smart Auto-Director', () => {
     }
     expect(cam16.x).toBeGreaterThan(x16Early + 2000);
     expect(cam16.x).toBeLessThanOrEqual(106.5 * PPM + 36 - 1920 / cam16.zoom / 2 + 1);
+  });
+
+  it('frames horizontal left-to-right lava tension cleanly without vertical drift (Guardrail #1)', () => {
+    const ents = [
+      makeMockEntity(0, { x: 42, y: 16, progressScore: 42, vx: 2.5 }),
+      makeMockEntity(1, { x: 44, y: 15, progressScore: 44, vx: 2.6 }),
+      makeMockEntity(2, { x: 46, y: 16, progressScore: 46, vx: 2.4 }),
+      makeMockEntity(3, { x: 45, y: 14, progressScore: 45, vx: 2.5 }),
+      makeMockEntity(4, { x: 43, y: 15, progressScore: 43, vx: 2.5 }),
+      makeMockEntity(5, { x: 47, y: 15, progressScore: 47, vx: 2.5 }),
+    ];
+    const noLavaView = makeMockView({
+      orientation: 'horizontal',
+      bounds: { minX: 0, minY: 1, maxX: 108, maxY: 18 },
+      entities: ents,
+      simTime: 10,
+    });
+    const leftLavaView = makeMockView({
+      orientation: 'horizontal',
+      bounds: { minX: 0, minY: 1, maxX: 108, maxY: 18 },
+      entities: ents,
+      simTime: 10,
+      hazards: {
+        lavaActive: true,
+        lavaDirection: 'left',
+        lavaFront: 34, // 8m behind pack in zoomed 9:16 Shorts window (~14m wide)
+        lavaY: null,
+        lavaStage: 1,
+        bannerText: null,
+        suddenDeathGate: null,
+        blackHole: null,
+        gravityFlip: null,
+        laserSweeper: null,
+      },
+    });
+
+    const camNoLava = new AutoDirectorCamera();
+    camNoLava.snapToTarget(noLavaView, 1080, 1920);
+
+    const camLeftLava = new AutoDirectorCamera();
+    camLeftLava.snapToTarget(leftLavaView, 1080, 1920);
+
+    expect(camLeftLava.x).toBeLessThan(camNoLava.x);
+    expect(camLeftLava.zoom).toBeLessThan(camNoLava.zoom);
   });
 });

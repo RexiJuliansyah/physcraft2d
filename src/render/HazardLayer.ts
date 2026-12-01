@@ -12,7 +12,7 @@ import {
   type Texture,
 } from 'pixi.js';
 import { FIXED_DT, PIXELS_PER_METER } from '../engine/constants';
-import type { Arena, SimulationView, VisualThemeId } from '../engine/types';
+import type { Arena, LavaDirection, SimulationView, VisualThemeId } from '../engine/types';
 import { THEME } from './theme';
 
 const PPM = PIXELS_PER_METER;
@@ -110,7 +110,7 @@ void main() {
 }
 `;
 
-// World-space procedural fBm magma shader (Guardrail #1: constant crack scale as lava climbs)
+// World-space procedural fBm magma shader supporting all 4 sweep directions with uniform crack scale
 const LAVA_FRAGMENT_GLSL = `
 precision highp float;
 
@@ -119,7 +119,8 @@ out vec4 finalColor;
 
 uniform float uTime;
 uniform float uStage;
-uniform float uLavaTopY;
+uniform float uDirection; // 0 = bottom, 1 = left, 2 = right, 3 = top
+uniform vec2 uOrigin;
 uniform vec2 uSize;
 
 float hash21(vec2 p) {
@@ -154,20 +155,36 @@ float fbm(vec2 p) {
 
 void main() {
   vec2 localPx = vUV * uSize;
-  vec2 worldPx = vec2(localPx.x, localPx.y + uLavaTopY);
+  vec2 worldPx = localPx + uOrigin;
 
   float amp = 5.5 + uStage * 2.2;
-  float waveY = 28.0
-    + sin(worldPx.x * 0.013 + uTime * 4.4) * amp
-    + sin(worldPx.x * 0.029 - uTime * 3.1) * (amp * 0.45);
+  float isHoriz = step(0.5, uDirection) * step(uDirection, 2.5);
+  float alongPx = mix(worldPx.x, worldPx.y, isHoriz);
+  float waveOff =
+    sin(alongPx * 0.013 + uTime * 4.4) * amp
+    + sin(alongPx * 0.029 - uTime * 3.1) * (amp * 0.45);
 
-  float depthPx = localPx.y - waveY;
+  float depthPx;
+  if (uDirection < 0.5) {
+    // bottom: advances -Y (crest at top of quad)
+    depthPx = localPx.y - (28.0 + waveOff);
+  } else if (uDirection < 1.5) {
+    // left: advances +X (crest at right edge of quad)
+    depthPx = (uSize.x - 28.0 - waveOff) - localPx.x;
+  } else if (uDirection < 2.5) {
+    // right: advances -X (crest at left edge of quad)
+    depthPx = localPx.x - (28.0 + waveOff);
+  } else {
+    // top: advances +Y (crest at bottom edge of quad)
+    depthPx = (uSize.y - 28.0 - waveOff) - localPx.y;
+  }
+
   float bodyMask = smoothstep(-2.5, 2.0, depthPx);
 
-  // Thin glowing molten crest halo just above the surface
+  // Thin glowing molten crest halo just ahead of the advancing surface
   float crestGlow = exp(-max(0.0, -depthPx) * 0.14) * smoothstep(24.0, -2.0, -depthPx) * 0.45;
 
-  // Domain-warped procedural magma in constant world-space pixels (zero vertical stretching)
+  // Domain-warped procedural magma in uniform world-space pixels (zero stretching on 108m x 19m)
   vec2 uvWorld = worldPx * 0.0085;
   float warp = fbm(uvWorld * 1.15 + vec2(uTime * 0.14, -uTime * 0.22));
   float n = fbm(uvWorld * 1.65 + vec2(warp * 1.5 - uTime * 0.11, warp * 1.1 + uTime * 0.16));
@@ -191,7 +208,7 @@ void main() {
   magma = mix(magma, brightLava, surfaceBand * 0.65);
   magma = mix(magma, whiteHot, exp(-max(0.0, depthPx) * 0.24) * 0.92);
 
-  // Subtle translucent visibility near top so obstacles peeking through stay readable
+  // Subtle translucent visibility near front so obstacles peeking through stay readable
   float bodyAlpha = mix(0.76, 0.91, smoothstep(0.0, 180.0, max(0.0, depthPx)));
   vec3 glowCol = mix(brightLava, whiteHot, 0.35);
 
@@ -206,7 +223,8 @@ void main() {
 interface LavaUniformValues {
   uTime: number;
   uStage: number;
-  uLavaTopY: number;
+  uDirection: number;
+  uOrigin: Float32Array;
   uSize: Float32Array;
 }
 
@@ -226,10 +244,15 @@ export class HazardLayer {
   readonly container = new Container();
 
   private readonly gateG = new Graphics();
-  private readonly lavaFallbackG = new Graphics();
+  private readonly bpLavaContainer = new Container();
   private readonly laserContainer = new Container();
   private readonly emberContainer = new Container();
   private readonly particleContainer = new Container();
+
+  // Pre-allocated 2D Blueprint / fallback 4-direction lava nodes (zero per-frame .clear() or allocations)
+  private bpLavaFill: Sprite | null = null;
+  private bpLavaGlow: Sprite | null = null;
+  private bpLavaFrontLine: TilingSprite | null = null;
 
   // Pre-allocated Industrial Laser Sweeper slots (max 2 emitters, zero per-frame redraws/allocations)
   private readonly laserSlots: LaserBeamVisualSlot[] = [];
@@ -252,6 +275,7 @@ export class HazardLayer {
   private arenaMaxXPx = 1920;
   private arenaMinYPx = 0;
   private arenaMaxYPx = 4000;
+  private isHorizontalArena = false;
   private hasArenaBounds = false;
 
   // Pre-allocated Black Hole container inside `underGlowContainer` (strictly behind CreatureLayer)
@@ -303,10 +327,11 @@ export class HazardLayer {
     this.blackHoleContainer.addChild(this.bhSciFiContainer, this.bhBlueprintContainer);
     this.underGlowContainer.addChild(this.gravityFluxContainer, this.blackHoleContainer);
 
+    this.bpLavaContainer.visible = false;
     this.laserContainer.visible = false;
     this.container.addChild(
       this.gateG,
-      this.lavaFallbackG,
+      this.bpLavaContainer,
       this.laserContainer,
       this.emberContainer,
       this.particleContainer,
@@ -361,16 +386,18 @@ export class HazardLayer {
     ug.destroy();
 
     this.underGlowSprite = new Sprite(this.underGlowTex);
+    this.underGlowSprite.anchor.set(0, 1);
     this.underGlowSprite.blendMode = 'add';
     this.underGlowSprite.visible = false;
     this.underGlowContainer.addChild(this.underGlowSprite);
 
-    // 3. Build custom PixiJS v8 WebGL GLSL Molten Magma Mesh (with graceful fallback)
+    // 3. Build custom PixiJS v8 WebGL GLSL Molten Magma Mesh (4-direction uniform world-space UVs)
     try {
       const uniformGroup = new UniformGroup({
         uTime: { value: 0, type: 'f32' },
         uStage: { value: 1, type: 'f32' },
-        uLavaTopY: { value: 0, type: 'f32' },
+        uDirection: { value: 0, type: 'f32' },
+        uOrigin: { value: new Float32Array([0, 0]), type: 'vec2<f32>' },
         uSize: { value: new Float32Array([1280, 600]), type: 'vec2<f32>' },
       });
       const shader = Shader.from({
@@ -465,20 +492,38 @@ export class HazardLayer {
     this.arenaMaxXPx = b.maxX * PPM;
     this.arenaMinYPx = b.minY * PPM;
     this.arenaMaxYPx = b.maxY * PPM;
+    this.isHorizontalArena = arena.orientation === 'horizontal';
     this.hasArenaBounds = true;
     this.layoutGravityRails();
   }
 
   private layoutGravityRails(): void {
+    const shaftW = Math.max(100, this.arenaMaxXPx - this.arenaMinXPx);
     const shaftH = Math.max(100, this.arenaMaxYPx - this.arenaMinYPx);
+    if (this.isHorizontalArena) {
+      // Horizontal corridor: glowing ceiling rail (fading downward) + floor rail (fading upward)
+      if (this.gfRailLeftSprite) {
+        this.gfRailLeftSprite.position.set(this.arenaMinXPx, this.arenaMinYPx);
+        this.gfRailLeftSprite.rotation = -Math.PI * 0.5;
+        this.gfRailLeftSprite.scale.set(-1, shaftW / 32);
+      }
+      if (this.gfRailRightSprite) {
+        this.gfRailRightSprite.position.set(this.arenaMinXPx, this.arenaMaxYPx);
+        this.gfRailRightSprite.rotation = -Math.PI * 0.5;
+        this.gfRailRightSprite.scale.set(1, shaftW / 32);
+      }
+      return;
+    }
+
+    // Vertical shaft: left & right vertical bulkhead rails (inward-fading)
     if (this.gfRailLeftSprite) {
       this.gfRailLeftSprite.position.set(this.arenaMinXPx, this.arenaMinYPx);
-      this.gfRailLeftSprite.width = GF_RAIL_WIDTH_PX;
-      this.gfRailLeftSprite.height = shaftH;
+      this.gfRailLeftSprite.rotation = 0;
+      this.gfRailLeftSprite.scale.set(1, shaftH / 32);
     }
     if (this.gfRailRightSprite) {
-      // Negative width flips the inner-edge gradient to face inward from the right rail
       this.gfRailRightSprite.position.set(this.arenaMaxXPx, this.arenaMinYPx);
+      this.gfRailRightSprite.rotation = 0;
       this.gfRailRightSprite.scale.set(-1, shaftH / 32);
     }
   }
@@ -634,6 +679,29 @@ export class HazardLayer {
     dashG.destroy();
 
     const pTex = this.particleTex ?? this.laserCoreTex;
+
+    // 8d. Pre-allocate 2D Blueprint / shader-fallback 4-direction lava nodes (zero per-frame .clear())
+    this.bpLavaFill = new Sprite(this.laserCoreTex);
+    this.bpLavaFill.anchor.set(0, 0);
+    this.bpLavaFill.tint = THEME.lavaDeep;
+    this.bpLavaFill.alpha = 0.48;
+
+    this.bpLavaGlow = new Sprite(this.laserBeamTex);
+    this.bpLavaGlow.anchor.set(0, 0.5);
+    this.bpLavaGlow.blendMode = 'add';
+    this.bpLavaGlow.tint = THEME.lava;
+    this.bpLavaGlow.alpha = 0.65;
+
+    this.bpLavaFrontLine = new TilingSprite({
+      texture: this.laserDashTex,
+      width: 200,
+      height: 4,
+      anchor: { x: 0, y: 0.5 },
+    });
+    this.bpLavaFrontLine.tint = 0xfef08a;
+    this.bpLavaFrontLine.alpha = 0.96;
+
+    this.bpLavaContainer.addChild(this.bpLavaFill, this.bpLavaGlow, this.bpLavaFrontLine);
 
     for (let i = 0; i < 2; i++) {
       const root = new Container();
@@ -886,13 +954,19 @@ export class HazardLayer {
     this.gravityFluxContainer.visible = false;
     this.blackHoleContainer.visible = false;
     this.laserContainer.visible = false;
+    this.bpLavaContainer.visible = false;
     this.emberContainer.visible = false;
-    this.lavaFallbackG.clear();
     this.gateG.clear();
   }
 
-  /** Spawn pooled splash/spark droplets at world meters `(worldX, worldY)`. */
-  spawnSplash(worldX: number, worldY: number, colorHex: number, reason: string): void {
+  /** Spawn pooled splash/spark droplets at world meters `(worldX, worldY)` oriented along `lavaDirection`. */
+  spawnSplash(
+    worldX: number,
+    worldY: number,
+    colorHex: number,
+    reason: string,
+    lavaDirection: LavaDirection = 'bottom',
+  ): void {
     if (this.particles.length === 0) return;
     const px = worldX * PPM;
     const py = worldY * PPM;
@@ -914,11 +988,25 @@ export class HazardLayer {
       const r2 = this.nextVisualRand();
       const r3 = this.nextVisualRand();
 
-      const angle = -Math.PI * (0.15 + r1 * 0.7);
+      let angle: number;
+      if (reason === 'Lava') {
+        if (lavaDirection === 'top') {
+          angle = Math.PI * (0.15 + r1 * 0.7); // spray downward (+Y)
+        } else if (lavaDirection === 'left') {
+          angle = (r1 - 0.5) * Math.PI * 0.7; // spray rightward (+X)
+        } else if (lavaDirection === 'right') {
+          angle = Math.PI + (r1 - 0.5) * Math.PI * 0.7; // spray leftward (-X)
+        } else {
+          angle = -Math.PI * (0.15 + r1 * 0.7); // spray upward (-Y)
+        }
+      } else {
+        angle = -Math.PI * (0.15 + r1 * 0.7);
+      }
+
       const speed = 130 + r2 * 260;
       p.active = true;
       p.x = px + (r3 - 0.5) * 18;
-      p.y = py;
+      p.y = py + (reason === 'Lava' && (lavaDirection === 'left' || lavaDirection === 'right') ? (r1 - 0.5) * 18 : 0);
       p.vx = Math.cos(angle) * speed;
       p.vy = Math.sin(angle) * speed;
       p.age = 0;
@@ -940,13 +1028,15 @@ export class HazardLayer {
     // Guardrail #3: interpolated visual simTime keeps shader & embers smooth at 60 FPS in 0.25x Slow-Mo
     const visualSimTime = Math.max(0, view.simTime - (1 - alpha) * FIXED_DT);
 
-    // Ensure arena rail bounds stay anchored if bounds changed (Guardrail #4)
+    // Ensure arena rail bounds & orientation stay anchored if arena changed (Guardrail #4)
     const minXPx = b.minX * PPM;
     const maxXPx = b.maxX * PPM;
     const minYPx = b.minY * PPM;
     const maxYPx = b.maxY * PPM;
+    const horizNow = view.arena.orientation === 'horizontal';
     if (
       !this.hasArenaBounds ||
+      horizNow !== this.isHorizontalArena ||
       Math.abs(minXPx - this.arenaMinXPx) > 0.5 ||
       Math.abs(maxXPx - this.arenaMaxXPx) > 0.5 ||
       Math.abs(minYPx - this.arenaMinYPx) > 0.5 ||
@@ -1084,47 +1174,117 @@ export class HazardLayer {
       }
     }
 
-    // 2. Rising Lava (GLSL Shader in `industrial25d`, Graphics wave in `blueprintFlat` or fallback)
-    const lg = this.lavaFallbackG.clear();
-    if (h.lavaActive && h.lavaY !== null) {
-      const topPx = h.lavaY * PPM;
-      const bottomPx = (b.maxY + 8) * PPM;
-      const leftPx = is25d ? b.minX * PPM : (b.minX - 2) * PPM;
-      const rightPx = is25d ? b.maxX * PPM : (b.maxX + 2) * PPM;
+    // 2. Multi-Direction Rising Lava (4-direction GLSL Shader in `industrial25d`, zero-alloc Sprite+TilingSprite in `blueprintFlat`)
+    const lavaFront = h.lavaFront ?? h.lavaY;
+    if (h.lavaActive && lavaFront !== null) {
+      const dir = h.lavaDirection;
+      const frontPx = lavaFront * PPM;
+      const leftPx = is25d ? b.minX * PPM : (b.minX - 1) * PPM;
+      const rightPx = is25d ? b.maxX * PPM : (b.maxX + 1) * PPM;
+      const topBoundPx = is25d ? b.minY * PPM : (b.minY - 1) * PPM;
+      const bottomBoundPx = is25d ? b.maxY * PPM : (b.maxY + 1) * PPM;
       const widthPx = Math.max(10, rightPx - leftPx);
+      const heightPx = Math.max(10, bottomBoundPx - topBoundPx);
+      const padOuterPx = 8 * PPM;
 
       if (is25d && this.shaderReady && this.lavaMesh && this.lavaUniformGroup) {
-        const meshTopY = topPx - WAVE_MARGIN_PX;
-        const meshHeight = Math.max(64, bottomPx - meshTopY);
+        this.bpLavaContainer.visible = false;
+        let meshX: number;
+        let meshY: number;
+        let meshW: number;
+        let meshH: number;
+        let dirCode: number;
+
+        if (dir === 'bottom') {
+          dirCode = 0;
+          meshX = leftPx;
+          meshY = frontPx - WAVE_MARGIN_PX;
+          meshW = widthPx;
+          meshH = Math.max(64, bottomBoundPx + padOuterPx - meshY);
+        } else if (dir === 'left') {
+          dirCode = 1;
+          meshX = leftPx - padOuterPx;
+          meshY = topBoundPx;
+          meshW = Math.max(64, frontPx + WAVE_MARGIN_PX - meshX);
+          meshH = heightPx;
+        } else if (dir === 'right') {
+          dirCode = 2;
+          meshX = frontPx - WAVE_MARGIN_PX;
+          meshY = topBoundPx;
+          meshW = Math.max(64, rightPx + padOuterPx - meshX);
+          meshH = heightPx;
+        } else {
+          // 'top'
+          dirCode = 3;
+          meshX = leftPx;
+          meshY = topBoundPx - padOuterPx;
+          meshW = widthPx;
+          meshH = Math.max(64, frontPx + WAVE_MARGIN_PX - meshY);
+        }
+
         this.lavaMesh.visible = true;
-        this.lavaMesh.position.set(leftPx, meshTopY);
-        this.lavaMesh.scale.set(widthPx, meshHeight);
+        this.lavaMesh.position.set(meshX, meshY);
+        this.lavaMesh.scale.set(meshW, meshH);
 
         const u = this.lavaUniformGroup.uniforms as unknown as LavaUniformValues;
         u.uTime = visualSimTime;
         u.uStage = h.lavaStage;
-        u.uLavaTopY = meshTopY;
-        u.uSize[0] = widthPx;
-        u.uSize[1] = meshHeight;
+        u.uDirection = dirCode;
+        u.uOrigin[0] = meshX;
+        u.uOrigin[1] = meshY;
+        u.uSize[0] = meshW;
+        u.uSize[1] = meshH;
 
-        // Ambient molten under-glow behind creatures (Guardrail #5)
+        // Ambient molten under-glow behind creatures oriented outward along active direction
         if (this.underGlowSprite) {
           this.underGlowSprite.visible = true;
-          this.underGlowSprite.position.set(leftPx, topPx - UNDER_GLOW_HEIGHT_PX + 16);
-          this.underGlowSprite.width = widthPx;
-          this.underGlowSprite.height = UNDER_GLOW_HEIGHT_PX;
           this.underGlowSprite.alpha = 0.72 + 0.18 * Math.sin(visualSimTime * 3.8);
+          if (dir === 'bottom') {
+            this.underGlowSprite.rotation = 0;
+            this.underGlowSprite.position.set(leftPx, frontPx + 16);
+            this.underGlowSprite.width = widthPx;
+            this.underGlowSprite.height = UNDER_GLOW_HEIGHT_PX;
+          } else if (dir === 'top') {
+            this.underGlowSprite.rotation = Math.PI;
+            this.underGlowSprite.position.set(rightPx, frontPx - 16);
+            this.underGlowSprite.width = widthPx;
+            this.underGlowSprite.height = UNDER_GLOW_HEIGHT_PX;
+          } else if (dir === 'left') {
+            this.underGlowSprite.rotation = Math.PI * 0.5;
+            this.underGlowSprite.position.set(frontPx - 16, topBoundPx);
+            this.underGlowSprite.width = heightPx;
+            this.underGlowSprite.height = UNDER_GLOW_HEIGHT_PX;
+          } else {
+            // 'right'
+            this.underGlowSprite.rotation = -Math.PI * 0.5;
+            this.underGlowSprite.position.set(frontPx + 16, bottomBoundPx);
+            this.underGlowSprite.width = heightPx;
+            this.underGlowSprite.height = UNDER_GLOW_HEIGHT_PX;
+          }
         }
 
-        // Deterministic rising heat embers (zero allocations)
+        // Guardrail #3: 64 pooled deterministic embers emitted cleanly along active front edge
         this.emberContainer.visible = true;
         for (const em of this.embers) {
           const cycle = (em.phase + (visualSimTime * em.speedPx) / em.riseHeightPx) % 1;
-          const ey = topPx - cycle * em.riseHeightPx;
-          const ex =
-            leftPx +
-            em.xNorm * widthPx +
+          const sway =
             Math.sin(visualSimTime * em.swayFreq + em.phase * 12.56) * em.swayAmpPx;
+          let ex: number;
+          let ey: number;
+          if (dir === 'bottom') {
+            ex = leftPx + em.xNorm * widthPx + sway;
+            ey = frontPx - cycle * em.riseHeightPx;
+          } else if (dir === 'top') {
+            ex = leftPx + em.xNorm * widthPx + sway;
+            ey = frontPx + cycle * em.riseHeightPx;
+          } else if (dir === 'left') {
+            ex = frontPx + cycle * em.riseHeightPx;
+            ey = topBoundPx + em.xNorm * heightPx + sway;
+          } else {
+            // 'right'
+            ex = frontPx - cycle * em.riseHeightPx;
+            ey = topBoundPx + em.xNorm * heightPx + sway;
+          }
           const fade = Math.sin(cycle * Math.PI);
           em.sprite.visible = true;
           em.sprite.position.set(ex, ey);
@@ -1132,15 +1292,24 @@ export class HazardLayer {
           em.sprite.scale.set(em.baseScale * (0.65 + 0.35 * (1 - cycle)));
         }
       } else {
-        // BlueprintFlat (or fallback if shader failed)
+        // 2D Blueprint (or shader fallback): zero per-frame .clear(), pre-allocated fill + dashed front
         if (this.lavaMesh) this.lavaMesh.visible = false;
         if (this.underGlowSprite) this.underGlowSprite.visible = false;
         this.emberContainer.visible = false;
-        this.drawClassicLavaGraphics(lg, leftPx, rightPx, topPx, bottomPx, visualSimTime, h.lavaStage);
+        this.syncBlueprintLava(
+          dir,
+          frontPx,
+          leftPx,
+          rightPx,
+          topBoundPx,
+          bottomBoundPx,
+          visualSimTime,
+        );
       }
     } else {
       if (this.lavaMesh) this.lavaMesh.visible = false;
       if (this.underGlowSprite) this.underGlowSprite.visible = false;
+      this.bpLavaContainer.visible = false;
       this.emberContainer.visible = false;
     }
 
@@ -1245,9 +1414,17 @@ export class HazardLayer {
       this.gfStreakContainer.visible = false;
       this.gfBpArrowContainer.visible = !is25d;
       if (!is25d) {
-        for (const a of this.gfArrows) {
-          const ax = a.isLeft ? this.arenaMinXPx + 26 : this.arenaMaxXPx - 26;
-          const ay = this.arenaMinYPx + a.phase * shaftH;
+        const arrowCount = this.gfArrows.length;
+        for (let i = 0; i < arrowCount; i++) {
+          const a = this.gfArrows[i] as GravityArrowSpec;
+          const ax = this.isHorizontalArena
+            ? this.arenaMinXPx + ((i + 0.5) / arrowCount) * shaftW
+            : a.isLeft
+              ? this.arenaMinXPx + 26
+              : this.arenaMaxXPx - 26;
+          const ay = this.isHorizontalArena
+            ? this.arenaMinYPx + (0.28 + (i % 3) * 0.22) * shaftH
+            : this.arenaMinYPx + a.phase * shaftH;
           a.sprite.visible = true;
           a.sprite.position.set(ax, ay);
           a.sprite.tint = THEME.amber;
@@ -1272,6 +1449,7 @@ export class HazardLayer {
     if (is25d) {
       this.gfStreakContainer.visible = true;
       this.gfBpArrowContainer.visible = false;
+      const streakHeightMul = this.isHorizontalArena ? 0.72 : 1.0;
 
       for (const s of this.gfStreaks) {
         // Pure deterministic upward wrap across [arenaMinYPx, arenaMaxYPx]
@@ -1282,7 +1460,7 @@ export class HazardLayer {
         const edgeFade = Math.sin(cycle * Math.PI);
         s.sprite.visible = true;
         s.sprite.position.set(sx, sy);
-        s.sprite.scale.set(s.scaleX, s.scaleY);
+        s.sprite.scale.set(s.scaleX, s.scaleY * streakHeightMul);
         s.sprite.tint = s.colorSlot === 0 ? THEME.cyan : 0x2dd4bf;
         s.sprite.alpha = (0.28 + 0.52 * edgeFade) * (0.85 + 0.15 * flipPulse);
       }
@@ -1291,10 +1469,16 @@ export class HazardLayer {
       this.gfBpArrowContainer.visible = true;
 
       const arrowSpeedPx = 220;
-      for (const a of this.gfArrows) {
+      const arrowCount = this.gfArrows.length;
+      for (let i = 0; i < arrowCount; i++) {
+        const a = this.gfArrows[i] as GravityArrowSpec;
         const raw = (a.phase + (visualSimTime * arrowSpeedPx) / shaftH) % 1;
         const cycle = raw < 0 ? raw + 1 : raw;
-        const ax = a.isLeft ? this.arenaMinXPx + 26 : this.arenaMaxXPx - 26;
+        const ax = this.isHorizontalArena
+          ? this.arenaMinXPx + ((i + 0.5) / arrowCount) * shaftW
+          : a.isLeft
+            ? this.arenaMinXPx + 26
+            : this.arenaMaxXPx - 26;
         const ay = this.arenaMaxYPx - cycle * shaftH;
         const edgeFade = Math.sin(cycle * Math.PI);
         a.sprite.visible = true;
@@ -1458,57 +1642,93 @@ export class HazardLayer {
     }
   }
 
-  private drawClassicLavaGraphics(
-    lg: Graphics,
+  private syncBlueprintLava(
+    dir: LavaDirection,
+    frontPx: number,
     leftPx: number,
     rightPx: number,
     topPx: number,
     bottomPx: number,
-    t: number,
-    lavaStage: number,
+    visualSimTime: number,
   ): void {
-    const widthPx = rightPx - leftPx;
-    const amp = 6 + lavaStage * 2.5;
-    const pulse = 0.16 + 0.06 * Math.sin(t * 4.5);
-
-    lg.rect(leftPx, topPx - 44, widthPx, 44).fill({ color: THEME.lava, alpha: pulse });
-
-    const segments = 32;
-    const stepX = widthPx / segments;
-    lg.moveTo(leftPx, bottomPx);
-    for (let i = 0; i <= segments; i++) {
-      const wx = leftPx + i * stepX;
-      const wy =
-        topPx +
-        Math.sin(wx * 0.014 + t * 5.2) * amp +
-        Math.sin(wx * 0.031 - t * 3.7) * (amp * 0.45);
-      lg.lineTo(wx, wy);
+    if (!this.bpLavaFill || !this.bpLavaGlow || !this.bpLavaFrontLine) {
+      this.bpLavaContainer.visible = false;
+      return;
     }
-    lg.lineTo(rightPx, bottomPx)
-      .closePath()
-      .fill({ color: THEME.lavaDeep, alpha: 0.58 });
+    this.bpLavaContainer.visible = true;
+    const widthPx = Math.max(10, rightPx - leftPx);
+    const heightPx = Math.max(10, bottomPx - topPx);
+    const padPx = 6 * PPM;
+    const pulse = 0.52 + 0.16 * Math.sin(visualSimTime * 5.2);
 
-    for (let i = 0; i <= segments; i++) {
-      const wx = leftPx + i * stepX;
-      const wy =
-        topPx +
-        Math.sin(wx * 0.014 + t * 5.2) * amp +
-        Math.sin(wx * 0.031 - t * 3.7) * (amp * 0.45);
-      if (i === 0) lg.moveTo(wx, wy);
-      else lg.lineTo(wx, wy);
-    }
-    lg.stroke({ width: 12, color: THEME.lava, alpha: 0.42 });
+    if (dir === 'bottom') {
+      const h = Math.max(8, bottomPx + padPx - frontPx);
+      this.bpLavaFill.position.set(leftPx, frontPx);
+      this.bpLavaFill.width = widthPx;
+      this.bpLavaFill.height = h;
 
-    for (let i = 0; i <= segments; i++) {
-      const wx = leftPx + i * stepX;
-      const wy =
-        topPx +
-        Math.sin(wx * 0.014 + t * 5.2) * amp +
-        Math.sin(wx * 0.031 - t * 3.7) * (amp * 0.45);
-      if (i === 0) lg.moveTo(wx, wy);
-      else lg.lineTo(wx, wy);
+      this.bpLavaGlow.rotation = 0;
+      this.bpLavaGlow.position.set(leftPx, frontPx);
+      this.bpLavaGlow.width = widthPx;
+      this.bpLavaGlow.height = 36;
+      this.bpLavaGlow.alpha = pulse;
+
+      this.bpLavaFrontLine.rotation = 0;
+      this.bpLavaFrontLine.position.set(leftPx, frontPx);
+      this.bpLavaFrontLine.width = widthPx;
+      this.bpLavaFrontLine.tilePosition.x = visualSimTime * 65;
+    } else if (dir === 'top') {
+      const y0 = topPx - padPx;
+      const h = Math.max(8, frontPx - y0);
+      this.bpLavaFill.position.set(leftPx, y0);
+      this.bpLavaFill.width = widthPx;
+      this.bpLavaFill.height = h;
+
+      this.bpLavaGlow.rotation = 0;
+      this.bpLavaGlow.position.set(leftPx, frontPx);
+      this.bpLavaGlow.width = widthPx;
+      this.bpLavaGlow.height = 36;
+      this.bpLavaGlow.alpha = pulse;
+
+      this.bpLavaFrontLine.rotation = 0;
+      this.bpLavaFrontLine.position.set(leftPx, frontPx);
+      this.bpLavaFrontLine.width = widthPx;
+      this.bpLavaFrontLine.tilePosition.x = -visualSimTime * 65;
+    } else if (dir === 'left') {
+      const x0 = leftPx - padPx;
+      const w = Math.max(8, frontPx - x0);
+      this.bpLavaFill.position.set(x0, topPx);
+      this.bpLavaFill.width = w;
+      this.bpLavaFill.height = heightPx;
+
+      this.bpLavaGlow.rotation = Math.PI * 0.5;
+      this.bpLavaGlow.position.set(frontPx, topPx);
+      this.bpLavaGlow.width = heightPx;
+      this.bpLavaGlow.height = 36;
+      this.bpLavaGlow.alpha = pulse;
+
+      this.bpLavaFrontLine.rotation = Math.PI * 0.5;
+      this.bpLavaFrontLine.position.set(frontPx, topPx);
+      this.bpLavaFrontLine.width = heightPx;
+      this.bpLavaFrontLine.tilePosition.x = visualSimTime * 65;
+    } else {
+      // 'right'
+      const w = Math.max(8, rightPx + padPx - frontPx);
+      this.bpLavaFill.position.set(frontPx, topPx);
+      this.bpLavaFill.width = w;
+      this.bpLavaFill.height = heightPx;
+
+      this.bpLavaGlow.rotation = Math.PI * 0.5;
+      this.bpLavaGlow.position.set(frontPx, topPx);
+      this.bpLavaGlow.width = heightPx;
+      this.bpLavaGlow.height = 36;
+      this.bpLavaGlow.alpha = pulse;
+
+      this.bpLavaFrontLine.rotation = Math.PI * 0.5;
+      this.bpLavaFrontLine.position.set(frontPx, topPx);
+      this.bpLavaFrontLine.width = heightPx;
+      this.bpLavaFrontLine.tilePosition.x = -visualSimTime * 65;
     }
-    lg.stroke({ width: 4, color: 0xfef08a, alpha: 0.96 });
   }
 
   private nextVisualRand(): number {

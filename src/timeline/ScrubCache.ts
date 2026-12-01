@@ -21,6 +21,7 @@ import type {
   LaserSweeperMode,
   LaserSweeperPhase,
   LaserSweeperViewState,
+  LavaDirection,
   PistonObstacle,
   SimulationView,
   SuddenDeathGateRenderState,
@@ -80,6 +81,22 @@ function decodeLaserModeBit(meta: number): LaserSweeperMode {
   return (meta & 0x4) !== 0 ? 'deflect' : 'eliminate';
 }
 
+function encodeLavaDirCode(active: boolean, dir: LavaDirection): number {
+  if (!active) return 0;
+  if (dir === 'left') return 2;
+  if (dir === 'right') return 3;
+  if (dir === 'top') return 4;
+  return 1;
+}
+
+function decodeLavaDirCode(code: number | undefined): LavaDirection | null {
+  if (code === 1) return 'bottom';
+  if (code === 2) return 'left';
+  if (code === 3) return 'right';
+  if (code === 4) return 'top';
+  return null;
+}
+
 export const SCRUB_FLAG_ALIVE = 1;
 export const SCRUB_FLAG_INFECTED = 2;
 export const SCRUB_FLAG_PANIC = 4;
@@ -114,6 +131,7 @@ export interface ScrubCacheChunk {
   readonly laserMeta: Uint8Array;
   readonly laserData: Float32Array;
   readonly lavaY: Float32Array;
+  readonly lavaDirection: Uint8Array;
   readonly lavaStage: Uint8Array;
   readonly aliveCounts: Uint16Array;
   readonly infectedCounts: Uint16Array;
@@ -192,6 +210,7 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
     chunk.laserMeta.buffer as ArrayBuffer,
     chunk.laserData.buffer as ArrayBuffer,
     chunk.lavaY.buffer as ArrayBuffer,
+    chunk.lavaDirection.buffer as ArrayBuffer,
     chunk.lavaStage.buffer as ArrayBuffer,
     chunk.aliveCounts.buffer as ArrayBuffer,
     chunk.infectedCounts.buffer as ArrayBuffer,
@@ -233,6 +252,7 @@ export class ScrubChunkBuilder {
   private laserMeta: Uint8Array;
   private laserData: Float32Array;
   private lavaY: Float32Array;
+  private lavaDirection: Uint8Array;
   private lavaStage: Uint8Array;
   private aliveCounts: Uint16Array;
   private infectedCounts: Uint16Array;
@@ -266,6 +286,7 @@ export class ScrubChunkBuilder {
     this.laserMeta = new Uint8Array(this.capacity);
     this.laserData = new Float32Array(this.capacity * SCRUB_LASER_STRIDE);
     this.lavaY = new Float32Array(this.capacity);
+    this.lavaDirection = new Uint8Array(this.capacity);
     this.lavaStage = new Uint8Array(this.capacity);
     this.aliveCounts = new Uint16Array(this.capacity);
     this.infectedCounts = new Uint16Array(this.capacity);
@@ -410,7 +431,10 @@ export class ScrubChunkBuilder {
       }
     }
 
-    this.lavaY[f] = h.lavaActive && h.lavaY !== null ? h.lavaY : Number.NaN;
+    const lFront = h.lavaFront ?? h.lavaY;
+    const lavaIsOn = h.lavaActive && lFront !== null;
+    this.lavaY[f] = lavaIsOn ? lFront : Number.NaN;
+    this.lavaDirection[f] = encodeLavaDirCode(lavaIsOn, h.lavaDirection);
     this.lavaStage[f] = h.lavaStage;
     this.aliveCounts[f] = view.aliveCount;
     this.infectedCounts[f] = view.infectedCount;
@@ -475,6 +499,7 @@ export class ScrubChunkBuilder {
       laserMeta: exact ? this.laserMeta : this.laserMeta.slice(0, n),
       laserData: exact ? this.laserData : this.laserData.slice(0, n * SCRUB_LASER_STRIDE),
       lavaY: exact ? this.lavaY : this.lavaY.slice(0, n),
+      lavaDirection: exact ? this.lavaDirection : this.lavaDirection.slice(0, n),
       lavaStage: exact ? this.lavaStage : this.lavaStage.slice(0, n),
       aliveCounts: exact ? this.aliveCounts : this.aliveCounts.slice(0, n),
       infectedCounts: exact ? this.infectedCounts : this.infectedCounts.slice(0, n),
@@ -499,6 +524,7 @@ export class ScrubChunkBuilder {
     this.laserMeta = new Uint8Array(this.capacity);
     this.laserData = new Float32Array(this.capacity * SCRUB_LASER_STRIDE);
     this.lavaY = new Float32Array(this.capacity);
+    this.lavaDirection = new Uint8Array(this.capacity);
     this.lavaStage = new Uint8Array(this.capacity);
     this.aliveCounts = new Uint16Array(this.capacity);
     this.infectedCounts = new Uint16Array(this.capacity);
@@ -598,6 +624,7 @@ export class ScrubCache {
       chunk.laserMeta.byteLength +
       chunk.laserData.byteLength +
       chunk.lavaY.byteLength +
+      chunk.lavaDirection.byteLength +
       chunk.lavaStage.byteLength +
       chunk.aliveCounts.byteLength +
       chunk.infectedCounts.byteLength +
@@ -703,6 +730,8 @@ export class ScrubCache {
       infectedCount: 0,
       hazards: {
         lavaActive: false,
+        lavaDirection: 'bottom',
+        lavaFront: null,
         lavaY: null,
         lavaStage: 0,
         bannerText: null,
@@ -892,20 +921,33 @@ export class ScrubCache {
       }
     }
 
-    // 3. Hazard state (Rising Lava + Sudden Death Gate)
-    const ly0 = c0.chunk.lavaY[c0.localIdx] ?? Number.NaN;
-    const ly1 = c1.chunk.lavaY[c1.localIdx] ?? Number.NaN;
-    const lava0 = Number.isFinite(ly0);
-    const lava1 = Number.isFinite(ly1);
+    // 3. Hazard state (Multi-Direction Rising Lava + Sudden Death Gate)
+    // Guardrail #5: never interpolate across mismatched directions or inactive frames (X vs Y axis safety)
+    const lf0 = c0.chunk.lavaY[c0.localIdx] ?? Number.NaN;
+    const lf1 = c1.chunk.lavaY[c1.localIdx] ?? Number.NaN;
+    const ld0 = c0.chunk.lavaDirection[c0.localIdx] ?? 0;
+    const ld1 = c1.chunk.lavaDirection[c1.localIdx] ?? 0;
+    const lava0 = ld0 !== 0 && Number.isFinite(lf0);
+    const lava1 = ld1 !== 0 && Number.isFinite(lf1);
     let lavaActive = false;
-    let lavaY: number | null = null;
-    if (lava0 && lava1) {
-      lavaActive = true;
-      lavaY = idx0 === idx1 ? ly0 : ly0 + (ly1 - ly0) * u;
+    let lavaDirection: LavaDirection = 'bottom';
+    let lavaFront: number | null = null;
+    if (lava0 && lava1 && ld0 === ld1) {
+      const dir = decodeLavaDirCode(ld0);
+      if (dir !== null) {
+        lavaActive = true;
+        lavaDirection = dir;
+        lavaFront = idx0 === idx1 ? lf0 : lf0 + (lf1 - lf0) * u;
+      }
     } else if (useRightDiscrete ? lava1 : lava0) {
-      lavaActive = true;
-      lavaY = useRightDiscrete ? ly1 : ly0;
+      const dir = decodeLavaDirCode(useRightDiscrete ? ld1 : ld0);
+      if (dir !== null) {
+        lavaActive = true;
+        lavaDirection = dir;
+        lavaFront = useRightDiscrete ? lf1 : lf0;
+      }
     }
+    const lavaY = lavaActive && lavaDirection === 'bottom' ? lavaFront : null;
     const lavaStage = discrete.chunk.lavaStage[discrete.localIdx] ?? 0;
 
     const g0Base = c0.localIdx * SCRUB_GATE_STRIDE;
@@ -1188,6 +1230,8 @@ export class ScrubCache {
     view.infectedCount = discrete.chunk.infectedCounts[discrete.localIdx] ?? 0;
     view.hazards = {
       lavaActive,
+      lavaDirection,
+      lavaFront,
       lavaY,
       lavaStage,
       bannerText,

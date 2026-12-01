@@ -33,6 +33,8 @@ export type BlackHoleMode = 'slingshot' | 'eventHorizon';
 export type GravityFlipPhase = 'normal' | 'warning' | 'flipped';
 export type LaserSweeperPhase = 'idle' | 'charging' | 'firing';
 export type LaserSweeperMode = 'eliminate' | 'deflect';
+export type LavaDirection = 'bottom' | 'left' | 'right' | 'top';
+export type LavaDirectionSetting = 'auto' | LavaDirection;
 
 export interface LaserSweeperRuleParams {
   onsetTime: number; // 0–120 s
@@ -87,6 +89,8 @@ export interface BlackHoleRuleParams {
   coreRadius: number; // 18–56 world px
   mode: BlackHoleMode;
   drift: boolean;
+  anchorX: number; // 0.1–0.9 normalized horizontal placement when drift === false (default 0.5)
+  anchorY: number; // 0.1–0.9 normalized vertical placement when drift === false (default 0.5)
 }
 
 /** World-space Black Hole Gravity Well state (meters, matching EntityRecord & Arena.bounds). */
@@ -264,6 +268,8 @@ export interface SuddenDeathGateRenderState {
 
 export interface HazardRenderState {
   readonly lavaActive: boolean;
+  readonly lavaDirection: LavaDirection;
+  readonly lavaFront: number | null;
   readonly lavaY: number | null;
   readonly lavaStage: number;
   readonly bannerText: string | null;
@@ -310,8 +316,12 @@ export interface RuleContext {
   readonly arena: Arena;
   readonly entities: EntityLookup;
   readonly baseGravity: number;
-  /** Active Rising Lava Y elevation in world meters (`null` when lava is inactive). */
+  /** Active Rising Lava Y elevation in world meters (`null` when lava is inactive or horizontal). */
   readonly activeLavaY?: number | null;
+  /** Active Rising Lava sweep direction (`'bottom'` default). */
+  readonly activeLavaDirection?: LavaDirection;
+  /** Active Rising Lava front position in world meters along sweep axis (`null` when inactive). */
+  readonly activeLavaFront?: number | null;
   readonly simTime: number;
   readonly tick: number;
   readonly dt: number;
@@ -324,6 +334,8 @@ export interface RuleContext {
 export interface RuleHazardInfo {
   readonly active: boolean;
   readonly stage: number;
+  readonly lavaDirection?: LavaDirection;
+  readonly lavaFront?: number;
   readonly lavaY?: number;
   readonly bannerText?: string;
   readonly suddenDeathGate?: SuddenDeathGateRenderState;

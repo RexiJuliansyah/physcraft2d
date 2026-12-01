@@ -4,6 +4,7 @@ import {
   CAMERA_LIMITS,
   FIXED_DT,
   clamp,
+  computeLavaDistanceM,
   sanitizeBrandingConfig,
   sanitizeConfig,
 } from '../engine/constants';
@@ -1674,14 +1675,15 @@ class StudioControllerImpl {
 
   private syncLavaRumble(engine: SimulationEngine, allowAudio: boolean): void {
     const h = engine.hazards;
-    if (!allowAudio || !h.lavaActive || h.lavaY === null) {
+    const lavaFront = h.lavaFront ?? h.lavaY;
+    if (!allowAudio || !h.lavaActive || lavaFront === null) {
       this.audio?.updateRumble(false, 0, 0, false);
       return;
     }
     const ranking = engine.getRanking();
     const leadId = ranking[0];
     const lead = leadId === undefined ? undefined : engine.entities[leadId];
-    const dist = lead ? Math.max(0, h.lavaY - lead.y) : 40;
+    const dist = lead ? computeLavaDistanceM(h.lavaDirection, lavaFront, lead.x, lead.y) : 40;
     const proximity01 = Math.max(0, Math.min(1, 1 - dist / 45));
     this.audio?.updateRumble(true, h.lavaStage, proximity01, true);
   }

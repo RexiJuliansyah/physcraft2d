@@ -7,6 +7,7 @@ import {
   DEFAULT_SIM_CONFIG,
   RULE_CATALOG,
   createDefaultRuleStack,
+  encodeLavaDirectionSetting,
   sanitizeAudioConfig,
   sanitizeBgImageConfig,
   sanitizeBrandingConfig,
@@ -166,13 +167,18 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
     const nextRules: RuleStackConfig = [];
     for (const item of simRaw['rules']) {
       if (!isRecord(item)) continue;
-      const id = item['id'];
+      const rawId = item['id'];
+      const id = rawId === 'risingLava' ? 'rising-lava' : rawId;
       if (typeof id !== 'string' || !VALID_RULE_IDS.has(id as RuleId)) continue;
       const paramsRaw = isRecord(item['params']) ? item['params'] : {};
       const params: Record<string, number> = {};
       for (const [k, v] of Object.entries(paramsRaw)) {
         if (typeof v === 'number' && Number.isFinite(v)) {
           params[k] = v;
+        } else if (id === 'rising-lava' && k === 'direction' && typeof v === 'string') {
+          if (v === 'auto' || v === 'bottom' || v === 'left' || v === 'right' || v === 'top') {
+            params[k] = encodeLavaDirectionSetting(v);
+          }
         } else if (id === 'blackHole' && k === 'mode' && typeof v === 'string') {
           params[k] = v === 'eventHorizon' ? 1 : 0;
         } else if (id === 'blackHole' && k === 'drift' && typeof v === 'boolean') {

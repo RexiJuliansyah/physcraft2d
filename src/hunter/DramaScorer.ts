@@ -5,6 +5,7 @@
 import {
   FIXED_DT,
   clamp,
+  computeLavaDistanceM,
   decodeBlackHoleMode,
   decodeLaserSweeperMode,
   sanitizeConfig,
@@ -430,15 +431,16 @@ export async function evaluateCandidateSeed(
               }
             }
 
-            // Track closest Rising Lava survival distance for alive orbs
+            // Track closest Rising Lava survival distance for alive orbs along active sweep axis
             const hazards = engine.hazards;
-            if (hazards.lavaActive && hazards.lavaY !== null) {
-              const lavaY = hazards.lavaY;
+            const lFront = hazards.lavaFront ?? hazards.lavaY;
+            if (hazards.lavaActive && lFront !== null) {
+              const lDir = hazards.lavaDirection;
               for (let r = 0; r < aliveCount; r++) {
                 const id = ranking[r] as number;
                 const e = engine.entities[id];
                 if (!e) continue;
-                const distM = Math.max(0, lavaY - e.y);
+                const distM = computeLavaDistanceM(lDir, lFront, e.x, e.y);
                 if (distM < (minLavaDist[id] ?? Number.POSITIVE_INFINITY)) {
                   minLavaDist[id] = distM;
                 }
@@ -476,13 +478,16 @@ export async function evaluateCandidateSeed(
           hazards.lavaStage >= 3 ? 1.35 : hazards.lavaStage === 2 ? 0.9 : 0.55;
         const effectiveLavaSpeed = lavaBaseSpeed * stageMul;
 
+        const lFront = hazards.lavaFront ?? hazards.lavaY;
         if (
           hazards.lavaActive &&
-          hazards.lavaY !== null &&
+          lFront !== null &&
           effectiveLavaSpeed > 0.05 &&
           winnerEntity
         ) {
-          finishGapSec = Math.max(0, (hazards.lavaY - winnerEntity.y) / effectiveLavaSpeed);
+          finishGapSec =
+            computeLavaDistanceM(hazards.lavaDirection, lFront, winnerEntity.x, winnerEntity.y) /
+            effectiveLavaSpeed;
         } else if (elimTimesSec.length >= 2) {
           // Non-lava fallback (e.g., Sudden Death Gate only): #3 -> #2 final showdown interval
           const lastElim = elimTimesSec[elimTimesSec.length - 1] as number;

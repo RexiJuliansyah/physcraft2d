@@ -3,6 +3,7 @@
  */
 import type {
   AppendageConfig,
+  ArenaOrientation,
   AudioConfig,
   BgImageConfig,
   BgImageMode,
@@ -18,6 +19,8 @@ import type {
   GravityFlipRuleParams,
   LaserSweeperMode,
   LaserSweeperRuleParams,
+  LavaDirection,
+  LavaDirectionSetting,
   RuleConfigEntry,
   RuleId,
   RuleStackConfig,
@@ -68,6 +71,8 @@ export const BLACK_HOLE_LIMITS = {
   pullRadius: { min: 120, max: 480, step: 10 },
   pullStrength: { min: 0.5, max: 4.0, step: 0.1 },
   coreRadius: { min: 18, max: 56, step: 2 },
+  anchorX: { min: 0.1, max: 0.9, step: 0.05 },
+  anchorY: { min: 0.1, max: 0.9, step: 0.05 },
 } as const;
 
 export const DEFAULT_BLACK_HOLE_PARAMS: Readonly<BlackHoleRuleParams> = {
@@ -77,7 +82,63 @@ export const DEFAULT_BLACK_HOLE_PARAMS: Readonly<BlackHoleRuleParams> = {
   coreRadius: 28,
   mode: 'slingshot',
   drift: true,
+  anchorX: 0.5,
+  anchorY: 0.5,
 };
+
+export function encodeLavaDirectionSetting(setting: LavaDirectionSetting): 0 | 1 | 2 | 3 | 4 {
+  switch (setting) {
+    case 'bottom':
+      return 1;
+    case 'left':
+      return 2;
+    case 'right':
+      return 3;
+    case 'top':
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+export function decodeLavaDirectionSetting(raw: number | undefined): LavaDirectionSetting {
+  if (raw === undefined || !Number.isFinite(raw)) return 'auto';
+  const code = Math.round(raw);
+  if (code === 1) return 'bottom';
+  if (code === 2) return 'left';
+  if (code === 3) return 'right';
+  if (code === 4) return 'top';
+  return 'auto';
+}
+
+export function resolveLavaDirection(
+  setting: LavaDirectionSetting,
+  orientation: ArenaOrientation,
+): LavaDirection {
+  if (setting === 'auto') {
+    return orientation === 'horizontal' ? 'left' : 'bottom';
+  }
+  return setting;
+}
+
+/** Pure non-negative world-meter distance from `(x, y)` to the advancing lava front along `dir`. */
+export function computeLavaDistanceM(
+  dir: LavaDirection,
+  lavaFront: number,
+  x: number,
+  y: number,
+): number {
+  switch (dir) {
+    case 'bottom':
+      return Math.max(0, lavaFront - y);
+    case 'top':
+      return Math.max(0, y - lavaFront);
+    case 'left':
+      return Math.max(0, x - lavaFront);
+    case 'right':
+      return Math.max(0, lavaFront - x);
+  }
+}
 
 export function decodeBlackHoleMode(raw: number | undefined): BlackHoleMode {
   return raw !== undefined && raw >= 0.5 ? 'eventHorizon' : 'slingshot';
@@ -95,6 +156,8 @@ export function decodeBlackHoleParams(params: Record<string, number>): BlackHole
   const coreRadiusRaw = params['coreRadius'];
   const modeRaw = params['mode'];
   const driftRaw = params['drift'];
+  const anchorXRaw = params['anchorX'];
+  const anchorYRaw = params['anchorY'];
 
   return {
     onsetTime: clamp(
@@ -134,6 +197,20 @@ export function decodeBlackHoleParams(params: Record<string, number>): BlackHole
       typeof driftRaw === 'number' && Number.isFinite(driftRaw)
         ? driftRaw >= 0.5
         : DEFAULT_BLACK_HOLE_PARAMS.drift,
+    anchorX: clamp(
+      typeof anchorXRaw === 'number' && Number.isFinite(anchorXRaw)
+        ? anchorXRaw
+        : DEFAULT_BLACK_HOLE_PARAMS.anchorX,
+      L.anchorX.min,
+      L.anchorX.max,
+    ),
+    anchorY: clamp(
+      typeof anchorYRaw === 'number' && Number.isFinite(anchorYRaw)
+        ? anchorYRaw
+        : DEFAULT_BLACK_HOLE_PARAMS.anchorY,
+      L.anchorY.min,
+      L.anchorY.max,
+    ),
   };
 }
 
@@ -148,6 +225,8 @@ export function encodeBlackHoleParams(
     coreRadius: clamp(merged.coreRadius, BLACK_HOLE_LIMITS.coreRadius.min, BLACK_HOLE_LIMITS.coreRadius.max),
     mode: encodeBlackHoleMode(merged.mode),
     drift: merged.drift ? 1 : 0,
+    anchorX: clamp(merged.anchorX, BLACK_HOLE_LIMITS.anchorX.min, BLACK_HOLE_LIMITS.anchorX.max),
+    anchorY: clamp(merged.anchorY, BLACK_HOLE_LIMITS.anchorY.min, BLACK_HOLE_LIMITS.anchorY.max),
   };
 }
 
@@ -287,6 +366,7 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
     params: [
       { key: 'baseSpeed', label: 'Base Speed', min: 0.5, max: 8.0, step: 0.1, defaultValue: 2.8, unit: 'm/s' },
       { key: 'onsetTime', label: 'Onset Time', min: 0, max: 120, step: 5, defaultValue: 25, unit: 's' },
+      { key: 'direction', label: 'Direction', min: 0, max: 4, step: 1, defaultValue: 0, unit: '' },
     ],
   },
   {
@@ -338,6 +418,8 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'coreRadius', label: 'Core Radius', min: 18, max: 56, step: 2, defaultValue: 28, unit: 'px' },
       { key: 'mode', label: 'Mode', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
       { key: 'drift', label: 'Drift', min: 0, max: 1, step: 1, defaultValue: 1, unit: '' },
+      { key: 'anchorX', label: 'Anchor X', min: 0.1, max: 0.9, step: 0.05, defaultValue: 0.5, unit: '' },
+      { key: 'anchorY', label: 'Anchor Y', min: 0.1, max: 0.9, step: 0.05, defaultValue: 0.5, unit: '' },
     ],
   },
   {
@@ -482,7 +564,8 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
       const val = typeof raw === 'number' && Number.isFinite(raw) ? raw : p.defaultValue;
       const clamped = clamp(val, p.min, p.max);
       params[p.key] =
-        entry.id === 'blackHole' && (p.key === 'mode' || p.key === 'drift')
+        (entry.id === 'blackHole' && (p.key === 'mode' || p.key === 'drift')) ||
+        (entry.id === 'rising-lava' && p.key === 'direction')
           ? Math.round(clamped)
           : clamped;
     }

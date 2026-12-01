@@ -336,16 +336,17 @@ export class PixiRenderer {
     this.trails.clearEntity(entityId);
     this.hud.pushElimination(name, colorHex, reason, simTime);
     if (spawnVisualFx) {
+      const lavaDir = this.scene?.hazards.lavaDirection ?? 'bottom';
       if (reason === 'crushed') {
         this.sparks.spawnCrushSplat(worldX, worldY, colorHex, Math.round(simTime * 60));
-        this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
+        this.hazards.spawnSplash(worldX, worldY, colorHex, reason, lavaDir);
         this.triggerShake(Math.max(0.28, computeEliminationShakeTrauma(aliveCount)), 'elimination');
       } else if (reason === 'laser') {
         this.sparks.emitLaserVaporize(worldX, worldY, colorHex, Math.round(simTime * 60));
-        this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
+        this.hazards.spawnSplash(worldX, worldY, colorHex, reason, lavaDir);
         this.triggerShake(Math.max(0.24, computeEliminationShakeTrauma(aliveCount)), 'elimination');
       } else {
-        this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
+        this.hazards.spawnSplash(worldX, worldY, colorHex, reason, lavaDir);
         this.triggerShake(computeEliminationShakeTrauma(aliveCount), 'elimination');
       }
     }

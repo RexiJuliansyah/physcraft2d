@@ -2,6 +2,7 @@ import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import { AudioCueRecorder } from '../audio/AudioCueRecorder';
 import { encodeAudioBufferToEncoder, renderOfflineAudioBuffer } from '../audio/OfflineAudioMixer';
 import { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
+import { computeLavaDistanceM } from '../engine/constants';
 import { SimulationEngine } from '../engine/SimulationEngine';
 import { buildProceduralTrack } from '../obstacles/ProceduralTrackGen';
 import type { PixiRenderer, RenderFx } from '../render/PixiRenderer';
@@ -507,12 +508,13 @@ export async function runWebCodecsExport(
       // Sample continuous lava rumble envelope on exact output timeline
       if (hasAudio) {
         const h = exportEngine.hazards;
+        const lavaFront = h.lavaFront ?? h.lavaY;
         let proximity01 = 0;
-        if (h.lavaActive && h.lavaY !== null) {
+        if (h.lavaActive && lavaFront !== null) {
           const ranking = exportEngine.getRanking();
           const leadId = ranking[0];
           const lead = leadId === undefined ? undefined : exportEngine.entities[leadId];
-          const dist = lead ? Math.max(0, h.lavaY - lead.y) : 40;
+          const dist = lead ? computeLavaDistanceM(h.lavaDirection, lavaFront, lead.x, lead.y) : 40;
           proximity01 = Math.max(0, Math.min(1, 1 - dist / 45));
         }
         cueRecorder.recordRumble(
