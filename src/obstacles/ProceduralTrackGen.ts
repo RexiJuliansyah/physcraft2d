@@ -5,6 +5,8 @@ import type {
   ArenaFactory,
   Bounds,
   KinematicObstacle,
+  PistonMotionProfile,
+  PistonObstacle,
   StaticObstacleShape,
   Vec2,
 } from '../engine/types';
@@ -12,11 +14,69 @@ import { OBSTACLE_PRESETS, TRACK_CONSTANTS as P } from './ObstaclePresets';
 
 type RigidBody = ReturnType<ArenaBuildParams['world']['createRigidBody']>;
 
+/** Peak linear speed ceiling (m/s) for non-crushing sine pistons to prevent wall tunneling. */
+const MAX_SINE_PISTON_PEAK_SPEED_MPS = 6.5;
+
+const TWO_PI = Math.PI * 2;
+export const CRUSHER_HOLD_START = 0.48;
+export const CRUSHER_SLAM_START = 0.62;
+export const CRUSHER_DWELL_START = 0.74;
+export const CRUSHER_LIFT_START = 0.88;
+const CRUSHER_LIFT_SPAN = 1 - CRUSHER_LIFT_START + CRUSHER_HOLD_START; // 0.60
+
+/**
+ * Computes strictly non-negative normalized cycle phase in `[0, 1)` for a reciprocating piston.
+ * Shared by `ProceduralTrackGen` and `ScrubCache` for zero-RAM scrubbing parity.
+ */
+export function computePistonPhase01(
+  simTime: number,
+  speedRadPerSec: number,
+  phaseOffset: number,
+): number {
+  const raw = (simTime * speedRadPerSec + phaseOffset) / TWO_PI;
+  const mod = raw % 1;
+  return mod < 0 ? mod + 1 : mod;
+}
+
+/**
+ * Deterministic 5-phase crusher motion profile (`[0, 1)` -> extension `[0, 1]`):
+ * - `0.48 -> 0.62`: Top Hold / Telegraph (`0`)
+ * - `0.62 -> 0.74`: Fast Slam Downward (cubic ease-in `0 -> 1`)
+ * - `0.74 -> 0.88`: Crush Dwell on floor anvil (`1`)
+ * - `0.88 -> 1.00 -> 0.00 -> 0.48`: Single continuous `0.60`-length cosine-eased lift + retract (`1 -> 0`),
+ *   guaranteeing zero discontinuity across the `1.0 -> 0.0` cycle wrap.
+ */
+export function evalCrusherProfile(phase01: number): number {
+  const u = ((phase01 % 1) + 1) % 1;
+  if (u >= CRUSHER_HOLD_START && u < CRUSHER_SLAM_START) return 0;
+  if (u >= CRUSHER_SLAM_START && u < CRUSHER_DWELL_START) {
+    const s = (u - CRUSHER_SLAM_START) / (CRUSHER_DWELL_START - CRUSHER_SLAM_START);
+    return s * s * s;
+  }
+  if (u >= CRUSHER_DWELL_START && u < CRUSHER_LIFT_START) return 1;
+  const liftElapsed =
+    u >= CRUSHER_LIFT_START ? u - CRUSHER_LIFT_START : u + (1 - CRUSHER_LIFT_START);
+  const t = liftElapsed / CRUSHER_LIFT_SPAN;
+  const ease = 0.5 * (1 - Math.cos(Math.PI * t));
+  return 1 - ease;
+}
+
+/** True during the active slam & bottom crush dwell window (`0.62 <= phase01 < 0.88`). */
+export function isCrusherInCrushWindow(phase01: number): boolean {
+  const u = ((phase01 % 1) + 1) % 1;
+  return u >= CRUSHER_SLAM_START && u < CRUSHER_LIFT_START;
+}
+
 interface SpinnerRuntime {
   readonly obstacle: KinematicObstacle;
   readonly body: RigidBody;
   readonly phase: number;
   readonly omega: number;
+}
+
+interface PistonRuntime {
+  readonly obstacle: PistonObstacle;
+  readonly body: RigidBody;
 }
 
 function rotate(x: number, y: number, a: number): Vec2 {
@@ -57,6 +117,7 @@ interface TrackBuilder {
   readonly r: number;
   readonly statics: StaticObstacleShape[];
   readonly spinners: SpinnerRuntime[];
+  readonly pistons: PistonRuntime[];
   addBox(
     kind: StaticObstacleShape['kind'],
     cx: number,
@@ -77,6 +138,21 @@ interface TrackBuilder {
   addPolygon(kind: StaticObstacleShape['kind'], pts: Vec2[], restitution?: number): void;
   addPeg(cx: number, cy: number, radius: number, restitution?: number): void;
   addSpinner(cx: number, cy: number, radius: number, omega: number, blades: number): void;
+  addPiston(spec: {
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+    axisX: number;
+    axisY: number;
+    travel: number;
+    speedRadPerSec: number;
+    phaseOffset: number;
+    restitution?: number;
+    motionProfile?: PistonMotionProfile;
+    crushesOrbs?: boolean;
+    anvilY?: number;
+  }): void;
 }
 
 function createBuilder(params: ArenaBuildParams): TrackBuilder {
@@ -86,6 +162,7 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
   const r = params.creatureRadiusM;
   const statics: StaticObstacleShape[] = [];
   const spinners: SpinnerRuntime[] = [];
+  const pistons: PistonRuntime[] = [];
   let nextId = 0;
 
   const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
@@ -193,7 +270,87 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
     });
   };
 
-  return { W, s, r, statics, spinners, addBox, addSegment, addPolygon, addPeg, addSpinner };
+  const addPiston: TrackBuilder['addPiston'] = (spec) => {
+    const axisLen = Math.hypot(spec.axisX, spec.axisY);
+    const ax = axisLen > 1e-6 ? spec.axisX / axisLen : 1;
+    const ay = axisLen > 1e-6 ? spec.axisY / axisLen : 0;
+    const safeTravel = Math.max(0.5, spec.travel);
+    const motionProfile: PistonMotionProfile = spec.motionProfile ?? 'sine';
+    const crushesOrbs = spec.crushesOrbs ?? false;
+    const anvilY = spec.anvilY ?? spec.originY + ay * safeTravel + spec.height * 0.5;
+    const safeSpeed =
+      motionProfile === 'crusher'
+        ? Math.min(Math.max(0.4, spec.speedRadPerSec), 4.0)
+        : Math.min(
+            Math.max(0.2, spec.speedRadPerSec),
+            (2 * MAX_SINE_PISTON_PEAK_SPEED_MPS) / safeTravel,
+          );
+    const restitution = spec.restitution ?? 0.72;
+
+    // Exact tick-0 pose from phaseOffset so pistons never teleport on tick 1
+    const initPhase01 = computePistonPhase01(0, safeSpeed, spec.phaseOffset);
+    const initExt01 =
+      motionProfile === 'crusher'
+        ? evalCrusherProfile(initPhase01)
+        : 0.5 * (1 - Math.cos(spec.phaseOffset));
+    const initExt = initExt01 * safeTravel;
+    const initX = spec.originX + ax * initExt;
+    const initY = spec.originY + ay * initExt;
+
+    const body = world.createRigidBody(
+      rapier.RigidBodyDesc.kinematicPositionBased().setTranslation(initX, initY),
+    );
+    const collider = world.createCollider(
+      rapier.ColliderDesc.cuboid(spec.width * 0.5, spec.height * 0.5)
+        .setFriction(0.2)
+        .setRestitution(restitution)
+        .setCollisionGroups(COLLISION_MASK.WORLD_STATIC),
+      body,
+    );
+
+    pistons.push({
+      obstacle: {
+        id: nextId++,
+        kind: 'piston',
+        colliderHandle: collider.handle,
+        originX: spec.originX,
+        originY: spec.originY,
+        width: spec.width,
+        height: spec.height,
+        axisX: ax,
+        axisY: ay,
+        travel: safeTravel,
+        speedRadPerSec: safeSpeed,
+        phaseOffset: spec.phaseOffset,
+        restitution,
+        motionProfile,
+        crushesOrbs,
+        anvilY,
+        phase01: initPhase01,
+        inCrushWindow: crushesOrbs && isCrusherInCrushWindow(initPhase01),
+        prevX: initX,
+        prevY: initY,
+        x: initX,
+        y: initY,
+      },
+      body,
+    });
+  };
+
+  return {
+    W,
+    s,
+    r,
+    statics,
+    spinners,
+    pistons,
+    addBox,
+    addSegment,
+    addPolygon,
+    addPeg,
+    addSpinner,
+    addPiston,
+  };
 }
 
 /** Preset 1: The Abyssal Plunge — multi-phase vertical tower tuned for 00:00 → 02:20 pacing. */
@@ -409,14 +566,207 @@ function buildPinballDrop(b: TrackBuilder, startY: number): { endY: number; gate
   return { endY: y + 4, gateZoneY };
 }
 
+function createArenaPreStep(b: TrackBuilder): Arena['preStep'] {
+  return (nextSimTime: number, onPistonSlam?: (piston: PistonObstacle) => void): void => {
+    for (const sp of b.spinners) {
+      const angle = sp.phase + sp.omega * nextSimTime;
+      sp.body.setNextKinematicRotation(angle);
+      sp.obstacle.angle = angle;
+    }
+    for (const ps of b.pistons) {
+      const o = ps.obstacle;
+      // Snapshot previous pose for 0.25x Auto Slow-Mo visual interpolation
+      o.prevX = o.x;
+      o.prevY = o.y;
+      const prevPhase01 = o.phase01;
+      const nextPhase01 = computePistonPhase01(nextSimTime, o.speedRadPerSec, o.phaseOffset);
+      o.phase01 = nextPhase01;
+
+      const ext01 =
+        o.motionProfile === 'crusher'
+          ? evalCrusherProfile(nextPhase01)
+          : 0.5 * (1 - Math.cos(nextSimTime * o.speedRadPerSec + o.phaseOffset));
+      const ext = ext01 * o.travel;
+      const nx = o.originX + o.axisX * ext;
+      const ny = o.originY + o.axisY * ext;
+      ps.body.setNextKinematicTranslation({ x: nx, y: ny });
+      o.x = nx;
+      o.y = ny;
+
+      if (o.crushesOrbs && o.motionProfile === 'crusher') {
+        o.inCrushWindow = isCrusherInCrushWindow(nextPhase01);
+        const crossedSlam =
+          (prevPhase01 < CRUSHER_DWELL_START && nextPhase01 >= CRUSHER_DWELL_START) ||
+          (prevPhase01 > nextPhase01 && nextPhase01 >= CRUSHER_DWELL_START);
+        if (crossedSlam && onPistonSlam) {
+          onPistonSlam(o);
+        }
+      } else {
+        o.inCrushWindow = false;
+      }
+    }
+  };
+}
+
 /**
- * Builds Rapier geometry for all 3 arena presets. All static colliders hang off one fixed body;
- * spinners are kinematic position-based bodies driven via setNextKinematicRotation.
+ * Preset 4: Hydraulic Crusher — Horizontal Industrial Gauntlet (~60m x 19m at default spacing).
+ * Orbs drop from a left entry hopper onto a conveyor-driven steel floor and race left-to-right
+ * beneath 7 heavy ceiling-mounted vertical hydraulic presses that slam flush onto floor anvils.
+ */
+function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string): Arena {
+  const b = createBuilder(params);
+  const s = b.s;
+  const topY = 0;
+  const floorY = 19.0; // 760 world px
+  const wt = P.wallThickness;
+
+  // Dynamic left entry hopper width so spawnCount up to 200 at max radius always fits cleanly
+  const cell = spawnCell(b.r);
+  const spawnMinY = 1.2;
+  const spawnMaxY = 13.4;
+  const spawnRows = Math.max(1, Math.floor((spawnMaxY - spawnMinY) / cell));
+  const requiredCols = Math.ceil(params.spawnCount / spawnRows);
+  const spawnMinX = 1.0;
+  const spawnW = Math.max(7.6, requiredCols * cell + 0.45);
+  const spawnMaxX = spawnMinX + spawnW;
+  const spawn: Bounds = { minX: spawnMinX, maxX: spawnMaxX, minY: spawnMinY, maxY: spawnMaxY };
+
+  // Gentle left entry chute below spawn region feeding orbs smoothly rightward onto conveyor floor
+  b.addSegment('funnel', 0, 14.3, Math.min(spawnMaxX - 0.6, 8.0), floorY - 0.65, 0.35);
+
+  // Spacing adjustment around default 2.25m (90px) keeps corridor proportions clean across slider range
+  const gapScale = Math.max(0.75, Math.min(1.45, 1 + (s - 2.25) * 0.16));
+
+  // 7 staggered vertical hydraulic presses mounted beneath an armored overhead press gantry (y = 6.0m)
+  // so orbs pour from the full-height left intake hopper into the press tunnel and cannot fly over presses.
+  const gantryBottomY = 6.0;
+  const pressRamH = 3.6;
+  const pressOriginY = gantryBottomY + pressRamH * 0.5 + 0.45; // retracted top tucked right below gantry
+  const slamToleranceM = 0.02;
+  const pressTravel = floorY - pressRamH * 0.5 - pressOriginY - slamToleranceM;
+
+  interface PressSpec {
+    readonly gapBefore: number;
+    readonly width: number;
+    readonly speed: number;
+    readonly phaseFrac: number;
+    readonly floorBumpAfter?: boolean;
+    readonly overheadPegAfter?: boolean;
+  }
+
+  const pressSpecs: readonly PressSpec[] = [
+    // Bay 1 & 2: Alternating opening wave pair (anti-phase)
+    { gapBefore: 2.8, width: 3.4, speed: 2.15, phaseFrac: 0.24, floorBumpAfter: true },
+    { gapBefore: 2.8, width: 3.4, speed: 2.15, phaseFrac: 0.74, overheadPegAfter: true },
+    // Bay 3: Wide heavy industrial hammer
+    { gapBefore: 2.8, width: 4.2, speed: 1.85, phaseFrac: 0.12, floorBumpAfter: true },
+    // Bay 4: Fast mid-gauntlet rhythm breaker
+    { gapBefore: 2.9, width: 3.2, speed: 2.45, phaseFrac: 0.56, floorBumpAfter: true, overheadPegAfter: true },
+    // Bay 5 & 6: Rapid twin-press chokepoint
+    { gapBefore: 2.7, width: 2.9, speed: 2.85, phaseFrac: 0.06 },
+    { gapBefore: 1.5, width: 2.9, speed: 2.85, phaseFrac: 0.54, floorBumpAfter: true },
+    // Bay 7: Final giant boss press directly before the finish gate
+    { gapBefore: 3.1, width: 4.6, speed: 1.98, phaseFrac: 0.36 },
+  ];
+
+  const gantryStartX = spawnMaxX + 1.2;
+  let cursorX = spawnMaxX + 1.4;
+  const pressCenters: { readonly x: number; readonly halfW: number }[] = [];
+
+  for (let i = 0; i < pressSpecs.length; i++) {
+    const spec = pressSpecs[i] as PressSpec;
+    const gap = spec.gapBefore * gapScale;
+    const cx = cursorX + gap + spec.width * 0.5;
+    pressCenters.push({ x: cx, halfW: spec.width * 0.5 });
+
+    b.addPiston({
+      originX: cx,
+      originY: pressOriginY,
+      width: spec.width,
+      height: pressRamH,
+      axisX: 0,
+      axisY: 1,
+      travel: pressTravel,
+      speedRadPerSec: spec.speed,
+      phaseOffset: spec.phaseFrac * TWO_PI,
+      restitution: 0.25,
+      motionProfile: 'crusher',
+      crushesOrbs: true,
+      anvilY: floorY,
+    });
+
+    cursorX = cx + spec.width * 0.5;
+  }
+
+  const finishLineX = cursorX + 3.4;
+  const corridorW = Math.max(60.0, finishLineX + 4.8);
+
+  // Overhead armored press gantry beam spanning all 7 press bays (prevents orbs cheesing over presses)
+  const gantryEndX = cursorX + 1.6;
+  const gantryW = gantryEndX - gantryStartX;
+  b.addBox('wall', gantryStartX + gantryW * 0.5, gantryBottomY * 0.5, gantryW * 0.5, gantryBottomY * 0.5, 0, 0.2);
+
+  // Low-profile floor rumble bumps & mid-corridor deflectors between press bays
+  for (let i = 0; i < pressSpecs.length - 1; i++) {
+    const spec = pressSpecs[i] as PressSpec;
+    const leftPress = pressCenters[i] as { readonly x: number; readonly halfW: number };
+    const rightPress = pressCenters[i + 1] as { readonly x: number; readonly halfW: number };
+    const leftEdge = leftPress.x + leftPress.halfW;
+    const rightEdge = rightPress.x - rightPress.halfW;
+    const bayGap = rightEdge - leftEdge;
+    if (bayGap < 1.8) continue;
+    const midX = (leftEdge + rightEdge) * 0.5;
+    if (spec.floorBumpAfter) {
+      // Low-profile floor bump lifts rolling orbs slightly so packs jostle without stalling
+      b.addPeg(midX, floorY - 0.08, 0.38, 0.45);
+    }
+    if (spec.overheadPegAfter) {
+      // Mid-corridor overhead deflector keeps bouncing flyers inside the press zone
+      b.addPeg(midX, 12.6, 0.56, 0.55);
+    }
+  }
+
+  // Solid steel conveyor floor, ceiling, left hopper wall & right catch wall
+  const floorHalfH = 1.5;
+  b.addBox('basin', corridorW / 2, floorY + floorHalfH, corridorW / 2 + wt, floorHalfH, 0, 0.18);
+  const ceilingHalfH = 0.75;
+  b.addBox('wall', corridorW / 2, topY - ceilingHalfH, corridorW / 2 + wt, ceilingHalfH, 0);
+  const wallTop = topY - 2 * ceilingHalfH;
+  const wallBottom = floorY + 2 * floorHalfH;
+  const wallHalfH = (wallBottom - wallTop) / 2;
+  const wallCy = (wallTop + wallBottom) / 2;
+  b.addBox('wall', -wt / 2, wallCy, wt / 2, wallHalfH, 0);
+  b.addBox('wall', corridorW + wt / 2, wallCy, wt / 2, wallHalfH, 0);
+
+  return {
+    presetId: params.presetId,
+    label,
+    orientation: 'horizontal',
+    conveyorSpeed: 4.1,
+    finishLineX,
+    bounds: { minX: 0, minY: topY, maxX: corridorW, maxY: floorY },
+    spawn,
+    gateZoneY: floorY * 0.55,
+    statics: b.statics,
+    kinematics: b.spinners.map((sp) => sp.obstacle),
+    pistons: b.pistons.map((ps) => ps.obstacle),
+    preStep: createArenaPreStep(b),
+  };
+}
+
+/**
+ * Builds Rapier geometry for all arena presets. All static colliders hang off one fixed body;
+ * spinners and pistons are kinematic position-based bodies updated deterministically in `preStep`.
  */
 export const buildProceduralTrack: ArenaFactory = (params: ArenaBuildParams): Arena => {
-  const b = createBuilder(params);
   const presetInfo = OBSTACLE_PRESETS.find((p) => p.id === params.presetId);
   const label = presetInfo?.label ?? 'The Abyssal Plunge';
+
+  if (params.presetId === 'hydraulic-crusher') {
+    return buildHorizontalHydraulicCrusher(params, label);
+  }
+
+  const b = createBuilder(params);
 
   // ---- Spawn chamber (sized to fit `spawnCount` creatures cleanly) ----
   const cell = spawnCell(b.r);
@@ -461,22 +811,18 @@ export const buildProceduralTrack: ArenaFactory = (params: ArenaBuildParams): Ar
   b.addBox('wall', -wt / 2, wallCy, wt / 2, wallHalfH, 0);
   b.addBox('wall', b.W + wt / 2, wallCy, wt / 2, wallHalfH, 0);
 
-  const kinematics = b.spinners.map((sp) => sp.obstacle);
-
   return {
     presetId: params.presetId,
     label,
+    orientation: 'vertical',
+    conveyorSpeed: 0,
+    finishLineX: null,
     bounds: { minX: 0, minY: topY, maxX: b.W, maxY: floorY },
     spawn,
     gateZoneY: layout.gateZoneY,
     statics: b.statics,
-    kinematics,
-    preStep(nextSimTime: number): void {
-      for (const sp of b.spinners) {
-        const angle = sp.phase + sp.omega * nextSimTime;
-        sp.body.setNextKinematicRotation(angle);
-        sp.obstacle.angle = angle;
-      }
-    },
+    kinematics: b.spinners.map((sp) => sp.obstacle),
+    pistons: b.pistons.map((ps) => ps.obstacle),
+    preStep: createArenaPreStep(b),
   };
 };

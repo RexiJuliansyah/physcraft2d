@@ -5,7 +5,13 @@ import { PRNG } from './PRNG';
 import { EventBus } from './EventBus';
 import { EntityManager } from './EntityManager';
 import { TimelineScheduler } from './TimelineScheduler';
-import { FIXED_DT, MAX_FAST_FORWARD_TICKS, PIXELS_PER_METER, sanitizeConfig } from './constants';
+import {
+  FIXED_DT,
+  MAX_FAST_FORWARD_TICKS,
+  PIXELS_PER_METER,
+  clamp,
+  sanitizeConfig,
+} from './constants';
 import type {
   Arena,
   ArenaFactory,
@@ -13,6 +19,7 @@ import type {
   EntityRecord,
   GravityFlipViewState,
   HazardRenderState,
+  PistonObstacle,
   RapierWorld,
   RuleConfigEntry,
   RuleContext,
@@ -109,6 +116,9 @@ export class SimulationEngine implements SimulationView {
     if (!this.currentArena) throw new Error('SimulationEngine: not initialized');
     return this.currentArena;
   }
+  get pistons(): readonly PistonObstacle[] {
+    return this.arena.pistons;
+  }
   get tick(): number {
     return this.tickCount;
   }
@@ -193,6 +203,7 @@ export class SimulationEngine implements SimulationView {
       elasticity: this.cfg.elasticity,
       spawn: arena.spawn,
       floorY: arena.bounds.maxY,
+      orientation: arena.orientation,
       survivalRanking: risingLavaEnabled,
       appendages: this.cfg.appendages,
     });
@@ -276,8 +287,16 @@ export class SimulationEngine implements SimulationView {
 
     this.rules?.onPreStep(ctx);
     driveAppendagesPreStep(world, this.entityManager.all, this.simTime, this.tickCount);
+    this.applyConveyorDrive(world, arena);
     this.applyAntiStallNudges(world, arena);
-    arena.preStep((this.tickCount + 1) * FIXED_DT);
+    arena.preStep((this.tickCount + 1) * FIXED_DT, this.handlePistonSlam);
+
+    // Guardrail #2: pre-step geometric pinch crush detection flushes trapped orbs BEFORE
+    // Rapier steps kinematic press against static steel floor (prevents violent squeezing/tunneling).
+    this.detectCrushedOrbs(arena);
+    if (this.pendingRemovals.size > 0) {
+      this.flushDeferredWorldMutations(world);
+    }
 
     world.step(queue);
 
@@ -292,13 +311,71 @@ export class SimulationEngine implements SimulationView {
     this.processQueuedEvents(ctx);
     this.flushDeferredWorldMutations(world);
 
-    this.entityManager.syncCurrent(world, this.hazards, arena.gateZoneY);
+    this.entityManager.syncCurrent(world, this.hazards, arena.gateZoneY, arena.pistons);
+    // Guardrail #2: post-step geometric pinch crush safety pass
+    this.detectCrushedOrbs(arena);
     this.rules?.onPostStep(ctx);
     this.flushDeferredWorldMutations(world);
 
     this.tickCount += 1;
     this.evaluateWinner();
     this.timeline.evaluate(this.simTime, this.events.emit);
+  }
+
+  private readonly handlePistonSlam = (p: PistonObstacle): void => {
+    this.events.emit('pistonSlam', {
+      pistonId: p.id,
+      x: p.x,
+      y: p.anvilY,
+      width: p.width,
+    });
+  };
+
+  /**
+   * Deterministic floor conveyor drive for horizontal arenas (`arena.conveyorSpeed > 0`).
+   * Smoothly accelerates orbs near/on the steel belt rightward while preserving natural bounces.
+   */
+  private applyConveyorDrive(world: RapierWorld, arena: Arena): void {
+    const targetVx = arena.conveyorSpeed;
+    if (targetVx <= 0) return;
+    const floorY = arena.bounds.maxY;
+    const bandY = floorY - 0.38;
+    for (const e of this.entityManager.all) {
+      if (!e.alive) continue;
+      if (e.y + e.radius < bandY) continue;
+      const body = world.getRigidBody(e.bodyHandle);
+      if (!body) continue;
+      const v = body.linvel();
+      const dvx = targetVx - v.x;
+      if (Math.abs(dvx) < 0.04) continue;
+      const mass = body.mass();
+      const stepDv = clamp(dvx * 0.16, -0.22, 0.48);
+      body.applyImpulse({ x: stepDv * mass, y: 0 }, true);
+    }
+  }
+
+  /**
+   * Deterministic geometric pinch crush detection for vertical hydraulic presses (`crushesOrbs`).
+   * Runs both pre-step (using imminent press position before Rapier steps) and post-step.
+   */
+  private detectCrushedOrbs(arena: Arena): void {
+    const pistons = arena.pistons;
+    if (pistons.length === 0) return;
+    for (let i = 0; i < pistons.length; i++) {
+      const p = pistons[i] as PistonObstacle;
+      if (!p.crushesOrbs || !p.inCrushWindow) continue;
+      const ramBottomY = p.y + p.height * 0.5;
+      const gap = p.anvilY - ramBottomY;
+      const halfW = p.width * 0.5;
+      for (const e of this.entityManager.all) {
+        if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+        if (Math.abs(e.x - p.x) > halfW + e.radius * 0.35) continue;
+        if (e.y < ramBottomY - e.radius * 0.5 || e.y > p.anvilY + e.radius * 0.5) continue;
+        if (gap <= e.radius * 1.45) {
+          this.queueEntityRemoval(e.id, 'crushed');
+        }
+      }
+    }
   }
 
   /** Run `n` fixed steps back-to-back (used for 2x/4x/8x batching and headless tests). */
@@ -336,6 +413,20 @@ export class SimulationEngine implements SimulationView {
    * on an upper ledge or pin apex above the catch basin for >= 1.5s. Uses bit-hash sign (zero PRNG calls).
    */
   private applyAntiStallNudges(world: RapierWorld, arena: Arena): void {
+    if (arena.orientation === 'horizontal') {
+      const finishX = arena.finishLineX ?? arena.bounds.maxX - 2;
+      for (const e of this.entityManager.all) {
+        if (!e.alive || e.idleTicks < IDLE_NUDGE_THRESHOLD_TICKS) continue;
+        if (e.x >= finishX) continue;
+        const body = world.getRigidBody(e.bodyHandle);
+        if (!body) continue;
+        const mass = body.mass();
+        body.applyImpulse({ x: mass * 2.8, y: -mass * 1.4 }, true);
+        e.idleTicks = 0;
+      }
+      return;
+    }
+
     const basinThresholdY = arena.bounds.maxY - 14;
     const midX = (arena.bounds.minX + arena.bounds.maxX) * 0.5;
     for (const e of this.entityManager.all) {
@@ -390,6 +481,8 @@ export class SimulationEngine implements SimulationView {
           y: src.y,
           impulse,
           radius: src.radius,
+          colliderA: h1,
+          colliderB: h2,
           ...(a ? { entityA: a.id } : {}),
           ...(b ? { entityB: b.id } : {}),
         });
@@ -450,25 +543,59 @@ export class SimulationEngine implements SimulationView {
   }
 
   /**
-   * Crowns a single winner when `aliveCount <= 1` and an elimination rule is active.
-   * Tiebreaker (FSD §6.1): if multiple final creatures are eliminated on the exact same tick,
-   * highest vertical position (`smallest prevY`, farthest from bottom lava) wins; ties break by lowest id.
+   * Crowns a single winner:
+   * 1. Horizontal finish-line arenas (`arena.finishLineX !== null`): first alive orb crossing
+   *    `x + radius >= finishLineX` wins (farthest past line, ties break by lowest id).
+   * 2. Elimination / last-survivor fallback (`aliveCount <= 1`): active when an elimination rule
+   *    is enabled OR the arena itself has crushing presses / a finish line.
+   *    Simultaneous final elimination tiebreaker: highest `prevX` (horizontal) or smallest `prevY`
+   *    (vertical); ties break by lowest id.
    */
   private evaluateWinner(): void {
     if (this.winnerRecord !== null) return;
-    if (!this.rules?.hasEliminationRule()) return;
+    const arena = this.currentArena;
+    const arenaSelfTerminates =
+      arena !== null && (arena.finishLineX !== null || arena.pistons.some((p) => p.crushesOrbs));
+    if (!this.rules?.hasEliminationRule() && !arenaSelfTerminates) return;
     if (this.entityManager.all.length <= 1) return;
 
-    const alive = this.entityManager.aliveCount;
-    if (alive > 1) return;
-
     let champ: EntityRecord | undefined;
-    if (alive === 1) {
-      champ = this.entityManager.all.find((e) => e.alive);
-    } else {
-      const finalTickElims = this.entityManager.getEliminatedAtTick(this.tickCount - 1);
-      finalTickElims.sort((a, b) => a.prevY - b.prevY || a.id - b.id);
-      champ = finalTickElims[0];
+
+    // 1. Horizontal finish-line race win check
+    const finishLineX = arena?.finishLineX ?? null;
+    if (finishLineX !== null) {
+      let bestReach = Number.NEGATIVE_INFINITY;
+      for (const e of this.entityManager.all) {
+        if (!e.alive) continue;
+        const reach = e.x + e.radius;
+        if (reach >= finishLineX) {
+          if (
+            champ === undefined ||
+            reach > bestReach ||
+            (reach === bestReach && e.id < champ.id)
+          ) {
+            bestReach = reach;
+            champ = e;
+          }
+        }
+      }
+    }
+
+    // 2. Last-survivor check (also handles everyone crushed before reaching finish line)
+    if (!champ) {
+      const alive = this.entityManager.aliveCount;
+      if (alive > 1) return;
+      if (alive === 1) {
+        champ = this.entityManager.all.find((e) => e.alive);
+      } else {
+        const finalTickElims = this.entityManager.getEliminatedAtTick(this.tickCount - 1);
+        if (arena?.orientation === 'horizontal') {
+          finalTickElims.sort((a, b) => b.prevX - a.prevX || a.id - b.id);
+        } else {
+          finalTickElims.sort((a, b) => a.prevY - b.prevY || a.id - b.id);
+        }
+        champ = finalTickElims[0];
+      }
     }
 
     if (!champ) return;

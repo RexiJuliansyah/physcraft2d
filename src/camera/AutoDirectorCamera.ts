@@ -626,6 +626,31 @@ export class AutoDirectorCamera {
     );
   }
 
+  /**
+   * Computes the natural tracking base zoom for horizontal corridor arenas (`orientation === 'horizontal'`).
+   * Guardrail #4: in `9:16 Shorts`, frames an exciting ~12–16m press corridor window with full ceiling-to-floor
+   * press visibility; in `16:9`, fits corridor height cleanly while panning smoothly left-to-right.
+   */
+  private getHorizontalTrackBaseZoom(
+    view: SimulationView,
+    canvasW: number,
+    canvasH: number,
+    vpScale: number,
+  ): number {
+    const b = view.arena.bounds;
+    const arenaH = Math.max(1, (b.maxY - b.minY) * PPM);
+    const isPortrait = canvasH > canvasW;
+    if (isPortrait) {
+      const targetWindowZoom = canvasW / (14.5 * PPM); // ~14.5m horizontal window
+      const safeH = Math.max(240, canvasH - 460 * vpScale);
+      const fitH = safeH / (arenaH + 40);
+      return clamp(Math.min(targetWindowZoom, fitH), canvasW / (16.5 * PPM), canvasW / (12.0 * PPM));
+    }
+    const safeH = Math.max(240, canvasH - 96 * vpScale);
+    const fitH = safeH / (arenaH + 80);
+    return clamp(fitH, 0.45, 1.6);
+  }
+
   private computeAutoTarget(
     view: SimulationView,
     mode: CameraMode,
@@ -640,9 +665,14 @@ export class AutoDirectorCamera {
     const centerX = ((b.minX + b.maxX) * 0.5) * PPM;
     const centerY = ((b.minY + b.maxY) * 0.5) * PPM;
     const isPortrait = canvasH > canvasW;
+    const isHorizontal = view.arena.orientation === 'horizontal';
     const vpScale = isPortrait ? canvasW / 1080 : canvasW / 1920;
     const fitWidthZoom = this.getFitWidthZoom(view, canvasW);
-    const maxZoom = fitWidthZoom * CAMERA_LIMITS.maxZoomHeadroom;
+    const horizBaseZoom = isHorizontal
+      ? this.getHorizontalTrackBaseZoom(view, canvasW, canvasH, vpScale)
+      : fitWidthZoom;
+    const refZoom = isHorizontal ? Math.max(fitWidthZoom, horizBaseZoom) : fitWidthZoom;
+    const maxZoom = refZoom * CAMERA_LIMITS.maxZoomHeadroom;
     const safeMul = clamp(zoomMultiplier, CAMERA_LIMITS.keyframeZoom.min, CAMERA_LIMITS.maxZoomHeadroom);
 
     if (mode === 'fullArena') {
@@ -664,11 +694,19 @@ export class AutoDirectorCamera {
 
     // Winner Finale (Smart Auto-Director & tracking modes when winner is crowned)
     if (view.winner !== null) {
-      return this.computeWinnerTarget(view, centerX, centerY, fitWidthZoom, canvasW, canvasH, vpScale);
+      return this.computeWinnerTarget(
+        view,
+        centerX,
+        centerY,
+        isHorizontal ? horizBaseZoom : fitWidthZoom,
+        canvasW,
+        canvasH,
+        vpScale,
+      );
     }
 
     if (ranking.length === 0) {
-      const zoom = clamp(fitWidthZoom * safeMul, 0.05, maxZoom);
+      const zoom = clamp(refZoom * safeMul, 0.05, maxZoom);
       return {
         x: this.clampX(view, centerX, zoom, canvasW),
         y: this.clampY(view, centerY, zoom, canvasW, canvasH),
@@ -681,13 +719,40 @@ export class AutoDirectorCamera {
 
     if (mode === 'followLeader') {
       if (!stableLeader) {
-        const zoom = clamp(fitWidthZoom * safeMul, 0.05, maxZoom);
+        const zoom = clamp(refZoom * safeMul, 0.05, maxZoom);
         return {
           x: this.clampX(view, centerX, zoom, canvasW),
           y: this.clampY(view, centerY, zoom, canvasW, canvasH),
           zoom,
         };
       }
+      if (isHorizontal) {
+        const lookX = clamp(stableLeader.vx * PPM * 0.42, -70, 210);
+        let targetX = stableLeader.x * PPM + lookX;
+        let targetY = stableLeader.y * PPM * 0.25 + centerY * 0.75;
+        let zoom = isPortrait
+          ? clamp(horizBaseZoom * 1.08, canvasW / (16.0 * PPM), canvasW / (12.0 * PPM))
+          : horizBaseZoom * 1.16;
+        const tensioned = this.applyLavaTension(
+          view,
+          targetY,
+          stableLeader.y * PPM,
+          stableLeader.y * PPM,
+          zoom,
+          horizBaseZoom,
+          canvasW,
+          canvasH,
+          vpScale,
+        );
+        targetY = tensioned.y;
+        zoom = tensioned.zoom;
+        zoom = this.applyDynamicZoomModifiers(zoom, false);
+        zoom = clamp(zoom * safeMul, 0.05, maxZoom);
+        targetX = this.clampX(view, targetX, zoom, canvasW);
+        targetY = this.clampY(view, targetY, zoom, canvasW, canvasH);
+        return { x: targetX, y: targetY, zoom };
+      }
+
       const lookX = clamp(stableLeader.vx * PPM * 0.22, -75, 75);
       const lookY = clamp(stableLeader.vy * PPM * 0.34, -65, 145);
       let targetX = stableLeader.x * PPM + lookX;
@@ -722,7 +787,7 @@ export class AutoDirectorCamera {
       if (e?.alive) aliveEntities.push(e);
     }
     if (aliveEntities.length === 0) {
-      const zoom = clamp(fitWidthZoom * safeMul, 0.05, maxZoom);
+      const zoom = clamp(refZoom * safeMul, 0.05, maxZoom);
       return {
         x: this.clampX(view, centerX, zoom, canvasW),
         y: this.clampY(view, centerY, zoom, canvasW, canvasH),
@@ -736,7 +801,8 @@ export class AutoDirectorCamera {
         view,
         aliveEntities,
         centerX,
-        fitWidthZoom,
+        centerY,
+        isHorizontal ? horizBaseZoom : fitWidthZoom,
         safeMul,
         canvasW,
         canvasH,
@@ -749,7 +815,9 @@ export class AutoDirectorCamera {
       aliveEntities.length,
       Math.max(3, Math.ceil(aliveEntities.length * 0.65)),
     );
-    const pool = aliveEntities.slice(0, poolSize).sort((a, b2) => a.y - b2.y);
+    const pool = aliveEntities
+      .slice(0, poolSize)
+      .sort((a, b2) => (isHorizontal ? a.x - b2.x : a.y - b2.y));
     const k = Math.min(pool.length, Math.max(3, Math.ceil(pool.length * 0.35)));
 
     let bestStart = 0;
@@ -757,7 +825,7 @@ export class AutoDirectorCamera {
     for (let i = 0; i <= pool.length - k; i++) {
       const first = pool[i] as EntityRecord;
       const last = pool[i + k - 1] as EntityRecord;
-      const span = last.y - first.y;
+      const span = isHorizontal ? last.x - first.x : last.y - first.y;
       if (span < bestSpan) {
         bestSpan = span;
         bestStart = i;
@@ -768,16 +836,22 @@ export class AutoDirectorCamera {
     let sumY = 0;
     let sumVx = 0;
     let sumVy = 0;
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
     let minY = Number.POSITIVE_INFINITY;
     let maxY = Number.NEGATIVE_INFINITY;
     for (let i = bestStart; i < bestStart + k; i++) {
       const e = pool[i] as EntityRecord;
-      sumX += e.x * PPM;
-      sumY += e.y * PPM;
+      const ex = e.x * PPM;
+      const ey = e.y * PPM;
+      sumX += ex;
+      sumY += ey;
       sumVx += e.vx;
       sumVy += e.vy;
-      if (e.y * PPM < minY) minY = e.y * PPM;
-      if (e.y * PPM > maxY) maxY = e.y * PPM;
+      if (ex < minX) minX = ex;
+      if (ex > maxX) maxX = ex;
+      if (ey < minY) minY = ey;
+      if (ey > maxY) maxY = ey;
     }
 
     const clusterX = sumX / k;
@@ -787,9 +861,48 @@ export class AutoDirectorCamera {
 
     const isSmart = mode === 'smartDirector';
     const introEase = isSmart ? smoothstep01(view.simTime / INTRO_HOOK_DURATION_SEC) : 1;
+    const lookFactor = isSmart ? introEase : 0.75;
+
+    if (isHorizontal) {
+      // Horizontal corridor tracking: pan smoothly left-to-right with upcoming press look-ahead
+      const lookAheadX = clamp(avgVx * PPM * 0.46, -65, 220) * lookFactor;
+      const horizontalSpanPx = Math.max(340, maxX - minX + 360);
+      const minHZoom = isPortrait ? canvasW / (16.0 * PPM) : horizBaseZoom * 0.94;
+      const maxHZoom = isPortrait ? canvasW / (12.0 * PPM) : horizBaseZoom * 1.18;
+      const packZoom = clamp(canvasW / horizontalSpanPx, minHZoom, maxHZoom);
+      const introZoom = isPortrait ? minHZoom : horizBaseZoom * 0.92;
+      let desiredZoom = isSmart ? introZoom + (packZoom - introZoom) * introEase : packZoom;
+
+      // Bias cleanly toward stable leader so camera leads the pack into upcoming presses
+      const leaderBiasX =
+        stableLeader ? (stableLeader.x * PPM - clusterX) * (isSmart ? 0.36 : 0.25) : 0;
+      const targetX = clusterX + leaderBiasX + lookAheadX;
+      let targetY = clusterY * 0.22 + centerY * 0.78;
+
+      const tensioned = this.applyLavaTension(
+        view,
+        targetY,
+        minY,
+        maxY,
+        desiredZoom,
+        horizBaseZoom,
+        canvasW,
+        canvasH,
+        vpScale,
+      );
+      targetY = tensioned.y;
+      desiredZoom = tensioned.zoom;
+      desiredZoom = this.applyDynamicZoomModifiers(desiredZoom, isSmart);
+      desiredZoom = clamp(desiredZoom * safeMul, 0.05, maxZoom);
+
+      return {
+        x: this.clampX(view, targetX, desiredZoom, canvasW),
+        y: this.clampY(view, targetY, desiredZoom, canvasW, canvasH),
+        zoom: desiredZoom,
+      };
+    }
 
     // Velocity Look-Ahead keeps upcoming spinners, splitters & gates visible ahead of the falling pack
-    const lookFactor = isSmart ? introEase : 0.75;
     const lookAheadX = clamp(avgVx * PPM * 0.26, -85, 85) * lookFactor;
     const lookAheadY = clamp(avgVy * PPM * 0.4, -75, 175) * lookFactor;
 
@@ -834,35 +947,38 @@ export class AutoDirectorCamera {
   /**
    * Showdown Multi-Target Framing (`2 <= aliveCount <= 5`):
    * Frames a padded dynamic bounding box around contiguous finalists so photo finishes
-   * never crop #2/#3 out of view while ignoring lone stuck stragglers far up the tower.
+   * never crop #2/#3 out of view while ignoring lone stuck stragglers far behind.
    */
   private computeShowdownTarget(
     view: SimulationView,
     finalists: readonly EntityRecord[],
     centerX: number,
-    fitWidthZoom: number,
+    centerY: number,
+    baseZoom: number,
     zoomMultiplier: number,
     canvasW: number,
     canvasH: number,
     vpScale: number,
   ): CameraPose {
     const isPortrait = canvasH > canvasW;
+    const isHorizontal = view.arena.orientation === 'horizontal';
     const lead = finalists[0] as EntityRecord;
 
     const contenders: EntityRecord[] = [lead];
     for (let i = 1; i < finalists.length; i++) {
       const f = finalists[i] as EntityRecord;
-      if (Math.abs(f.y - lead.y) <= SHOWDOWN_CONTENDER_SPAN_M) {
+      const delta = isHorizontal ? Math.abs(f.x - lead.x) : Math.abs(f.y - lead.y);
+      if (delta <= SHOWDOWN_CONTENDER_SPAN_M) {
         contenders.push(f);
       }
     }
     // Always try to include at least the closest challenger if within 34m
     if (contenders.length === 1 && finalists.length > 1) {
       let nearest = finalists[1] as EntityRecord;
-      let nearestDist = Math.abs(nearest.y - lead.y);
+      let nearestDist = isHorizontal ? Math.abs(nearest.x - lead.x) : Math.abs(nearest.y - lead.y);
       for (let i = 2; i < finalists.length; i++) {
         const f = finalists[i] as EntityRecord;
-        const d = Math.abs(f.y - lead.y);
+        const d = isHorizontal ? Math.abs(f.x - lead.x) : Math.abs(f.y - lead.y);
         if (d < nearestDist) {
           nearestDist = d;
           nearest = f;
@@ -895,15 +1011,23 @@ export class AutoDirectorCamera {
     const safeH = isPortrait ? canvasH * 0.62 : canvasH * 0.78;
     const zoomX = canvasW / spanX;
     const zoomY = safeH / spanY;
-    let desiredZoom = clamp(Math.min(zoomX, zoomY), fitWidthZoom * 0.9, fitWidthZoom * 1.46);
+    const minShowZoom = isHorizontal && isPortrait ? canvasW / (16.0 * PPM) : baseZoom * 0.9;
+    const maxShowZoom = isHorizontal
+      ? isPortrait
+        ? canvasW / (12.0 * PPM)
+        : baseZoom * 1.24
+      : baseZoom * 1.46;
+    let desiredZoom = clamp(Math.min(zoomX, zoomY), minShowZoom, maxShowZoom);
 
-    const lookX = clamp((sumVx / n) * PPM * 0.2, -65, 65);
+    const lookX = isHorizontal
+      ? clamp((sumVx / n) * PPM * 0.35, -60, 175)
+      : clamp((sumVx / n) * PPM * 0.2, -65, 65);
     const lookY = clamp((sumVy / n) * PPM * 0.3, -60, 120);
     const boxCenterX = (minX + maxX) * 0.5 + lookX;
     const boxCenterY = (minY + maxY) * 0.5 + lookY;
 
-    const targetX = boxCenterX * 0.65 + centerX * 0.35;
-    let targetY = boxCenterY;
+    const targetX = isHorizontal ? boxCenterX : boxCenterX * 0.65 + centerX * 0.35;
+    let targetY = isHorizontal ? boxCenterY * 0.25 + centerY * 0.75 : boxCenterY;
 
     const tensioned = this.applyLavaTension(
       view,
@@ -911,7 +1035,7 @@ export class AutoDirectorCamera {
       minY,
       maxY,
       desiredZoom,
-      fitWidthZoom,
+      baseZoom,
       canvasW,
       canvasH,
       vpScale,
@@ -922,7 +1046,7 @@ export class AutoDirectorCamera {
     desiredZoom = clamp(
       desiredZoom * zoomMultiplier,
       0.05,
-      fitWidthZoom * CAMERA_LIMITS.maxZoomHeadroom,
+      baseZoom * CAMERA_LIMITS.maxZoomHeadroom,
     );
 
     return {
@@ -957,7 +1081,11 @@ export class AutoDirectorCamera {
       };
     }
 
-    const zoom = fitWidthZoom * 1.36;
+    const isHorizontal = view.arena.orientation === 'horizontal';
+    const isPortrait = canvasH > canvasW;
+    const zoom = isHorizontal
+      ? fitWidthZoom * (isPortrait ? 1.06 : 1.18)
+      : fitWidthZoom * 1.36;
     const orbX = orb.x * PPM;
     const orbY = orb.y * PPM;
     const opticalCenterY = this.getOpticalCenterY(canvasW, canvasH);

@@ -379,10 +379,12 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         frameCount: 2,
         entityCount: 0,
         kinematicCount: 0,
+        pistonCount: 0,
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
         spinnerAngles: new Float32Array(0),
+        pistonPositions: new Float32Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array([
           0, 0, 0, 0, 0, 0,
@@ -511,6 +513,102 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
       expect(backNormal?.gravityFlip?.active).toBe(true);
       expect(backNormal?.gravityFlip?.phase).toBe('normal');
       expect(backNormal?.gravityFlip?.effectiveGravityY).toBeCloseTo(12.0, 2);
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  it('round-trips & linearly interpolates Kinetic Piston positions in ScrubCache and skips zero-byte buffers when pistonCount === 0', async () => {
+    const cfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 30,
+      presetId: 'hydraulic-crusher',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) => ({ ...r, enabled: false })),
+    };
+
+    const engine = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    try {
+      expect(engine.pistons.length).toBeGreaterThanOrEqual(6);
+      const entityMeta = extractEntityMeta(engine.entities);
+      const baseEvents = engine.cloneTimelineEvents();
+
+      const cache = new ScrubCache({
+        seed: engine.seed,
+        entityCount: engine.entities.length,
+        kinematicCount: engine.arena.kinematics.length,
+        pistonCount: engine.pistons.length,
+        survivalRanking: false,
+      });
+      const builder = new ScrubChunkBuilder(
+        engine.entities.length,
+        engine.arena.kinematics.length,
+        40,
+        engine.pistons.length,
+      );
+
+      builder.captureFrame(engine);
+      let snapAt2s: readonly { x: number; y: number }[] = [];
+      for (let t = 1; t <= 180; t++) {
+        engine.stepFixed();
+        if (t % SCRUB_SAMPLE_STRIDE_TICKS === 0) {
+          builder.captureFrame(engine);
+        }
+        if (t === 120) {
+          snapAt2s = engine.pistons.map((p) => ({ x: p.x, y: p.y }));
+        }
+      }
+      const chunk = builder.flush();
+      expect(chunk).not.toBeNull();
+      if (chunk) {
+        expect(chunk.pistonCount).toBe(engine.pistons.length);
+        const xfers = collectChunkTransferables(chunk);
+        expect(xfers).toContain(chunk.pistonPositions.buffer);
+        cache.appendChunk(chunk);
+      }
+
+      const scratch = cache.createScratch(engine.arena, entityMeta, baseEvents);
+
+      // 1. Exact sampled parity at t = 2.0s + horizontal progressScore + zero-RAM phase01/inCrushWindow parity (Guardrail #3)
+      const at2s = cache.materializeSimulationView(2.0, scratch);
+      expect(at2s?.arena.orientation).toBe('horizontal');
+      expect(at2s?.pistons.length).toBe(engine.pistons.length);
+      const p0s = at2s?.pistons.map((p) => ({ x: p.x, y: p.y, phase01: p.phase01 })) ?? [];
+      for (let i = 0; i < snapAt2s.length; i++) {
+        expect(p0s[i]?.x).toBeCloseTo(snapAt2s[i]?.x ?? 0, 3);
+        expect(p0s[i]?.y).toBeCloseTo(snapAt2s[i]?.y ?? 0, 3);
+        expect(p0s[i]?.phase01).toBeGreaterThanOrEqual(0);
+        expect(p0s[i]?.phase01).toBeLessThan(1);
+      }
+      // Alive entities use horizontal x as progressScore
+      const firstAlive = at2s?.entities.find((e) => e.alive);
+      if (firstAlive) {
+        expect(firstAlive.progressScore).toBeCloseTo(firstAlive.x, 4);
+      }
+
+      // 2. Midpoint linear interpolation between 2.0s and 2.2s (capture p0s/p1s before scratch reuse)
+      const at22s = cache.materializeSimulationView(2.2, scratch);
+      const p1s = at22s?.pistons.map((p) => ({ x: p.x, y: p.y })) ?? [];
+      const mid = cache.materializeSimulationView(2.1, scratch);
+      for (let i = 0; i < p0s.length; i++) {
+        const expX = ((p0s[i]?.x ?? 0) + (p1s[i]?.x ?? 0)) * 0.5;
+        const expY = ((p0s[i]?.y ?? 0) + (p1s[i]?.y ?? 0)) * 0.5;
+        expect(mid?.pistons[i]?.x).toBeCloseTo(expX, 3);
+        expect(mid?.pistons[i]?.y).toBeCloseTo(expY, 3);
+        expect(mid?.pistons[i]?.prevX).toBeCloseTo(expX, 3);
+      }
+
+      // 3. Guardrail #5: pistonCount === 0 skips zero-byte pistonPositions buffer
+      const emptyBuilder = new ScrubChunkBuilder(0, 0, 4, 0);
+      emptyBuilder.captureFrame(engine);
+      const zeroChunk = emptyBuilder.flush();
+      expect(zeroChunk).not.toBeNull();
+      if (zeroChunk) {
+        expect(zeroChunk.pistonPositions.byteLength).toBe(0);
+        const xfers = collectChunkTransferables(zeroChunk);
+        expect(xfers).not.toContain(zeroChunk.pistonPositions.buffer);
+      }
     } finally {
       engine.dispose();
     }

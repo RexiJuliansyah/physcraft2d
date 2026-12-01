@@ -68,6 +68,10 @@ export class BackdropLayer {
   private readonly stencilG = new Graphics();
   private readonly stencilTexts = new Container();
   private readonly bulkheadG = new Graphics();
+  private readonly conveyorContainer = new Container();
+  private readonly conveyorBaseG = new Graphics();
+  private readonly conveyorStripG = new Graphics();
+  private readonly conveyorMaskG = new Graphics();
 
   private theme: VisualThemeId = 'industrial25d';
   private bgImage: BgImageConfig = { ...DEFAULT_BG_IMAGE_CONFIG };
@@ -78,12 +82,17 @@ export class BackdropLayer {
   private viewportH = 1080;
   private coverMaxShiftPx = 0;
 
+  private arenaOrientation: 'vertical' | 'horizontal' = 'vertical';
+  private conveyorSpeedMps = 0;
+  private readonly conveyorPitchPx = 72;
   private arenaMinX = 0;
   private arenaMaxX = 1280;
+  private arenaMidX = 640;
   private arenaMinY = 0;
   private arenaMaxY = 11200;
   private arenaMidY = 5600;
   private arenaH = 11200;
+  private lastCameraX = 640;
   private lastCameraY = 5600;
 
   constructor() {
@@ -96,6 +105,9 @@ export class BackdropLayer {
     this.tileContainer.addChild(this.tileSprite, this.tileScrimG);
     this.spotlightContainer.addChild(this.spotlightG);
     this.stencilContainer.addChild(this.stencilG, this.stencilTexts);
+    this.conveyorStripG.mask = this.conveyorMaskG;
+    this.conveyorContainer.addChild(this.conveyorBaseG, this.conveyorStripG, this.conveyorMaskG);
+    this.conveyorContainer.visible = false;
 
     this.container.addChild(
       this.flatGridBgG,
@@ -106,6 +118,7 @@ export class BackdropLayer {
       this.spotlightContainer,
       this.stencilContainer,
       this.bulkheadG,
+      this.conveyorContainer,
     );
     this.applyVisibility();
   }
@@ -126,7 +139,7 @@ export class BackdropLayer {
     this.layoutCoverSprite();
     this.layoutTileSprite();
     this.applyVisibility();
-    this.applyCameraOffsets(this.lastCameraY);
+    this.applyCameraOffsets(this.lastCameraX, this.lastCameraY);
   }
 
   /**
@@ -151,7 +164,7 @@ export class BackdropLayer {
     this.layoutCoverSprite();
     this.layoutTileSprite();
     this.applyVisibility();
-    this.applyCameraOffsets(this.lastCameraY);
+    this.applyCameraOffsets(this.lastCameraX, this.lastCameraY);
   }
 
   /** Recomputes zoom-independent `cover` sprite & scrim for preview or WebCodecs export resolution. */
@@ -159,28 +172,50 @@ export class BackdropLayer {
     this.viewportW = Math.max(1, width);
     this.viewportH = Math.max(1, height);
     this.layoutCoverSprite();
-    this.applyCameraOffsets(this.lastCameraY);
+    this.applyCameraOffsets(this.lastCameraX, this.lastCameraY);
   }
 
   build(arena: Arena): void {
     const b = arena.bounds;
+    this.arenaOrientation = arena.orientation;
+    this.conveyorSpeedMps = arena.conveyorSpeed;
     this.arenaMinX = b.minX * PPM;
     this.arenaMaxX = b.maxX * PPM;
+    this.arenaMidX = (this.arenaMinX + this.arenaMaxX) * 0.5;
     this.arenaMinY = b.minY * PPM;
     this.arenaMaxY = b.maxY * PPM;
     this.arenaMidY = (this.arenaMinY + this.arenaMaxY) * 0.5;
     this.arenaH = Math.max(1, this.arenaMaxY - this.arenaMinY);
 
     this.buildFlatGrid(arena);
-    this.buildIndustrialShaft(arena);
+    if (arena.orientation === 'horizontal') {
+      this.buildHorizontalIndustrialCorridor(arena);
+    } else {
+      this.buildIndustrialShaft(arena);
+    }
+    this.buildConveyorStrip(arena);
     this.layoutTileSprite();
     this.applyVisibility();
-    this.applyCameraOffsets(this.lastCameraY);
+    this.applyCameraOffsets(this.lastCameraX, this.lastCameraY);
+    this.updateConveyor(0);
   }
 
   sync(camera: AutoDirectorCamera): void {
+    this.lastCameraX = camera.x;
     this.lastCameraY = camera.y;
-    this.applyCameraOffsets(camera.y);
+    this.applyCameraOffsets(camera.x, camera.y);
+  }
+
+  /**
+   * Pure deterministic conveyor chevron scroll driven by `visualSimTime` (zero redraws/allocations).
+   * Works identically during live play, 0.25x Auto Slow-Mo, video-player scrubbing, and MP4 export.
+   */
+  updateConveyor(visualSimTime: number): void {
+    if (this.conveyorSpeedMps <= 0) return;
+    const pitch = this.conveyorPitchPx;
+    const raw = (visualSimTime * this.conveyorSpeedMps * PPM) % pitch;
+    const offset = raw < 0 ? raw + pitch : raw;
+    this.conveyorStripG.x = offset - pitch;
   }
 
   destroy(): void {
@@ -227,6 +262,8 @@ export class BackdropLayer {
     this.spotlightContainer.visible = is25d;
     this.stencilContainer.visible = is25d;
     this.bulkheadG.visible = is25d;
+    // Conveyor belt renders in BOTH 2.5D Industrial Sci-Fi and 2D Blueprint whenever active
+    this.conveyorContainer.visible = this.conveyorSpeedMps > 0;
   }
 
   private layoutCoverSprite(): void {
@@ -275,10 +312,16 @@ export class BackdropLayer {
       .fill({ color: 0x04070d, alpha: this.bgImage.dim });
   }
 
-  private applyCameraOffsets(cameraY: number): void {
+  private applyCameraOffsets(cameraX: number, cameraY: number): void {
     const hasCustom = this.customBgTex !== null && this.bgImage.enabled;
     if (this.theme === 'industrial25d' && !hasCustom) {
-      this.parallaxContainer.y = (cameraY - this.arenaMidY) * (1 - PARALLAX_FACTOR);
+      if (this.arenaOrientation === 'horizontal') {
+        this.parallaxContainer.x = (cameraX - this.arenaMidX) * (1 - PARALLAX_FACTOR);
+        this.parallaxContainer.y = 0;
+      } else {
+        this.parallaxContainer.x = 0;
+        this.parallaxContainer.y = (cameraY - this.arenaMidY) * (1 - PARALLAX_FACTOR);
+      }
     }
     if (hasCustom) {
       if (this.bgImage.mode === 'cover') {
@@ -568,5 +611,250 @@ export class BackdropLayer {
         bg.circle(diodeX, y, 2.5).fill({ color: 0xfde68a, alpha: 0.95 });
       }
     }
+  }
+
+  /**
+   * Builds the 2.5D Horizontal Industrial Gauntlet corridor backdrop:
+   * - Horizontal rear structural wall & 0.35x horizontal-parallax bay trusses
+   * - Overhead industrial lamp spotlight cones
+   * - Calibrated horizontal distance stencils (`00m`, `10m`, ... `FINISH`)
+   * - Armored top ceiling girder, bottom steel sub-floor deck, and end bulkheads
+   */
+  private buildHorizontalIndustrialCorridor(arena: Arena): void {
+    const b = arena.bounds;
+    const minX = this.arenaMinX;
+    const maxX = this.arenaMaxX;
+    const minY = this.arenaMinY;
+    const maxY = this.arenaMaxY;
+    const corrW = maxX - minX;
+    const corrH = this.arenaH;
+
+    // 1. Deep outer industrial void + recessed corridor wall fill
+    const voidPadX = 1600;
+    const voidPadY = 1400;
+    this.outerVoidG
+      .clear()
+      .rect(minX - voidPadX, minY - voidPadY, corrW + voidPadX * 2, corrH + voidPadY * 2)
+      .fill(0x04070d)
+      .rect(minX, minY, corrW, corrH)
+      .fill(THEME.shaftVoid);
+
+    // 2. Horizontal-parallax rear factory wall girders (strictly clipped between minY..maxY)
+    const pg = this.parallaxG.clear();
+    const pLeft = minX - corrW * 0.45 - 600;
+    const pRight = maxX + corrW * 0.45 + 600;
+    const gridStep = PPM * 2;
+    for (let x = Math.floor(pLeft / gridStep) * gridStep; x <= pRight; x += gridStep) {
+      pg.moveTo(x, minY)
+        .lineTo(x, maxY)
+        .stroke({ width: 1, color: THEME.shaftSubGrid, alpha: 0.68 });
+    }
+    for (let y = minY + gridStep; y < maxY; y += gridStep) {
+      pg.moveTo(pLeft, y)
+        .lineTo(pRight, y)
+        .stroke({ width: 1, color: THEME.shaftSubGrid, alpha: 0.58 });
+    }
+
+    // Horizontal rear structural steel I-beams + vertical bay columns with X-bracing
+    const beam1Y = minY + corrH * 0.28;
+    const beam2Y = minY + corrH * 0.72;
+    for (const by of [beam1Y, beam2Y]) {
+      pg.rect(pLeft, by - 14, pRight - pLeft, 28).fill({ color: THEME.girderDark, alpha: 0.85 });
+      pg.moveTo(pLeft, by - 14)
+        .lineTo(pRight, by - 14)
+        .stroke({ width: 1.5, color: THEME.girderEdge, alpha: 0.55 });
+      pg.moveTo(pLeft, by + 14)
+        .lineTo(pRight, by + 14)
+        .stroke({ width: 2, color: 0x020408, alpha: 0.8 });
+    }
+
+    const bayW = 10 * PPM;
+    for (let x = Math.floor(pLeft / bayW) * bayW; x <= pRight; x += bayW) {
+      pg.rect(x - 14, minY, 28, corrH).fill({ color: THEME.girderDark, alpha: 0.9 });
+      pg.moveTo(x - 14, minY)
+        .lineTo(x - 14, maxY)
+        .moveTo(x + 14, minY)
+        .lineTo(x + 14, maxY)
+        .stroke({ width: 1.5, color: THEME.girderEdge, alpha: 0.52 });
+
+      const nextX = x + bayW;
+      pg.moveTo(x + 14, beam1Y + 14)
+        .lineTo(nextX - 14, beam2Y - 14)
+        .moveTo(nextX - 14, beam1Y + 14)
+        .lineTo(x + 14, beam2Y - 14)
+        .stroke({ width: 5, color: THEME.girderDark, alpha: 0.7 });
+      pg.moveTo(x + 14, beam1Y + 14)
+        .lineTo(nextX - 14, beam2Y - 14)
+        .moveTo(nextX - 14, beam1Y + 14)
+        .lineTo(x + 14, beam2Y - 14)
+        .stroke({ width: 1, color: THEME.girderEdge, alpha: 0.3 });
+    }
+
+    // Subtle top/bottom ambient occlusion vignettes inside corridor
+    const vigH = 110;
+    for (let step = 0; step < 4; step++) {
+      const h = vigH * (1 - step * 0.22);
+      const a = 0.22 - step * 0.04;
+      pg.rect(pLeft, minY, pRight - pLeft, h).fill({ color: 0x010205, alpha: a });
+      pg.rect(pLeft, maxY - h, pRight - pLeft, h).fill({ color: 0x010205, alpha: a });
+    }
+
+    // 3. Overhead volumetric industrial bay spotlights
+    const sg = this.spotlightG.clear();
+    const lampCount = Math.max(4, Math.round((b.maxX - b.minX) / 12));
+    for (let i = 0; i < lampCount; i++) {
+      const lx = minX + ((i + 0.5) / lampCount) * corrW;
+      sg.poly(
+        [lx - 64, minY, lx + 64, minY, lx + 210, maxY, lx - 210, maxY],
+        true,
+      ).fill({ color: i % 2 === 0 ? 0x38bdf8 : 0xf59e0b, alpha: 0.032 });
+    }
+
+    // 4. World-locked horizontal distance stencils & sector title
+    const stG = this.stencilG.clear();
+    const oldChildren = this.stencilTexts.removeChildren();
+    for (const ch of oldChildren) ch.destroy();
+
+    const totalLenM = Math.max(1, Math.round(b.maxX - b.minX));
+    for (let distM = 0; distM <= totalLenM; distM += 10) {
+      const wx = (b.minX + distM) * PPM;
+      stG
+        .moveTo(wx, minY + 10)
+        .lineTo(wx, minY + 38)
+        .moveTo(wx, maxY - 38)
+        .lineTo(wx, maxY - 10)
+        .stroke({ width: 1.5, color: THEME.cyan, alpha: 0.24 });
+
+      const tickText = new Text({
+        text: `${String(distM).padStart(2, '0')}m`,
+        style: {
+          fontFamily: 'JetBrains Mono, monospace',
+          fontSize: 15,
+          fontWeight: '700',
+          fill: THEME.cyan,
+        },
+      });
+      tickText.alpha = 0.26;
+      tickText.anchor.set(0.5, 0);
+      tickText.position.set(wx, minY + 42);
+      this.stencilTexts.addChild(tickText);
+    }
+
+    const bannerCenters = [0.22, 0.54, 0.84];
+    const bannerLabels = [
+      'BAY 01 // CONVEYOR INTAKE',
+      'BAY 02 // HYDRAULIC CRUSHER LINE',
+      'BAY 03 // FINAL PRESS GAUNTLET',
+    ];
+    for (let i = 0; i < bannerLabels.length; i++) {
+      const lbl = new Text({
+        text: bannerLabels[i] as string,
+        style: {
+          fontFamily: 'Space Grotesk, Inter, sans-serif',
+          fontSize: 26,
+          fontWeight: '700',
+          letterSpacing: 3.5,
+          fill: THEME.textSecondary,
+        },
+      });
+      lbl.anchor.set(0.5);
+      lbl.alpha = 0.16;
+      lbl.position.set(minX + corrW * (bannerCenters[i] ?? 0.5), minY + corrH * 0.5);
+      this.stencilTexts.addChild(lbl);
+    }
+
+    // 5. Armored ceiling girder, steel sub-floor deck, and left/right end bulkheads
+    const bg = this.bulkheadG.clear();
+    const frameLeft = minX - BULKHEAD_W;
+    const frameW = corrW + BULKHEAD_W * 2;
+
+    // Ceiling armored bulkhead
+    bg.rect(frameLeft, minY - BULKHEAD_W, frameW, BULKHEAD_W).fill(THEME.bulkheadPlate);
+    bg.rect(frameLeft + 8, minY - BULKHEAD_W + 8, frameW - 16, BULKHEAD_W - 16).fill(THEME.bulkheadPanel);
+    bg.rect(minX, minY - 6, corrW, 6).fill(THEME.bulkheadBevel);
+    bg.moveTo(minX, minY - 2)
+      .lineTo(maxX, minY - 2)
+      .stroke({ width: 1.5, color: THEME.specularEdge, alpha: 0.72 });
+
+    // Sub-floor steel bulkhead below conveyor deck
+    bg.rect(frameLeft, maxY, frameW, BULKHEAD_W + 30).fill(THEME.bulkheadPlate);
+    bg.rect(frameLeft + 8, maxY + 34, frameW - 16, BULKHEAD_W - 12).fill(THEME.bulkheadPanel);
+
+    // Left & right armored end walls
+    bg.rect(minX - BULKHEAD_W, minY - BULKHEAD_W, BULKHEAD_W, corrH + BULKHEAD_W * 2 + 30).fill(
+      THEME.bulkheadPlate,
+    );
+    bg.rect(maxX, minY - BULKHEAD_W, BULKHEAD_W, corrH + BULKHEAD_W * 2 + 30).fill(
+      THEME.bulkheadPlate,
+    );
+    bg.rect(minX - 6, minY, 6, corrH).fill(THEME.bulkheadBevel);
+    bg.rect(maxX, minY, 6, corrH).fill(THEME.bulkheadBevel);
+    bg.moveTo(minX - 2, minY)
+      .lineTo(minX - 2, maxY)
+      .moveTo(maxX + 2, minY)
+      .lineTo(maxX + 2, maxY)
+      .stroke({ width: 1.5, color: THEME.specularEdge, alpha: 0.8 });
+  }
+
+  /**
+   * Pre-builds the animated horizontal conveyor belt track & repeating directional chevron strip
+   * directly along the floor (`y = maxY .. maxY + 28`). Driven solely by transform offset in `updateConveyor`.
+   */
+  private buildConveyorStrip(arena: Arena): void {
+    const base = this.conveyorBaseG.clear();
+    const strip = this.conveyorStripG.clear();
+    const mask = this.conveyorMaskG.clear();
+
+    if (arena.conveyorSpeed <= 0) {
+      this.conveyorContainer.visible = false;
+      return;
+    }
+
+    const minX = this.arenaMinX;
+    const maxX = this.arenaMaxX;
+    const floorY = this.arenaMaxY;
+    const w = maxX - minX;
+    const beltH = 28;
+    const pitch = this.conveyorPitchPx;
+
+    // Stationary belt housing & glowing top rail
+    base
+      .rect(minX, floorY, w, beltH)
+      .fill({ color: 0x0b1220, alpha: 0.98 })
+      .stroke({ width: 2, color: THEME.bulkheadBevel, alpha: 0.9 });
+    base
+      .moveTo(minX, floorY + 1)
+      .lineTo(maxX, floorY + 1)
+      .stroke({ width: 2.2, color: THEME.cyan, alpha: 0.85 });
+    base
+      .moveTo(minX, floorY + beltH - 1)
+      .lineTo(maxX, floorY + beltH - 1)
+      .stroke({ width: 1.5, color: 0x1e293b, alpha: 0.95 });
+
+    // Clipping mask strictly confined inside [minX, maxX]
+    mask.rect(minX, floorY, w, beltH).fill(0xffffff);
+
+    // Repeating directional chevron strip spanning [minX, maxX + 2 * pitch]
+    const totalW = w + pitch * 2;
+    const midY = floorY + beltH * 0.5;
+    for (let x = minX; x <= minX + totalW; x += pitch) {
+      // Twin forward chevron (`>>`)
+      for (const dx of [0, 18]) {
+        const cx = x + dx;
+        strip
+          .moveTo(cx, midY - 7)
+          .lineTo(cx + 10, midY)
+          .lineTo(cx, midY + 7)
+          .stroke({ width: 2.6, color: THEME.cyan, alpha: 0.82 });
+      }
+      // Drive roller stud between chevron pairs
+      strip
+        .circle(x + 48, midY, 4.5)
+        .fill({ color: 0x1e293b, alpha: 1 })
+        .stroke({ width: 1.5, color: THEME.amber, alpha: 0.72 })
+        .circle(x + 48, midY, 1.8)
+        .fill({ color: 0xfde68a, alpha: 0.9 });
+    }
+    strip.position.set(0, 0);
   }
 }

@@ -80,7 +80,8 @@ export class SparkPool {
 
   setTheme(theme: VisualThemeId): void {
     this.enabled = theme === 'industrial25d';
-    this.container.visible = this.enabled;
+    // Keep container visible so hydraulic crush splats & anvil impacts render crisply in both themes
+    this.container.visible = true;
     if (!this.enabled) this.clear();
   }
 
@@ -187,8 +188,99 @@ export class SparkPool {
     }
   }
 
+  /**
+   * Emits a vivid horizontal floor-skimming burst of colored orb debris + bright white core sparks
+   * when an orb is crushed underneath a vertical hydraulic press.
+   */
+  spawnCrushSplat(worldX: number, worldY: number, colorHex: number, tickSalt: number): void {
+    if (this.pool.length === 0) return;
+    const px = worldX * PPM;
+    const py = worldY * PPM - 4;
+    const burstCount = 12;
+    const baseHash = hashUint32(
+      Math.imul(tickSalt + 37, 2654435761) ^
+        Math.imul(Math.round(px), 374761393) ^
+        Math.imul(Math.round(py), 668265263),
+    );
+
+    for (let i = 0; i < burstCount; i++) {
+      const slot = this.pool[this.nextSlot] as SparkSlot;
+      this.nextSlot = (this.nextSlot + 1) % SPARK_POOL_SIZE;
+
+      const h1 = hashUint32(baseHash + i * 7919) / 4294967296;
+      const h2 = hashUint32(baseHash + i * 15485863 + 19) / 4294967296;
+      const h3 = hashUint32(baseHash + i * 32452843 + 41) / 4294967296;
+
+      // Shoot strongly left & right skimming just above the floor anvil
+      const dir = i % 2 === 0 ? 1 : -1;
+      const elevAngle = -0.05 - h1 * 0.38; // flat outward jet
+      const spd = 230 + h2 * 310;
+
+      slot.active = true;
+      slot.x = px + dir * (6 + h3 * 16);
+      slot.y = py - h1 * 8;
+      slot.vx = dir * Math.cos(elevAngle) * spd;
+      slot.vy = Math.sin(elevAngle) * spd;
+      slot.age = 0;
+      slot.life = 0.24 + h3 * 0.22;
+      slot.baseScale = 0.78 + h2 * 0.85;
+
+      slot.sprite.tint = i < 2 ? 0xffffff : i % 3 === 0 ? THEME.amber : colorHex;
+      slot.sprite.position.set(slot.x, slot.y);
+      slot.sprite.rotation = Math.atan2(slot.vy, slot.vx);
+      slot.sprite.scale.set(slot.baseScale * 1.25, slot.baseScale * 0.9);
+      slot.sprite.alpha = 1;
+      slot.sprite.visible = true;
+    }
+  }
+
+  /**
+   * Emits metallic amber spark puffs bursting symmetrically from both left & right edges
+   * of a steel floor anvil on the exact tick a vertical hydraulic press slams bottom.
+   */
+  spawnAnvilImpact(worldX: number, worldY: number, widthM: number, tickSalt: number): void {
+    if (this.pool.length === 0) return;
+    const halfWPx = widthM * 0.5 * PPM;
+    const cx = worldX * PPM;
+    const py = worldY * PPM - 3;
+    const baseHash = hashUint32(
+      Math.imul(tickSalt + 71, 2654435761) ^ Math.imul(Math.round(cx), 374761393),
+    );
+
+    for (const side of [-1, 1] as const) {
+      const edgeX = cx + side * (halfWPx - 4);
+      for (let i = 0; i < 4; i++) {
+        const slot = this.pool[this.nextSlot] as SparkSlot;
+        this.nextSlot = (this.nextSlot + 1) % SPARK_POOL_SIZE;
+
+        const salt = (side > 0 ? 100 : 0) + i;
+        const h1 = hashUint32(baseHash + salt * 7919) / 4294967296;
+        const h2 = hashUint32(baseHash + salt * 15485863 + 13) / 4294967296;
+        const h3 = hashUint32(baseHash + salt * 32452843 + 29) / 4294967296;
+
+        const elevAngle = -0.14 - h1 * 0.55;
+        const spd = 160 + h2 * 230;
+
+        slot.active = true;
+        slot.x = edgeX;
+        slot.y = py;
+        slot.vx = side * Math.cos(elevAngle) * spd;
+        slot.vy = Math.sin(elevAngle) * spd;
+        slot.age = 0;
+        slot.life = 0.18 + h3 * 0.16;
+        slot.baseScale = 0.62 + h2 * 0.6;
+
+        slot.sprite.tint = i === 0 ? THEME.sparkCore : i % 2 === 0 ? THEME.amber : THEME.lava;
+        slot.sprite.position.set(slot.x, slot.y);
+        slot.sprite.rotation = Math.atan2(slot.vy, slot.vx);
+        slot.sprite.scale.set(slot.baseScale, slot.baseScale * 0.8);
+        slot.sprite.alpha = 1;
+        slot.sprite.visible = true;
+      }
+    }
+  }
+
   sync(dtRenderSec = FIXED_DT): void {
-    if (!this.enabled) return;
     const dt = Math.min(0.05, Math.max(0.004, dtRenderSec));
     for (const s of this.pool) {
       if (!s.active) continue;

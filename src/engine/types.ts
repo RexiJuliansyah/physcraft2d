@@ -15,7 +15,11 @@ export type FollowWeightKey = 'low' | 'medium' | 'high' | 'locked';
 export type SpeedMultiplier = 1 | 2 | 4 | 8 | 'MAX';
 export type ExportProfileId = '1080p-16:9' | '4k-16:9' | 'shorts-9:16';
 export type AspectRatio = '16:9' | '9:16';
-export type ObstaclePresetId = 'abyssal-plunge' | 'spinner-gauntlet' | 'pinball-drop';
+export type ObstaclePresetId =
+  | 'abyssal-plunge'
+  | 'spinner-gauntlet'
+  | 'pinball-drop'
+  | 'hydraulic-crusher';
 export type RuleId =
   | 'rising-lava'
   | 'infection'
@@ -308,7 +312,15 @@ export interface RulePlugin {
 // Arena contracts (implemented by Layer 2 `src/obstacles/`, injected into engine)
 // ---------------------------------------------------------------------------
 
-export type ObstacleKind = 'wall' | 'ramp' | 'funnel' | 'splitter' | 'basin' | 'spinner' | 'peg';
+export type ObstacleKind =
+  | 'wall'
+  | 'ramp'
+  | 'funnel'
+  | 'splitter'
+  | 'basin'
+  | 'spinner'
+  | 'peg'
+  | 'piston';
 
 export interface Bounds {
   minX: number;
@@ -320,7 +332,7 @@ export interface Bounds {
 /** Static obstacle polygon in world meters (closed, convex). */
 export interface StaticObstacleShape {
   readonly id: number;
-  readonly kind: Exclude<ObstacleKind, 'spinner'>;
+  readonly kind: Exclude<ObstacleKind, 'spinner' | 'piston'>;
   readonly points: readonly Vec2[];
 }
 
@@ -335,9 +347,45 @@ export interface KinematicObstacle {
   angle: number;
 }
 
+export type ArenaOrientation = 'vertical' | 'horizontal';
+
+export type PistonMotionProfile = 'sine' | 'crusher';
+
+/** Kinematic reciprocating hydraulic piston (world meters). `prevX/prevY/x/y` updated by `Arena.preStep`. */
+export interface PistonObstacle {
+  readonly id: number;
+  readonly kind: 'piston';
+  readonly colliderHandle: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly axisX: number;
+  readonly axisY: number;
+  readonly travel: number;
+  readonly speedRadPerSec: number;
+  readonly phaseOffset: number;
+  readonly restitution: number;
+  readonly motionProfile: PistonMotionProfile;
+  readonly crushesOrbs: boolean;
+  readonly anvilY: number;
+  phase01: number;
+  inCrushWindow: boolean;
+  prevX: number;
+  prevY: number;
+  x: number;
+  y: number;
+}
+
 export interface Arena {
   readonly presetId: ObstaclePresetId;
   readonly label: string;
+  /** Primary race progression axis (`'vertical'` top->bottom or `'horizontal'` left->right). */
+  readonly orientation: ArenaOrientation;
+  /** Floor conveyor drive speed (m/s rightward; `0` on vertical presets). */
+  readonly conveyorSpeed: number;
+  /** World-meter X finish threshold for horizontal race arenas (`null` on vertical presets). */
+  readonly finishLineX: number | null;
   /** Interior playable bounds (meters). */
   readonly bounds: Bounds;
   /** Region where creatures are spawned (meters). */
@@ -346,8 +394,9 @@ export interface Arena {
   readonly gateZoneY: number;
   readonly statics: readonly StaticObstacleShape[];
   readonly kinematics: readonly KinematicObstacle[];
+  readonly pistons: readonly PistonObstacle[];
   /** Drive kinematic bodies toward their pose at `nextSimTime` (called before world.step). */
-  preStep(nextSimTime: number): void;
+  preStep(nextSimTime: number, onPistonSlam?: (piston: PistonObstacle) => void): void;
 }
 
 export interface ArenaBuildParams {
@@ -366,6 +415,7 @@ export type ArenaFactory = (params: ArenaBuildParams) => Arena;
 export interface SimulationView {
   readonly entities: readonly EntityRecord[];
   readonly arena: Arena;
+  readonly pistons: readonly PistonObstacle[];
   readonly tick: number;
   readonly simTime: number;
   readonly seed: number;

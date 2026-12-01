@@ -469,4 +469,25 @@ describe('Config JSON Portability & Schema Validation', () => {
       }
     }
   });
+
+  it('supports hydraulic-crusher preset round-trip and normalizes camelCase alias cleanly', () => {
+    const bundle = createDefaultExportBundle();
+    bundle.simConfig.presetId = 'hydraulic-crusher';
+    const parsed = parseStudioConfigJson(serializeStudioConfig(bundle));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle.simConfig.presetId).toBe('hydraulic-crusher');
+    }
+
+    const camelAlias = parseStudioConfigJson(
+      JSON.stringify({
+        version: STUDIO_CONFIG_VERSION,
+        simConfig: { seed: 42, presetId: 'hydraulicCrusher' },
+      }),
+    );
+    expect(camelAlias.ok).toBe(true);
+    if (camelAlias.ok) {
+      expect(camelAlias.bundle.simConfig.presetId).toBe('hydraulic-crusher');
+    }
+  });
 });

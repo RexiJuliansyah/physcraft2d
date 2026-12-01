@@ -11,6 +11,8 @@ export interface SimEventMap {
     radius?: number;
     entityA?: number;
     entityB?: number;
+    colliderA?: number;
+    colliderB?: number;
   };
   eliminated: { entityId: number; name: string; colorHex: number; reason: string; x: number; y: number; tick: number };
   infected: { sourceId: number; targetId: number; x: number; y: number };
@@ -22,6 +24,7 @@ export interface SimEventMap {
     countdownSec: number;
     effectiveGravityY: number;
   };
+  pistonSlam: { pistonId: number; x: number; y: number; width: number };
   stageChanged: { stage: number; label: string; triggerSlowMo: boolean };
   winnerFound: { entityId: number; name: string; colorHex: number; simTime: number; seed: number };
 }

@@ -121,13 +121,16 @@ describe('DramaScorer (Headless 0–100 Scoring, Fingerprinting & Guardrails)', 
     expect(fp1).toBe(fp2);
     expect(fp1).not.toBe(fp3);
 
-    // Guardrail #3: elimination rule detection
+    // Guardrail #3: elimination rule detection (and self-eliminating hydraulic-crusher preset)
     expect(hasEliminationRuleEnabled(DEFAULT_SIM_CONFIG)).toBe(true);
     const noElimCfg: SimConfig = {
       ...DEFAULT_SIM_CONFIG,
       rules: createDefaultRuleStack().map((r) => ({ ...r, enabled: false })),
     };
     expect(hasEliminationRuleEnabled(noElimCfg)).toBe(false);
+    expect(
+      hasEliminationRuleEnabled({ ...noElimCfg, presetId: 'hydraulic-crusher' }),
+    ).toBe(true);
   });
 
   it('matches live SimulationEngine winner & duration 1:1 and handles non-lava runs without NaN', async () => {

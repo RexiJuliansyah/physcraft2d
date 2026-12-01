@@ -1183,7 +1183,7 @@ class StudioControllerImpl {
         const speed = useStudioStore.getState().speed;
         if (speed === 'MAX') return;
         if (ev.impulse >= 11) {
-          renderer.notifyCollisionImpact(ev.x, ev.y, ev.impulse, engine.tick);
+          renderer.notifyCollisionImpact(ev.x, ev.y, ev.impulse, engine.tick, ev.colliderA, ev.colliderB);
         }
         const shakeTrauma = computeCollisionShakeTrauma(ev.impulse);
         if (shakeTrauma > 0) {
@@ -1203,6 +1203,13 @@ class StudioControllerImpl {
         const speed = useStudioStore.getState().speed;
         if (speed === 'MAX') return;
         audio.playGravityFlipPhase(ev.phase, ev.prevPhase);
+      }),
+      engine.events.on('pistonSlam', (ev) => {
+        if (this.suppressRealtimeFx || this.exportAbort !== null) return;
+        const speed = useStudioStore.getState().speed;
+        if (speed === 'MAX') return;
+        renderer.notifyPistonSlam(ev.pistonId, ev.x, ev.y, ev.width, engine.tick);
+        audio.playPistonSlam();
       }),
       engine.events.on('eliminated', (ev) => {
         if (this.exportAbort !== null) return;

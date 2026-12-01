@@ -32,6 +32,13 @@ export const OBSTACLE_PRESETS: readonly ObstaclePresetInfo[] = [
     description:
       'High-restitution peg grid with angled kickers and dual-lane funnels.',
   },
+  {
+    id: 'hydraulic-crusher',
+    label: 'Hydraulic Crusher',
+    available: true,
+    description:
+      'Horizontal industrial conveyor gauntlet with 7 ceiling-mounted vertical hydraulic presses that slam onto steel floor anvils and crush orbs caught underneath.',
+  },
 ];
 
 /** Shared layout constants for procedural tracks (meters / radians). */

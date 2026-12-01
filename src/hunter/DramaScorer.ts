@@ -107,8 +107,12 @@ const LEAD_CHANGE_MARGIN_M = 1.2;
 const LEAD_CHANGE_DWELL_SAMPLES = 3; // 0.30s sustained lead before counting swap
 const COMEBACK_WARMUP_SEC = 5.0;
 
-/** Returns true if at least one elimination rule (`rising-lava`, `sudden-death-gate`, or `blackHole` in `eventHorizon` mode) is enabled. */
+/**
+ * Returns true if at least one elimination rule (`rising-lava`, `sudden-death-gate`, or `blackHole`
+ * in `eventHorizon` mode) is enabled OR the selected preset is self-eliminating (`hydraulic-crusher`).
+ */
 export function hasEliminationRuleEnabled(cfg: SimConfig): boolean {
+  if (cfg.presetId === 'hydraulic-crusher') return true;
   return cfg.rules.some(
     (r) =>
       r.enabled &&

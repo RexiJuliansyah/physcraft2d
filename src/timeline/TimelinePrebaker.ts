@@ -109,6 +109,7 @@ export class TimelinePrebaker {
             seed: msg.seed,
             entityCount: msg.entityCount,
             kinematicCount: msg.kinematicCount,
+            pistonCount: msg.pistonCount,
             survivalRanking: msg.survivalRanking,
           });
           break;

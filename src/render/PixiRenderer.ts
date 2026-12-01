@@ -259,9 +259,16 @@ export class PixiRenderer {
     this.syncThemeDataset();
   }
 
-  /** Deterministic metallic impact sparks + bumper hit-flash on high-impulse collisions. */
-  notifyCollisionImpact(worldX: number, worldY: number, impulse: number, tickSalt: number): void {
-    this.obstacles.triggerBumperFlash(worldX, worldY);
+  /** Deterministic metallic impact sparks + bumper/piston hit-flash on high-impulse collisions. */
+  notifyCollisionImpact(
+    worldX: number,
+    worldY: number,
+    impulse: number,
+    tickSalt: number,
+    colliderA?: number,
+    colliderB?: number,
+  ): void {
+    this.obstacles.triggerBumperFlash(worldX, worldY, colliderA, colliderB);
     this.sparks.spawnImpact(worldX, worldY, impulse, tickSalt);
   }
 
@@ -269,6 +276,19 @@ export class PixiRenderer {
   notifyBlackHoleSlingshot(worldX: number, worldY: number, speed: number, tickSalt: number): void {
     this.sparks.spawnSlingshotBurst(worldX, worldY, speed, tickSalt);
     this.triggerShake(0.14, 'collision');
+  }
+
+  /** Deterministic floor anvil flash, metallic edge spark puffs & subtle micro-shake on vertical press slam. */
+  notifyPistonSlam(
+    pistonId: number,
+    worldX: number,
+    worldY: number,
+    widthM: number,
+    tickSalt: number,
+  ): void {
+    this.obstacles.triggerAnvilFlash(pistonId);
+    this.sparks.spawnAnvilImpact(worldX, worldY, widthM, tickSalt);
+    this.triggerShake(0.2, 'collision');
   }
 
   /** Peak-clamped screen-space trauma trigger (0..1) applied only to `worldContainer`. */
@@ -290,8 +310,14 @@ export class PixiRenderer {
     this.trails.clearEntity(entityId);
     this.hud.pushElimination(name, colorHex, reason, simTime);
     if (spawnVisualFx) {
-      this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
-      this.triggerShake(computeEliminationShakeTrauma(aliveCount), 'elimination');
+      if (reason === 'crushed') {
+        this.sparks.spawnCrushSplat(worldX, worldY, colorHex, Math.round(simTime * 60));
+        this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
+        this.triggerShake(Math.max(0.28, computeEliminationShakeTrauma(aliveCount)), 'elimination');
+      } else {
+        this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
+        this.triggerShake(computeEliminationShakeTrauma(aliveCount), 'elimination');
+      }
     }
   }
 
@@ -330,7 +356,8 @@ export class PixiRenderer {
     if (camera) {
       this.applyCamera();
       this.backdrop.sync(camera);
-      this.obstacles.sync(previewView, 0);
+      this.backdrop.updateConveyor(previewView.simTime);
+      this.obstacles.sync(previewView, 0, 1);
       this.creatures.sync(previewView, 1);
       this.sparks.sync(0);
       this.hazards.sync(previewView, 1, 0);
@@ -349,10 +376,12 @@ export class PixiRenderer {
         // Guardrail #5: fixed 60 Hz camera spring stepping with visualSimTime alpha parity
         camera.update(scene, this.width, this.height, FIXED_DT, alpha);
       }
+      const visualSimTime = Math.max(0, scene.simTime + (alpha - 1) * FIXED_DT);
       const shakeOffset = this.shake.step(dtRenderSec, this.width, this.height);
       this.applyCamera();
       this.backdrop.sync(camera);
-      this.obstacles.sync(scene, dtRenderSec);
+      this.backdrop.updateConveyor(visualSimTime);
+      this.obstacles.sync(scene, dtRenderSec, alpha);
       this.trails.sync(scene, alpha);
       this.creatures.sync(scene, alpha);
       this.sparks.sync(dtRenderSec);

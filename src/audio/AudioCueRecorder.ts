@@ -19,6 +19,8 @@ const ELIM_COOLDOWN_SEC = 0.04;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_SEC = 0.045;
 const BLACK_HOLE_ELIM_COOLDOWN_SEC = 0.06;
 const GRAVITY_FLIP_CUE_COOLDOWN_SEC = 0.1;
+const PISTON_SLAM_COOLDOWN_SEC = 0.09;
+const ORB_CRUSHED_COOLDOWN_SEC = 0.04;
 
 /**
  * Records exact output-video-timeline audio cues during offline WebCodecs export.
@@ -34,6 +36,8 @@ export class AudioCueRecorder {
   private lastBlackHoleSlingshotTimeSec = -1;
   private lastBlackHoleElimTimeSec = -1;
   private lastGravityFlipTimeSec = -1;
+  private lastPistonSlamTimeSec = -1;
+  private lastOrbCrushedTimeSec = -1;
   private lastRumbleSampleSec = -1;
 
   constructor() {
@@ -49,6 +53,8 @@ export class AudioCueRecorder {
     this.lastBlackHoleSlingshotTimeSec = -1;
     this.lastBlackHoleElimTimeSec = -1;
     this.lastGravityFlipTimeSec = -1;
+    this.lastPistonSlamTimeSec = -1;
+    this.lastOrbCrushedTimeSec = -1;
     this.lastRumbleSampleSec = -1;
   }
 
@@ -98,6 +104,21 @@ export class AudioCueRecorder {
       this.recordedCues.push({
         timeSec: outputTimeSec,
         cue: { type: 'blackHoleElimination' },
+      });
+      return true;
+    }
+
+    if (reason === 'crushed') {
+      if (
+        this.lastOrbCrushedTimeSec >= 0 &&
+        outputTimeSec - this.lastOrbCrushedTimeSec < ORB_CRUSHED_COOLDOWN_SEC
+      ) {
+        return false;
+      }
+      this.lastOrbCrushedTimeSec = outputTimeSec;
+      this.recordedCues.push({
+        timeSec: outputTimeSec,
+        cue: { type: 'orbCrushed' },
       });
       return true;
     }
@@ -152,6 +173,21 @@ export class AudioCueRecorder {
     this.recordedCues.push({
       timeSec: outputTimeSec,
       cue: { type: cueType },
+    });
+    return true;
+  }
+
+  recordPistonSlam(outputTimeSec: number): boolean {
+    if (
+      this.lastPistonSlamTimeSec >= 0 &&
+      outputTimeSec - this.lastPistonSlamTimeSec < PISTON_SLAM_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    this.lastPistonSlamTimeSec = outputTimeSec;
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'pistonSlam' },
     });
     return true;
   }

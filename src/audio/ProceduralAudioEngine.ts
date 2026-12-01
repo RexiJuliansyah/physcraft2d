@@ -14,6 +14,8 @@ const MIN_COLLISION_IMPULSE = 1.6;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_MS = 45;
 const BLACK_HOLE_ELIM_COOLDOWN_MS = 60;
 const GRAVITY_FLIP_CUE_COOLDOWN_MS = 100;
+const PISTON_SLAM_COOLDOWN_MS = 90;
+const ORB_CRUSHED_COOLDOWN_MS = 40;
 
 /**
  * Live Web Audio API procedural sound engine.
@@ -39,6 +41,8 @@ export class ProceduralAudioEngine {
   private lastBlackHoleSlingshotMs = 0;
   private lastBlackHoleElimMs = 0;
   private lastGravityFlipCueMs = 0;
+  private lastPistonSlamMs = 0;
+  private lastOrbCrushedMs = 0;
   private disposed = false;
 
   private readonly onVisibilityChange = (): void => {
@@ -154,6 +158,21 @@ export class ProceduralAudioEngine {
       return;
     }
 
+    if (reason === 'crushed') {
+      if (this.config.collisionPop <= 0) return;
+      if (nowMs - this.lastOrbCrushedMs < ORB_CRUSHED_COOLDOWN_MS) return;
+      this.lastOrbCrushedMs = nowMs;
+      synthesizeCue(
+        this.ctx,
+        this.chain.input,
+        { type: 'orbCrushed' },
+        this.config,
+        this.ctx.currentTime,
+        this.noiseBuffer ?? undefined,
+      );
+      return;
+    }
+
     if (this.config.collisionPop <= 0) return;
     if (nowMs - this.lastElimSoundMs < 40) return;
     this.lastElimSoundMs = nowMs;
@@ -219,6 +238,30 @@ export class ProceduralAudioEngine {
       this.ctx,
       this.chain.input,
       { type: cueType },
+      this.config,
+      this.ctx.currentTime,
+    );
+  }
+
+  playPistonSlam(): void {
+    if (
+      this.disposed ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      (this.config.collisionPop <= 0 && this.config.lowRumble <= 0)
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastPistonSlamMs < PISTON_SLAM_COOLDOWN_MS) return;
+    this.lastPistonSlamMs = nowMs;
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'pistonSlam' },
       this.config,
       this.ctx.currentTime,
     );

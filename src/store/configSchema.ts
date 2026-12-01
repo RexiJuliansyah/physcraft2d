@@ -66,6 +66,7 @@ const VALID_PRESETS = new Set<ObstaclePresetId>([
   'abyssal-plunge',
   'spinner-gauntlet',
   'pinball-drop',
+  'hydraulic-crusher',
 ]);
 const VALID_ASPECTS = new Set<AspectRatio>(['16:9', '9:16']);
 const VALID_CAMERA_MODES = new Set<CameraMode>([
@@ -187,9 +188,10 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
   }
 
   const presetRaw = simRaw['presetId'];
+  const normalizedPreset = presetRaw === 'hydraulicCrusher' ? 'hydraulic-crusher' : presetRaw;
   const presetId: ObstaclePresetId =
-    typeof presetRaw === 'string' && VALID_PRESETS.has(presetRaw as ObstaclePresetId)
-      ? (presetRaw as ObstaclePresetId)
+    typeof normalizedPreset === 'string' && VALID_PRESETS.has(normalizedPreset as ObstaclePresetId)
+      ? (normalizedPreset as ObstaclePresetId)
       : DEFAULT_SIM_CONFIG.presetId;
 
   const appRaw = isRecord(simRaw['appendages']) ? simRaw['appendages'] : {};

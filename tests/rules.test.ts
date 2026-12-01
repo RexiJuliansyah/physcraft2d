@@ -96,11 +96,15 @@ describe('Modular Rule Stack (AC-2)', () => {
       return {
         presetId: 'abyssal-plunge' as const,
         label: 'Flat Box Test',
+        orientation: 'vertical' as const,
+        conveyorSpeed: 0,
+        finishLineX: null,
         bounds: { minX: 0, minY: 0, maxX: 24, maxY: 9 },
         spawn: { minX: 2, minY: 5, maxX: 22, maxY: 8.4 },
         gateZoneY: 4,
         statics: [],
         kinematics: [],
+        pistons: [],
         preStep() {},
       };
     };
@@ -175,11 +179,15 @@ describe('Modular Rule Stack (AC-2)', () => {
       return {
         presetId: 'abyssal-plunge' as const,
         label: 'BlackHole Box',
+        orientation: 'vertical' as const,
+        conveyorSpeed: 0,
+        finishLineX: null,
         bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
         spawn: { minX: 8, minY: 3, maxX: 16, maxY: 9 },
         gateZoneY: 6,
         statics: [],
         kinematics: [],
+        pistons: [],
         preStep() {},
       };
     };
@@ -264,11 +272,15 @@ describe('Modular Rule Stack (AC-2)', () => {
       return {
         presetId: 'abyssal-plunge' as const,
         label: 'ZeroDist Box',
+        orientation: 'vertical' as const,
+        conveyorSpeed: 0,
+        finishLineX: null,
         bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
         spawn: { minX: 9.5, minY: 3.5, maxX: 14.5, maxY: 8.5 },
         gateZoneY: 6,
         statics: [],
         kinematics: [],
+        pistons: [],
         preStep() {},
       };
     };
@@ -350,11 +362,15 @@ describe('Modular Rule Stack (AC-2)', () => {
       return {
         presetId: 'abyssal-plunge' as const,
         label: 'EventHorizon Box',
+        orientation: 'vertical' as const,
+        conveyorSpeed: 0,
+        finishLineX: null,
         bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
         spawn: { minX: 4, minY: 2, maxX: 20, maxY: 10 },
         gateZoneY: 6,
         statics: [],
         kinematics: [],
+        pistons: [],
         preStep() {},
       };
     };
@@ -441,11 +457,15 @@ describe('Modular Rule Stack (AC-2)', () => {
       return {
         presetId: 'abyssal-plunge' as const,
         label: 'GravityFlip Box',
+        orientation: 'vertical' as const,
+        conveyorSpeed: 0,
+        finishLineX: null,
         bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
         spawn: { minX: 4, minY: 6, maxX: 20, maxY: 11 },
         gateZoneY: 6,
         statics: [],
         kinematics: [],
+        pistons: [],
         preStep() {},
       };
     };

@@ -124,8 +124,22 @@ export interface ExportRenderTarget {
     isHeavyEscalation?: boolean,
     allowShake?: boolean,
   ): void;
-  notifyCollisionImpact(worldX: number, worldY: number, impulse: number, tickSalt: number): void;
+  notifyCollisionImpact(
+    worldX: number,
+    worldY: number,
+    impulse: number,
+    tickSalt: number,
+    colliderA?: number,
+    colliderB?: number,
+  ): void;
   notifyBlackHoleSlingshot?(worldX: number, worldY: number, speed: number, tickSalt: number): void;
+  notifyPistonSlam?(
+    pistonId: number,
+    worldX: number,
+    worldY: number,
+    widthM: number,
+    tickSalt: number,
+  ): void;
   triggerShake(intensity: number, category?: ShakeCategory): void;
   renderFrame(alpha: number, dtRenderSec?: number, advanceCamera?: boolean): void;
 }
@@ -348,7 +362,7 @@ export async function runWebCodecsExport(
   const unsubEvents = [
     exportEngine.events.on('collision', (ev) => {
       if (ev.impulse >= 11) {
-        renderer.notifyCollisionImpact(ev.x, ev.y, ev.impulse, exportEngine.tick);
+        renderer.notifyCollisionImpact(ev.x, ev.y, ev.impulse, exportEngine.tick, ev.colliderA, ev.colliderB);
       }
       const shakeTrauma = computeCollisionShakeTrauma(ev.impulse);
       if (shakeTrauma > 0) {
@@ -367,6 +381,12 @@ export async function runWebCodecsExport(
     exportEngine.events.on('gravityFlipPhaseChanged', (ev) => {
       if (hasAudio) {
         cueRecorder.recordGravityFlipPhase(currentOutputTimeSec, ev.phase, ev.prevPhase);
+      }
+    }),
+    exportEngine.events.on('pistonSlam', (ev) => {
+      renderer.notifyPistonSlam?.(ev.pistonId, ev.x, ev.y, ev.width, exportEngine.tick);
+      if (hasAudio) {
+        cueRecorder.recordPistonSlam(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('eliminated', (ev) => {

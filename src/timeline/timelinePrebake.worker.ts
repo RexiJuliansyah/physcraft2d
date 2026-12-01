@@ -43,6 +43,7 @@ export type PrebakeWorkerResponse =
       readonly seed: number;
       readonly entityCount: number;
       readonly kinematicCount: number;
+      readonly pistonCount: number;
       readonly survivalRanking: boolean;
     }
   | {
@@ -93,6 +94,7 @@ export async function runPrebakeJob(
 
     const entityCount = engine.entities.length;
     const kinematicCount = engine.arena.kinematics.length;
+    const pistonCount = engine.arena.pistons.length;
     const survivalRanking =
       engine.config.rules.find((r) => r.id === 'rising-lava')?.enabled ?? false;
 
@@ -102,10 +104,16 @@ export async function runPrebakeJob(
       seed: engine.seed,
       entityCount,
       kinematicCount,
+      pistonCount,
       survivalRanking,
     });
 
-    const builder = new ScrubChunkBuilder(entityCount, kinematicCount, SCRUB_CHUNK_FRAMES);
+    const builder = new ScrubChunkBuilder(
+      entityCount,
+      kinematicCount,
+      SCRUB_CHUNK_FRAMES,
+      pistonCount,
+    );
 
     const flushBuilder = (): void => {
       const chunk = builder.flush();

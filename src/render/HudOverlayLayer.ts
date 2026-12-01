@@ -348,7 +348,9 @@ export class HudOverlayLayer {
         ? 'fell into Lava!'
         : reason === 'blackHole'
           ? 'lost to Black Hole!'
-          : 'crushed by Gate!';
+          : reason === 'crushed'
+            ? 'crushed by Hydraulic Press!'
+            : 'crushed by Gate!';
     this.killFeedEntries.unshift({
       text: `${name} ${cause}`,
       colorHex,

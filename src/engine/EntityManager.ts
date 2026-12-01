@@ -4,10 +4,12 @@ import type { PRNG } from './PRNG';
 import type {
   AppendageConfig,
   AppendagePartSnapshot,
+  ArenaOrientation,
   Bounds,
   EntityLookup,
   EntityRecord,
   HazardRenderState,
+  PistonObstacle,
   RapierModule,
   RapierWorld,
 } from './types';
@@ -43,6 +45,7 @@ export interface SpawnParams {
   readonly elasticity: number;
   readonly spawn: Bounds;
   readonly floorY: number;
+  readonly orientation: ArenaOrientation;
   readonly survivalRanking: boolean;
   readonly appendages: AppendageConfig;
 }
@@ -60,6 +63,7 @@ export class EntityManager implements EntityLookup {
   private alive = 0;
   private infected = 0;
   private floorY = 100;
+  private orientation: ArenaOrientation = 'vertical';
   private survivalRanking = true;
 
   get all(): readonly EntityRecord[] {
@@ -116,6 +120,7 @@ export class EntityManager implements EntityLookup {
   spawnAll(world: RapierWorld, rapier: RapierModule, rng: PRNG, p: SpawnParams): void {
     this.clear();
     this.floorY = p.floorY;
+    this.orientation = p.orientation;
     this.survivalRanking = p.survivalRanking;
 
     const r = p.radiusM;
@@ -212,7 +217,8 @@ export class EntityManager implements EntityLookup {
         vx: 0,
         vy: 0,
         speed: 0,
-        progressScore: this.survivalRanking ? this.floorY - y : y,
+        progressScore:
+          this.orientation === 'horizontal' ? x : this.survivalRanking ? this.floorY - y : y,
       };
       this.records.push(rec);
       // Only register the parent orb collider handle (Guardrail #1: rules ignore appendages).
@@ -236,13 +242,19 @@ export class EntityManager implements EntityLookup {
     }
   }
 
-  syncCurrent(world: RapierWorld, hazards: HazardRenderState, gateZoneY: number): void {
+  syncCurrent(
+    world: RapierWorld,
+    hazards: HazardRenderState,
+    gateZoneY: number,
+    pistons: readonly PistonObstacle[] = [],
+  ): void {
     const lavaActive = hazards.lavaActive && hazards.lavaY !== null;
     const lavaY = hazards.lavaY ?? Number.POSITIVE_INFINITY;
     const gateActive = hazards.suddenDeathGate?.active ?? false;
     const bh = hazards.blackHole;
     const bhPanicActive = Boolean(bh?.active && bh.mode === 'eventHorizon' && bh.intensity > 0.05);
     const bhPanicRadiusSq = bhPanicActive && bh ? (bh.pullRadius * 0.65) ** 2 : 0;
+    const isHorizontal = this.orientation === 'horizontal';
 
     for (const e of this.records) {
       if (!e.alive) continue;
@@ -256,13 +268,23 @@ export class EntityManager implements EntityLookup {
       e.vx = v.x;
       e.vy = v.y;
       e.speed = Math.hypot(v.x, v.y);
-      e.progressScore = this.survivalRanking ? this.floorY - t.y : t.y;
+      e.progressScore = isHorizontal ? t.x : this.survivalRanking ? this.floorY - t.y : t.y;
 
       const nearLava = lavaActive && lavaY - t.y < LAVA_PANIC_DISTANCE_M;
       const nearGate = gateActive && Math.abs(t.y - gateZoneY) < GATE_PANIC_DISTANCE_M;
       const nearBlackHole =
         bhPanicActive && bh !== null && (t.x - bh.x) ** 2 + (t.y - bh.y) ** 2 < bhPanicRadiusSq;
-      e.isPanicking = nearLava || nearGate || nearBlackHole;
+      let underPress = false;
+      for (let i = 0; i < pistons.length; i++) {
+        const p = pistons[i] as PistonObstacle;
+        if (!p.crushesOrbs) continue;
+        if (p.phase01 < 0.48 || p.phase01 >= 0.88) continue;
+        if (Math.abs(t.x - p.x) <= p.width * 0.5 + e.radius * 0.5 && t.y >= p.y) {
+          underPress = true;
+          break;
+        }
+      }
+      e.isPanicking = nearLava || nearGate || nearBlackHole || underPress;
 
       if (e.speed < 0.18) e.idleTicks += 1;
       else e.idleTicks = 0;

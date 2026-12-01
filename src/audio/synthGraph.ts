@@ -8,6 +8,8 @@ export type AudioCue =
   | { readonly type: 'gravityFlipWarning' }
   | { readonly type: 'gravityFlipStart' }
   | { readonly type: 'gravityFlipEnd' }
+  | { readonly type: 'pistonSlam' }
+  | { readonly type: 'orbCrushed' }
   | { readonly type: 'stageChanged'; readonly stage: number }
   | { readonly type: 'winnerFound' };
 
@@ -319,6 +321,98 @@ export function synthesizeCue(
       thumpOsc.start(startTime);
       thumpOsc.stop(startTime + 0.26);
       return thumpOsc;
+    }
+
+    case 'pistonSlam': {
+      const rumbleLevel = Math.max(0, Math.min(1, volumes.lowRumble / 100));
+      const level = Math.max(popLevel * 0.9, rumbleLevel * 0.85);
+      if (level <= 0.001) return null;
+
+      // 1. Deep heavy hydraulic anvil THUD (135 Hz -> 38 Hz sub punch)
+      const thudOsc = ctx.createOscillator();
+      const thudGain = ctx.createGain();
+      thudOsc.type = 'triangle';
+      thudOsc.frequency.setValueAtTime(138, startTime);
+      thudOsc.frequency.exponentialRampToValueAtTime(38, startTime + 0.16);
+
+      thudGain.gain.setValueAtTime(0.0001, startTime);
+      thudGain.gain.linearRampToValueAtTime(level * 0.28, startTime + 0.004);
+      thudGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.19);
+
+      thudOsc.connect(thudGain);
+      thudGain.connect(destination);
+      thudOsc.start(startTime);
+      thudOsc.stop(startTime + 0.2);
+
+      // 2. Short industrial steel CLANG transient (bandpass-filtered sawtooth harmonic)
+      const clangOsc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const clangGain = ctx.createGain();
+      clangOsc.type = 'sawtooth';
+      clangOsc.frequency.setValueAtTime(310, startTime);
+      clangOsc.frequency.exponentialRampToValueAtTime(165, startTime + 0.09);
+
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(5.5, startTime);
+      bp.frequency.setValueAtTime(1450, startTime);
+      bp.frequency.exponentialRampToValueAtTime(620, startTime + 0.09);
+
+      clangGain.gain.setValueAtTime(0.0001, startTime);
+      clangGain.gain.linearRampToValueAtTime(level * 0.14, startTime + 0.003);
+      clangGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.1);
+
+      clangOsc.connect(bp);
+      bp.connect(clangGain);
+      clangGain.connect(destination);
+      clangOsc.start(startTime);
+      clangOsc.stop(startTime + 0.11);
+      return thudOsc;
+    }
+
+    case 'orbCrushed': {
+      if (popLevel <= 0.001) return null;
+
+      // 1. Punchy high-energy shatter pop (780 Hz -> 140 Hz snappy pitch drop)
+      const popOsc = ctx.createOscillator();
+      const popGain = ctx.createGain();
+      popOsc.type = 'square';
+      popOsc.frequency.setValueAtTime(760, startTime);
+      popOsc.frequency.exponentialRampToValueAtTime(140, startTime + 0.075);
+
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(2200, startTime);
+      lp.frequency.exponentialRampToValueAtTime(420, startTime + 0.08);
+
+      popGain.gain.setValueAtTime(0.0001, startTime);
+      popGain.gain.linearRampToValueAtTime(popLevel * 0.19, startTime + 0.003);
+      popGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.095);
+
+      popOsc.connect(lp);
+      lp.connect(popGain);
+      popGain.connect(destination);
+      popOsc.start(startTime);
+      popOsc.stop(startTime + 0.1);
+
+      // 2. Crisp mechanical crunch burst (highpass-filtered brown noise if available)
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'bandpass';
+        hp.Q.setValueAtTime(1.8, startTime);
+        hp.frequency.setValueAtTime(1850, startTime);
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(popLevel * 0.24, startTime + 0.004);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.085);
+        src.connect(hp);
+        hp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.095);
+      }
+      return popOsc;
     }
 
     case 'stageChanged': {

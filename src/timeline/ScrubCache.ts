@@ -8,6 +8,7 @@
  * Guardrail: Pure ES2022 only — NO DOM, React, PixiJS, Zustand, Math.random, or Date.now.
  */
 import { FIXED_DT, clamp, decodeBlackHoleMode, encodeBlackHoleMode } from '../engine/constants';
+import { computePistonPhase01, isCrusherInCrushWindow } from '../obstacles/ProceduralTrackGen';
 import type {
   Arena,
   BlackHoleViewState,
@@ -16,6 +17,7 @@ import type {
   GravityFlipViewState,
   HazardRenderState,
   KinematicObstacle,
+  PistonObstacle,
   SimulationView,
   SuddenDeathGateRenderState,
   TimelineEvent,
@@ -38,6 +40,8 @@ export const SCRUB_GATE_STRIDE = 10;
 export const SCRUB_BLACK_HOLE_STRIDE = 6;
 /** Gravity Flip floats per frame: [phaseProgress, countdownSec, effectiveGravityY]. */
 export const SCRUB_GRAVITY_FLIP_STRIDE = 3;
+/** Piston floats per frame per piston: [x, y]. */
+export const SCRUB_PISTON_STRIDE = 2;
 
 function encodeGravityFlipPhaseCode(gf: GravityFlipViewState | null): number {
   if (!gf || !gf.active) return 0;
@@ -72,10 +76,12 @@ export interface ScrubCacheChunk {
   readonly frameCount: number;
   readonly entityCount: number;
   readonly kinematicCount: number;
+  readonly pistonCount: number;
   readonly ticks: Int32Array;
   readonly simTimes: Float32Array;
   readonly entityData: Float32Array;
   readonly spinnerAngles: Float32Array;
+  readonly pistonPositions: Float32Array;
   readonly gateData: Float32Array;
   readonly blackHoleData: Float32Array;
   readonly blackHoleMode: Uint8Array;
@@ -94,6 +100,7 @@ export interface ScrubCacheInit {
   readonly seed: number;
   readonly entityCount: number;
   readonly kinematicCount: number;
+  readonly pistonCount?: number;
   readonly survivalRanking: boolean;
 }
 
@@ -101,6 +108,7 @@ export interface ScrubCacheInit {
 export interface ScrubViewScratch {
   readonly entities: EntityRecord[];
   readonly kinematics: KinematicObstacle[];
+  readonly pistons: PistonObstacle[];
   readonly arena: Arena;
   readonly ranking: number[];
   readonly seenTop: Uint8Array;
@@ -163,6 +171,10 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
   if (chunk.spinnerAngles.byteLength > 0) {
     buffers.push(chunk.spinnerAngles.buffer as ArrayBuffer);
   }
+  // Guardrail #5: skip zero-byte pistonPositions buffer when pistonCount === 0
+  if (chunk.pistonPositions.byteLength > 0) {
+    buffers.push(chunk.pistonPositions.buffer as ArrayBuffer);
+  }
   return buffers;
 }
 
@@ -173,6 +185,7 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
 export class ScrubChunkBuilder {
   private readonly entityCount: number;
   private readonly kinematicCount: number;
+  private readonly pistonCount: number;
   private readonly capacity: number;
   private count = 0;
 
@@ -180,6 +193,7 @@ export class ScrubChunkBuilder {
   private simTimes: Float32Array;
   private entityData: Float32Array;
   private spinnerAngles: Float32Array;
+  private pistonPositions: Float32Array;
   private gateData: Float32Array;
   private blackHoleData: Float32Array;
   private blackHoleMode: Uint8Array;
@@ -194,15 +208,22 @@ export class ScrubChunkBuilder {
   private bannerTable: string[] = [];
   private bannerMap = new Map<string, number>();
 
-  constructor(entityCount: number, kinematicCount: number, capacity = SCRUB_CHUNK_FRAMES) {
+  constructor(
+    entityCount: number,
+    kinematicCount: number,
+    capacity = SCRUB_CHUNK_FRAMES,
+    pistonCount = 0,
+  ) {
     this.entityCount = Math.max(0, entityCount);
     this.kinematicCount = Math.max(0, kinematicCount);
+    this.pistonCount = Math.max(0, pistonCount);
     this.capacity = Math.max(1, capacity);
 
     this.ticks = new Int32Array(this.capacity);
     this.simTimes = new Float32Array(this.capacity);
     this.entityData = new Float32Array(this.capacity * this.entityCount * SCRUB_ENTITY_STRIDE);
     this.spinnerAngles = new Float32Array(this.capacity * this.kinematicCount);
+    this.pistonPositions = new Float32Array(this.capacity * this.pistonCount * SCRUB_PISTON_STRIDE);
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
@@ -255,6 +276,18 @@ export class ScrubChunkBuilder {
     for (let i = 0; i < nKin; i++) {
       const k = kins[i] as KinematicObstacle;
       this.spinnerAngles[kBase + i] = k.angle;
+    }
+
+    if (this.pistonCount > 0) {
+      const pistons = view.arena.pistons;
+      const nPis = Math.min(this.pistonCount, pistons.length);
+      const pBase = f * this.pistonCount * SCRUB_PISTON_STRIDE;
+      for (let i = 0; i < nPis; i++) {
+        const ps = pistons[i] as PistonObstacle;
+        const off = pBase + i * SCRUB_PISTON_STRIDE;
+        this.pistonPositions[off] = ps.x;
+        this.pistonPositions[off + 1] = ps.y;
+      }
     }
 
     const h = view.hazards;
@@ -350,6 +383,7 @@ export class ScrubChunkBuilder {
       frameCount: n,
       entityCount: this.entityCount,
       kinematicCount: this.kinematicCount,
+      pistonCount: this.pistonCount,
       ticks: exact ? this.ticks : this.ticks.slice(0, n),
       simTimes: exact ? this.simTimes : this.simTimes.slice(0, n),
       entityData: exact
@@ -358,6 +392,9 @@ export class ScrubChunkBuilder {
       spinnerAngles: exact
         ? this.spinnerAngles
         : this.spinnerAngles.slice(0, n * this.kinematicCount),
+      pistonPositions: exact
+        ? this.pistonPositions
+        : this.pistonPositions.slice(0, n * this.pistonCount * SCRUB_PISTON_STRIDE),
       gateData: exact ? this.gateData : this.gateData.slice(0, n * SCRUB_GATE_STRIDE),
       blackHoleData: exact
         ? this.blackHoleData
@@ -382,6 +419,7 @@ export class ScrubChunkBuilder {
     this.simTimes = new Float32Array(this.capacity);
     this.entityData = new Float32Array(this.capacity * this.entityCount * SCRUB_ENTITY_STRIDE);
     this.spinnerAngles = new Float32Array(this.capacity * this.kinematicCount);
+    this.pistonPositions = new Float32Array(this.capacity * this.pistonCount * SCRUB_PISTON_STRIDE);
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
@@ -417,6 +455,7 @@ export class ScrubCache {
   readonly seed: number;
   readonly entityCount: number;
   readonly kinematicCount: number;
+  readonly pistonCount: number;
   readonly survivalRanking: boolean;
 
   private readonly chunks: ScrubCacheChunk[] = [];
@@ -432,6 +471,7 @@ export class ScrubCache {
     this.seed = init.seed >>> 0;
     this.entityCount = Math.max(0, init.entityCount);
     this.kinematicCount = Math.max(0, init.kinematicCount);
+    this.pistonCount = Math.max(0, init.pistonCount ?? 0);
     this.survivalRanking = init.survivalRanking;
   }
 
@@ -475,6 +515,7 @@ export class ScrubCache {
       chunk.simTimes.byteLength +
       chunk.entityData.byteLength +
       chunk.spinnerAngles.byteLength +
+      chunk.pistonPositions.byteLength +
       chunk.gateData.byteLength +
       chunk.blackHoleData.byteLength +
       chunk.blackHoleMode.byteLength +
@@ -544,14 +585,26 @@ export class ScrubCache {
       angle: k.angle,
     }));
 
+    const pistons: PistonObstacle[] = arena.pistons.map((p) => ({
+      ...p,
+      prevX: p.x,
+      prevY: p.y,
+      x: p.x,
+      y: p.y,
+    }));
+
     const clonedArena: Arena = {
       presetId: arena.presetId,
       label: arena.label,
+      orientation: arena.orientation,
+      conveyorSpeed: arena.conveyorSpeed,
+      finishLineX: arena.finishLineX,
       bounds: arena.bounds,
       spawn: arena.spawn,
       gateZoneY: arena.gateZoneY,
       statics: arena.statics,
       kinematics,
+      pistons,
       preStep: () => {
         // Read-only visual preview arena
       },
@@ -564,6 +617,7 @@ export class ScrubCache {
     const view: MutableScrubView = {
       entities,
       arena: clonedArena,
+      pistons,
       tick: 0,
       simTime: 0,
       seed: this.seed,
@@ -588,6 +642,7 @@ export class ScrubCache {
     return {
       entities,
       kinematics,
+      pistons,
       arena: clonedArena,
       ranking,
       seenTop,
@@ -629,6 +684,7 @@ export class ScrubCache {
     const ents = scratch.entities;
     const nEnt = Math.min(this.entityCount, ents.length);
     const floorY = scratch.arena.bounds.maxY;
+    const isHorizontal = scratch.arena.orientation === 'horizontal';
     const survivalRanking = this.survivalRanking;
 
     const e0Base = c0.localIdx * c0.chunk.entityCount * SCRUB_ENTITY_STRIDE;
@@ -713,11 +769,11 @@ export class ScrubCache {
       e.vx = vx;
       e.vy = vy;
       e.speed = Math.hypot(vx, vy);
-      // Guardrail #3: exact EntityManager progressScore formula for AutoDirectorCamera parity
-      e.progressScore = survivalRanking ? floorY - y : y;
+      // Guardrail #3: exact EntityManager progressScore formula (vertical or horizontal)
+      e.progressScore = isHorizontal ? x : survivalRanking ? floorY - y : y;
     }
 
-    // 2. Kinematic obstacle angles (monotonically spinning gears)
+    // 2. Kinematic obstacle angles (monotonically spinning gears) + Piston positions
     const kins = scratch.kinematics;
     const nKin = Math.min(this.kinematicCount, kins.length);
     const k0Base = c0.localIdx * c0.chunk.kinematicCount;
@@ -727,6 +783,33 @@ export class ScrubCache {
       const a0 = c0.chunk.spinnerAngles[k0Base + i] ?? 0;
       const a1 = c1.chunk.spinnerAngles[k1Base + i] ?? a0;
       k.angle = idx0 === idx1 ? a0 : a0 + (a1 - a0) * u;
+    }
+
+    // Guardrail #3 (zero-RAM phase01/inCrushWindow parity) & smooth piston interpolation
+    if (this.pistonCount > 0 && scratch.pistons.length > 0) {
+      const pistons = scratch.pistons;
+      const nPis = Math.min(this.pistonCount, pistons.length);
+      const p0Base = c0.localIdx * c0.chunk.pistonCount * SCRUB_PISTON_STRIDE;
+      const p1Base = c1.localIdx * c1.chunk.pistonCount * SCRUB_PISTON_STRIDE;
+      const pd0 = c0.chunk.pistonPositions;
+      const pd1 = c1.chunk.pistonPositions;
+      for (let i = 0; i < nPis; i++) {
+        const ps = pistons[i] as PistonObstacle;
+        const off0 = p0Base + i * SCRUB_PISTON_STRIDE;
+        const off1 = p1Base + i * SCRUB_PISTON_STRIDE;
+        const x0 = pd0[off0] ?? ps.originX;
+        const y0 = pd0[off0 + 1] ?? ps.originY;
+        const x1 = pd1[off1] ?? x0;
+        const y1 = pd1[off1 + 1] ?? y0;
+        const px = idx0 === idx1 ? x0 : x0 + (x1 - x0) * u;
+        const py = idx0 === idx1 ? y0 : y0 + (y1 - y0) * u;
+        ps.prevX = px;
+        ps.prevY = py;
+        ps.x = px;
+        ps.y = py;
+        ps.phase01 = computePistonPhase01(interpTime, ps.speedRadPerSec, ps.phaseOffset);
+        ps.inCrushWindow = ps.crushesOrbs && isCrusherInCrushWindow(ps.phase01);
+      }
     }
 
     // 3. Hazard state (Rising Lava + Sudden Death Gate)

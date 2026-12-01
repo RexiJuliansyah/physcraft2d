@@ -114,8 +114,13 @@ describe('TimelineScheduler, Fast-Forward & Auto Slow-Mo Parity', () => {
     expect(withSlowMo.elimTicks).toEqual(withoutSlowMo.elimTicks);
   });
 
-  it('builds all 3 arena presets cleanly with closed bounds', async () => {
-    const presets: ObstaclePresetId[] = ['abyssal-plunge', 'spinner-gauntlet', 'pinball-drop'];
+  it('builds all 4 arena presets cleanly with closed bounds', async () => {
+    const presets: ObstaclePresetId[] = [
+      'abyssal-plunge',
+      'spinner-gauntlet',
+      'pinball-drop',
+      'hydraulic-crusher',
+    ];
     for (const presetId of presets) {
       const engine = await SimulationEngine.create(
         buildProceduralTrack,

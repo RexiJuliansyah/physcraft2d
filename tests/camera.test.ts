@@ -67,15 +67,27 @@ function makeMockView(opts: {
   simTime?: number;
   hazards?: Partial<HazardRenderState>;
   winner?: WinnerRecord | null;
+  orientation?: 'vertical' | 'horizontal';
+  bounds?: { minX: number; minY: number; maxX: number; maxY: number };
+  finishLineX?: number | null;
 }): SimulationView {
+  const orientation = opts.orientation ?? 'vertical';
   const arena: Arena = {
-    presetId: 'abyssal-plunge',
-    label: 'Mock Arena',
-    bounds: { minX: 0, minY: 0, maxX: 32, maxY: 280 },
+    presetId: orientation === 'horizontal' ? 'hydraulic-crusher' : 'abyssal-plunge',
+    label: orientation === 'horizontal' ? 'Horizontal Mock Arena' : 'Mock Arena',
+    orientation,
+    conveyorSpeed: orientation === 'horizontal' ? 5.0 : 0,
+    finishLineX: opts.finishLineX ?? (orientation === 'horizontal' ? 55 : null),
+    bounds:
+      opts.bounds ??
+      (orientation === 'horizontal'
+        ? { minX: 0, minY: 0, maxX: 60, maxY: 19 }
+        : { minX: 0, minY: 0, maxX: 32, maxY: 280 }),
     spawn: { minX: 4, minY: 4, maxX: 28, maxY: 16 },
     gateZoneY: 140,
     statics: [],
     kinematics: [],
+    pistons: [],
     preStep() {},
   };
   const aliveCount = opts.entities.filter((e) => e.alive).length;
@@ -89,6 +101,7 @@ function makeMockView(opts: {
   return {
     entities: opts.entities,
     arena,
+    pistons: arena.pistons,
     tick: Math.round((opts.simTime ?? 10) * 60),
     simTime: opts.simTime ?? 10,
     seed: 9421,
@@ -553,5 +566,51 @@ describe('Camera System v2 — Smart Auto-Director', () => {
     expect(Number.isFinite(camDup.x)).toBe(true);
     expect(Number.isFinite(camDup.y)).toBe(true);
     expect(Number.isFinite(camDup.zoom)).toBe(true);
+  });
+
+  it('pans horizontally left-to-right on horizontal arenas with ~12–16m 9:16 window and clean edge clamping (Guardrail #4)', () => {
+    const camShorts = new AutoDirectorCamera();
+    camShorts.setConfig({ ...DEFAULT_CAMERA_CONFIG, mode: 'smartDirector', autoSlowMo: false });
+
+    const earlyOrbs = Array.from({ length: 12 }, (_, i) =>
+      makeMockEntity(i, {
+        x: 6 + (i % 4) * 0.8,
+        y: 17.5,
+        vx: 5.0,
+        progressScore: 6 + (i % 4) * 0.8,
+      }),
+    );
+    const lateOrbs = Array.from({ length: 12 }, (_, i) =>
+      makeMockEntity(i, {
+        x: 42 + (i % 4) * 0.8,
+        y: 17.5,
+        vx: 5.0,
+        progressScore: 42 + (i % 4) * 0.8,
+      }),
+    );
+
+    const earlyView = makeMockView({ entities: earlyOrbs, simTime: 5, orientation: 'horizontal' });
+    const lateView = makeMockView({ entities: lateOrbs, simTime: 14, orientation: 'horizontal' });
+
+    camShorts.reset(earlyView, 1080, 1920);
+    const xEarly = camShorts.x;
+    // 9:16 Shorts window must be ~12–16m (visibleW = 1080 / zoom / 40)
+    const visibleWindowM = 1080 / camShorts.zoom / PPM;
+    expect(visibleWindowM).toBeGreaterThanOrEqual(11.5);
+    expect(visibleWindowM).toBeLessThanOrEqual(16.5);
+
+    for (let f = 0; f < 180; f++) {
+      camShorts.update(lateView, 1080, 1920, FIXED_DT, 1);
+    }
+    // Camera panned smoothly rightward toward x = 42m+ without exceeding right arena clamp
+    expect(camShorts.x).toBeGreaterThan(xEarly + 800);
+    expect(camShorts.x).toBeLessThanOrEqual(60 * PPM + 36 - 1080 / camShorts.zoom / 2 + 1);
+
+    // 16:9 Full Arena mode centers cleanly on the 60m x 19m horizontal corridor
+    const camFull = new AutoDirectorCamera();
+    camFull.setConfig({ ...DEFAULT_CAMERA_CONFIG, mode: 'fullArena', autoSlowMo: false });
+    camFull.reset(earlyView, 1920, 1080);
+    expect(camFull.x).toBeCloseTo(30 * PPM, 1);
+    expect(camFull.y).toBeCloseTo(9.5 * PPM, 1);
   });
 });
