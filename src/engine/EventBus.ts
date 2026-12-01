@@ -1,4 +1,4 @@
-import type { GravityFlipPhase, LaserSweeperPhase } from './types';
+import type { GravityFlipPhase, GravityShiftDirection, LaserSweeperPhase } from './types';
 
 /**
  * Strongly-typed synchronous pub/sub for discrete simulation occurrences.
@@ -22,7 +22,9 @@ export interface SimEventMap {
     phase: GravityFlipPhase;
     prevPhase: GravityFlipPhase;
     countdownSec: number;
+    effectiveGravityX: number;
     effectiveGravityY: number;
+    shiftDir: GravityShiftDirection;
   };
   pistonSlam: { pistonId: number; x: number; y: number; width: number };
   boostPadHit: {

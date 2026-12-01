@@ -1136,10 +1136,11 @@ export class HazardLayer {
       }
     }
 
-    // 1. Sudden Death Gate closing crusher walls
+    // 1. Sudden Death Gate closing crusher walls / jaws (Guardrail #1: explicit arena.orientation check, never h >= w)
     const gg = this.gateG.clear();
     if (h.suddenDeathGate?.active) {
       const { leftWall, rightWall } = h.suddenDeathGate;
+      const isHorizGate = view.arena.orientation === 'horizontal';
       for (let wIdx = 0; wIdx < 2; wIdx++) {
         const wall = wIdx === 0 ? leftWall : rightWall;
         const x = wall.x * PPM;
@@ -1153,18 +1154,34 @@ export class HazardLayer {
           gg.rect(x, y, w, hh)
             .fill({ color: 0x1c0d16, alpha: 0.98 })
             .stroke({ width: 2.5, color: THEME.crimson, alpha: 0.98 });
-          // Inner armored stripes
-          const stripeCount = Math.max(2, Math.floor(w / 28));
-          for (let s = 0; s < stripeCount; s++) {
-            const sx = x + s * 28 + 6;
-            const sw = Math.min(12, x + w - sx - 4);
-            if (sw > 2) {
-              gg.rect(sx, y + 6, sw, hh - 12).fill({ color: 0x4c1026, alpha: 0.72 });
+
+          if (isHorizGate) {
+            // Vertical ceiling/floor crusher jaws on horizontal corridors
+            const stripeCount = Math.max(2, Math.floor(hh / 28));
+            for (let s = 0; s < stripeCount; s++) {
+              const sy = y + s * 28 + 6;
+              const sh = Math.min(12, y + hh - sy - 4);
+              if (sh > 2) {
+                gg.rect(x + 6, sy, Math.max(2, w - 12), sh).fill({ color: 0x4c1026, alpha: 0.72 });
+              }
             }
+            // Glowing crimson teeth strictly along inner Y leading edge (bottom of top jaw, top of bottom jaw)
+            const innerY = wIdx === 0 ? y + hh - 4 : y;
+            gg.rect(x, innerY, w, 4).fill({ color: 0xfda4af, alpha: 0.95 });
+          } else {
+            // Horizontal left/right crusher walls on vertical shafts
+            const stripeCount = Math.max(2, Math.floor(w / 28));
+            for (let s = 0; s < stripeCount; s++) {
+              const sx = x + s * 28 + 6;
+              const sw = Math.min(12, x + w - sx - 4);
+              if (sw > 2) {
+                gg.rect(sx, y + 6, sw, hh - 12).fill({ color: 0x4c1026, alpha: 0.72 });
+              }
+            }
+            // Glowing crimson crusher teeth strictly along inner X leading edge
+            const innerX = wIdx === 0 ? x + w - 4 : x;
+            gg.rect(innerX, y, 4, hh).fill({ color: 0xfda4af, alpha: 0.95 });
           }
-          // Glowing crimson crusher teeth on inner leading edge
-          const innerX = wIdx === 0 ? x + w - 4 : x;
-          gg.rect(innerX, y, 4, hh).fill({ color: 0xfda4af, alpha: 0.95 });
         } else {
           gg.rect(x, y, w, hh).stroke({ width: 10, color: THEME.crimson, alpha: 0.16 });
           gg.rect(x, y, w, hh)
@@ -1426,6 +1443,7 @@ export class HazardLayer {
             ? this.arenaMinYPx + (0.28 + (i % 3) * 0.22) * shaftH
             : this.arenaMinYPx + a.phase * shaftH;
           a.sprite.visible = true;
+          a.sprite.rotation = 0;
           a.sprite.position.set(ax, ay);
           a.sprite.tint = THEME.amber;
           a.sprite.alpha = 0.25 + 0.45 * pulse;
@@ -1434,35 +1452,61 @@ export class HazardLayer {
       return;
     }
 
-    // Flipped phase: bright cyan/teal anti-gravity rails + upward-drifting energy flux streaks / Blueprint arrows
+    // Flipped phase: bright cyan/teal rails + directional energy flux streaks / Blueprint arrows (Guardrail #4)
     const flipPulse = 0.5 + 0.5 * Math.sin(visualSimTime * 6.5);
     const railAlpha = (is25d ? 0.55 : 0.34) + 0.28 * flipPulse;
+    const lateralX =
+      Math.abs(gf.effectiveGravityX) > 0.5 ? (gf.effectiveGravityX < 0 ? -1 : 1) : 0;
+    const activeRailTint = lateralX !== 0 ? 0x38bdf8 : THEME.cyan;
     if (this.gfRailLeftSprite) {
-      this.gfRailLeftSprite.tint = THEME.cyan;
+      this.gfRailLeftSprite.tint = activeRailTint;
       this.gfRailLeftSprite.alpha = railAlpha;
     }
     if (this.gfRailRightSprite) {
-      this.gfRailRightSprite.tint = THEME.cyan;
+      this.gfRailRightSprite.tint = activeRailTint;
       this.gfRailRightSprite.alpha = railAlpha;
     }
 
     if (is25d) {
       this.gfStreakContainer.visible = true;
       this.gfBpArrowContainer.visible = false;
-      const streakHeightMul = this.isHorizontalArena ? 0.72 : 1.0;
 
-      for (const s of this.gfStreaks) {
-        // Pure deterministic upward wrap across [arenaMinYPx, arenaMaxYPx]
-        const raw = (s.phase + (visualSimTime * s.speedPx) / shaftH) % 1;
-        const cycle = raw < 0 ? raw + 1 : raw;
-        const sy = this.arenaMaxYPx - cycle * shaftH;
-        const sx = this.arenaMinXPx + s.xNorm * shaftW;
-        const edgeFade = Math.sin(cycle * Math.PI);
-        s.sprite.visible = true;
-        s.sprite.position.set(sx, sy);
-        s.sprite.scale.set(s.scaleX, s.scaleY * streakHeightMul);
-        s.sprite.tint = s.colorSlot === 0 ? THEME.cyan : 0x2dd4bf;
-        s.sprite.alpha = (0.28 + 0.52 * edgeFade) * (0.85 + 0.15 * flipPulse);
+      if (lateralX !== 0) {
+        // Horizontal Left/Right gravity shift: wrap strictly inside [arenaMinXPx + pad, arenaMaxXPx - pad]
+        const padX = Math.min(48, shaftW * 0.1);
+        const spanX = Math.max(40, shaftW - padX * 2);
+        const streakLenMul = this.isHorizontalArena ? 0.95 : 0.72;
+        for (const s of this.gfStreaks) {
+          const raw = (s.phase + (visualSimTime * s.speedPx) / spanX) % 1;
+          const cycle = raw < 0 ? raw + 1 : raw;
+          const sx =
+            lateralX > 0
+              ? this.arenaMinXPx + padX + cycle * spanX
+              : this.arenaMaxXPx - padX - cycle * spanX;
+          const sy = this.arenaMinYPx + s.xNorm * shaftH;
+          const edgeFade = Math.sin(cycle * Math.PI);
+          s.sprite.visible = true;
+          s.sprite.rotation = Math.PI * 0.5;
+          s.sprite.position.set(sx, sy);
+          s.sprite.scale.set(s.scaleX, s.scaleY * streakLenMul);
+          s.sprite.tint = s.colorSlot === 0 ? 0x38bdf8 : THEME.cyan;
+          s.sprite.alpha = (0.3 + 0.54 * edgeFade) * (0.85 + 0.15 * flipPulse);
+        }
+      } else {
+        const streakHeightMul = this.isHorizontalArena ? 0.72 : 1.0;
+        for (const s of this.gfStreaks) {
+          const raw = (s.phase + (visualSimTime * s.speedPx) / shaftH) % 1;
+          const cycle = raw < 0 ? raw + 1 : raw;
+          const sy = this.arenaMaxYPx - cycle * shaftH;
+          const sx = this.arenaMinXPx + s.xNorm * shaftW;
+          const edgeFade = Math.sin(cycle * Math.PI);
+          s.sprite.visible = true;
+          s.sprite.rotation = 0;
+          s.sprite.position.set(sx, sy);
+          s.sprite.scale.set(s.scaleX, s.scaleY * streakHeightMul);
+          s.sprite.tint = s.colorSlot === 0 ? THEME.cyan : 0x2dd4bf;
+          s.sprite.alpha = (0.28 + 0.52 * edgeFade) * (0.85 + 0.15 * flipPulse);
+        }
       }
     } else {
       this.gfStreakContainer.visible = false;
@@ -1470,21 +1514,44 @@ export class HazardLayer {
 
       const arrowSpeedPx = 220;
       const arrowCount = this.gfArrows.length;
-      for (let i = 0; i < arrowCount; i++) {
-        const a = this.gfArrows[i] as GravityArrowSpec;
-        const raw = (a.phase + (visualSimTime * arrowSpeedPx) / shaftH) % 1;
-        const cycle = raw < 0 ? raw + 1 : raw;
-        const ax = this.isHorizontalArena
-          ? this.arenaMinXPx + ((i + 0.5) / arrowCount) * shaftW
-          : a.isLeft
-            ? this.arenaMinXPx + 26
-            : this.arenaMaxXPx - 26;
-        const ay = this.arenaMaxYPx - cycle * shaftH;
-        const edgeFade = Math.sin(cycle * Math.PI);
-        a.sprite.visible = true;
-        a.sprite.position.set(ax, ay);
-        a.sprite.tint = THEME.cyan;
-        a.sprite.alpha = 0.35 + 0.6 * edgeFade;
+      if (lateralX !== 0) {
+        const padX = Math.min(48, shaftW * 0.1);
+        const spanX = Math.max(40, shaftW - padX * 2);
+        const rot = lateralX > 0 ? Math.PI * 0.5 : -Math.PI * 0.5;
+        for (let i = 0; i < arrowCount; i++) {
+          const a = this.gfArrows[i] as GravityArrowSpec;
+          const raw = (a.phase + (visualSimTime * arrowSpeedPx) / spanX) % 1;
+          const cycle = raw < 0 ? raw + 1 : raw;
+          const ax =
+            lateralX > 0
+              ? this.arenaMinXPx + padX + cycle * spanX
+              : this.arenaMaxXPx - padX - cycle * spanX;
+          const ay = this.arenaMinYPx + ((i + 0.5) / arrowCount) * shaftH;
+          const edgeFade = Math.sin(cycle * Math.PI);
+          a.sprite.visible = true;
+          a.sprite.rotation = rot;
+          a.sprite.position.set(ax, ay);
+          a.sprite.tint = 0x38bdf8;
+          a.sprite.alpha = 0.35 + 0.6 * edgeFade;
+        }
+      } else {
+        for (let i = 0; i < arrowCount; i++) {
+          const a = this.gfArrows[i] as GravityArrowSpec;
+          const raw = (a.phase + (visualSimTime * arrowSpeedPx) / shaftH) % 1;
+          const cycle = raw < 0 ? raw + 1 : raw;
+          const ax = this.isHorizontalArena
+            ? this.arenaMinXPx + ((i + 0.5) / arrowCount) * shaftW
+            : a.isLeft
+              ? this.arenaMinXPx + 26
+              : this.arenaMaxXPx - 26;
+          const ay = this.arenaMaxYPx - cycle * shaftH;
+          const edgeFade = Math.sin(cycle * Math.PI);
+          a.sprite.visible = true;
+          a.sprite.rotation = 0;
+          a.sprite.position.set(ax, ay);
+          a.sprite.tint = THEME.cyan;
+          a.sprite.alpha = 0.35 + 0.6 * edgeFade;
+        }
       }
     }
   }

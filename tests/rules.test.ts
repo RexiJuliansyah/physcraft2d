@@ -6,6 +6,8 @@ import {
   createDefaultRuleEntry,
   createDefaultRuleStack,
   encodeBlackHoleMode,
+  encodeGravityShiftDir,
+  encodeLaserMountSetting,
   encodeLaserSweeperMode,
   encodeLavaDirectionSetting,
 } from '../src/engine/constants';
@@ -443,6 +445,7 @@ describe('Modular Rule Stack (AC-2)', () => {
       flipDurationSec: 3,
       warningSec: 2,
       flipStrength: 1.0,
+      shiftDir: 'up',
     });
     expect(atZeroOnset.phase).toBe('flipped');
     expect(atZeroOnset.countdownSec).toBeCloseTo(3, 4);
@@ -453,6 +456,7 @@ describe('Modular Rule Stack (AC-2)', () => {
       flipDurationSec: 3,
       warningSec: 2,
       flipStrength: 1.0,
+      shiftDir: 'up',
     });
     expect(shortOnset.phase).toBe('warning');
     expect(shortOnset.countdownSec).toBeCloseTo(0.8, 4);
@@ -574,6 +578,8 @@ describe('Modular Rule Stack (AC-2)', () => {
       beamWidth: 12,
       mode: 'eliminate' as const,
       dualEmitter: false,
+      mountWall: 'auto' as const,
+      anchorPos: 0,
     };
     expect(evaluateLaserSweeperCycle(0, p)).toEqual({
       phase: 'idle',
@@ -952,5 +958,167 @@ describe('Modular Rule Stack (AC-2)', () => {
     const avgYAfter = aliveAfter.reduce((s, e) => s + e.y, 0) / Math.max(1, aliveAfter.length);
     expect(avgYAfter).toBeGreaterThan(avgYDuring + 4.0);
     gfEng.dispose();
+  });
+
+  it('supports 4-wall Laser Sweeper mounts + live anchor invalidation, 3-way Gravity Shift (zero residual gravity.x), and horizontal Sudden Death Gate jaws', async () => {
+    // 1. Laser Sweeper 4-wall mounts + distinct dualEmitter + live mountWall/anchorPos invalidation (Guardrail #3)
+    const lsCfg = makeConfig(
+      ['laserSweeper'],
+      {
+        count: 20,
+        seed: 808,
+        presetId: 'hydraulic-crusher',
+        appendages: { legged: false, miniWheel: false, wings: false },
+      },
+      {
+        laserSweeper: {
+          onsetTime: 0,
+          intervalSec: 10,
+          chargeSec: 1.0,
+          sweepDurationSec: 5.0,
+          beamWidth: 14,
+          mode: encodeLaserSweeperMode('deflect'),
+          dualEmitter: 1,
+          mountWall: encodeLaserMountSetting('bottom'),
+          anchorPos: 0.4,
+        },
+      },
+    );
+    const lsEng = await SimulationEngine.create(buildProceduralTrack, lsCfg, new RuleRegistry());
+    lsEng.stepFixed();
+    const bBot = lsEng.laserSweeper?.beams ?? [];
+    expect(bBot.length).toBe(2);
+    // Mounted on floor (`maxY`), distinct non-overlapping X positions
+    expect(bBot[0]?.originY).toBeCloseTo(lsEng.arena.bounds.maxY, 4);
+    expect(bBot[1]?.originY).toBeCloseTo(lsEng.arena.bounds.maxY, 4);
+    expect(Math.abs((bBot[1]?.originX ?? 0) - (bBot[0]?.originX ?? 0))).toBeGreaterThanOrEqual(4);
+
+    // Live switch to 'right' wall + anchorPos 0.5 -> immediately invalidates locked anchor
+    lsEng.syncRules(
+      lsCfg.rules.map((r) =>
+        r.id === 'laserSweeper'
+          ? {
+              ...r,
+              params: {
+                ...r.params,
+                mountWall: encodeLaserMountSetting('right'),
+                anchorPos: 0.5,
+              },
+            }
+          : r,
+      ),
+    );
+    lsEng.stepFixed();
+    const bRight = lsEng.laserSweeper?.beams ?? [];
+    expect(bRight.length).toBe(2);
+    expect(bRight[0]?.originX).toBeCloseTo(lsEng.arena.bounds.maxX, 4);
+    expect(bRight[1]?.originX).toBeCloseTo(lsEng.arena.bounds.minX, 4);
+
+    // Live switch to 'top' wall + anchorPos 0.85 -> distinct clamped dual emitter
+    lsEng.syncRules(
+      lsCfg.rules.map((r) =>
+        r.id === 'laserSweeper'
+          ? {
+              ...r,
+              params: {
+                ...r.params,
+                mountWall: encodeLaserMountSetting('top'),
+                anchorPos: 0.85,
+              },
+            }
+          : r,
+      ),
+    );
+    lsEng.stepFixed();
+    const bTop = lsEng.laserSweeper?.beams ?? [];
+    expect(bTop[0]?.originY).toBeCloseTo(lsEng.arena.bounds.minY, 4);
+    expect(Math.abs((bTop[1]?.originX ?? 0) - (bTop[0]?.originX ?? 0))).toBeGreaterThanOrEqual(4);
+    lsEng.dispose();
+
+    // 2. Gravity Flip 3-way shift ('left' -> live switch 'right' -> disable/reset restores gravity.x === 0) (Guardrail #4)
+    const gfCfg = makeConfig(
+      ['gravityFlip'],
+      {
+        count: 16,
+        seed: 909,
+        gravity: 12.0,
+        presetId: 'gravity-chamber',
+        appendages: { legged: false, miniWheel: false, wings: false },
+      },
+      {
+        gravityFlip: {
+          onsetTime: 1,
+          intervalSec: 10,
+          flipDurationSec: 4,
+          warningSec: 1,
+          flipStrength: 1.0,
+          shiftDir: encodeGravityShiftDir('left'),
+        },
+      },
+    );
+    const gfEng = await SimulationEngine.create(buildProceduralTrack, gfCfg, new RuleRegistry());
+    const shiftBanners: string[] = [];
+    gfEng.events.on('stageChanged', (ev) => shiftBanners.push(ev.label));
+
+    gfEng.fastForwardTo(1.5);
+    expect(gfEng.gravityFlip?.phase).toBe('flipped');
+    expect(gfEng.activeWorldGravityX).toBeCloseTo(-12.0, 4);
+    expect(gfEng.activeWorldGravityY).toBeCloseTo(3.0, 4);
+    expect(shiftBanners).toContain('GRAVITY SHIFT: LEFT');
+
+    // Live switch to 'right' during active flip immediately flips gravity.x to +12.0
+    gfEng.syncRules(
+      gfCfg.rules.map((r) =>
+        r.id === 'gravityFlip'
+          ? { ...r, params: { ...r.params, shiftDir: encodeGravityShiftDir('right') } }
+          : r,
+      ),
+    );
+    expect(gfEng.activeWorldGravityX).toBeCloseTo(12.0, 4);
+    expect(gfEng.activeWorldGravityY).toBeCloseTo(3.0, 4);
+
+    // Live toggle OFF immediately restores { x: 0, y: 12.0 } (zero residual gravity.x)
+    gfEng.syncRules(
+      gfCfg.rules.map((r) => (r.id === 'gravityFlip' ? { ...r, enabled: false } : r)),
+    );
+    expect(gfEng.activeWorldGravityX).toBe(0);
+    expect(gfEng.activeWorldGravityY).toBeCloseTo(12.0, 4);
+
+    // Reset restores { x: 0, y: 12.0 } cleanly
+    gfEng.reset(gfCfg);
+    expect(gfEng.activeWorldGravityX).toBe(0);
+    expect(gfEng.activeWorldGravityY).toBeCloseTo(12.0, 4);
+    gfEng.dispose();
+
+    // 3. Horizontal Sudden Death Gate mounts vertical ceiling/floor jaws in a clear inter-piston bay (Guardrail #2)
+    const gateCfg = makeConfig(
+      ['sudden-death-gate'],
+      {
+        count: 20,
+        seed: 707,
+        presetId: 'hydraulic-crusher',
+        appendages: { legged: false, miniWheel: false, wings: false },
+      },
+      {
+        'sudden-death-gate': {
+          triggerTime: 30,
+          closeDuration: 5,
+        },
+      },
+    );
+    const gateEng = await SimulationEngine.create(buildProceduralTrack, gateCfg, new RuleRegistry());
+    gateEng.fastForwardTo(32.5);
+    const gate = gateEng.hazards.suddenDeathGate;
+    expect(gate?.active).toBe(true);
+    expect(gate?.progress ?? 0).toBeGreaterThan(0.4);
+    const gateCenterX = (gate?.leftWall.x ?? 0) + (gate?.leftWall.width ?? 0) * 0.5;
+    // Top jaw (`leftWall`) is strictly above bottom jaw (`rightWall`) at the exact same X
+    expect(gate?.leftWall.x).toBeCloseTo(gate?.rightWall.x ?? -1, 4);
+    expect((gate?.leftWall.y ?? 99) < (gate?.rightWall.y ?? -99)).toBe(true);
+    // Clear of every hydraulic press head footprint
+    for (const p of gateEng.pistons) {
+      expect(Math.abs(gateCenterX - p.x)).toBeGreaterThanOrEqual(p.width * 0.5 + 1.0);
+    }
+    gateEng.dispose();
   });
 });

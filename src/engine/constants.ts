@@ -17,6 +17,9 @@ import type {
   CameraMode,
   FollowWeightKey,
   GravityFlipRuleParams,
+  GravityShiftDirection,
+  LaserMountSetting,
+  LaserMountWall,
   LaserSweeperMode,
   LaserSweeperRuleParams,
   LavaDirection,
@@ -244,7 +247,22 @@ export const DEFAULT_GRAVITY_FLIP_PARAMS: Readonly<GravityFlipRuleParams> = {
   flipDurationSec: 4.5,
   warningSec: 2.0,
   flipStrength: 1.0,
+  shiftDir: 'up',
 };
+
+export function encodeGravityShiftDir(dir: GravityShiftDirection): 0 | 1 | 2 {
+  if (dir === 'left') return 1;
+  if (dir === 'right') return 2;
+  return 0;
+}
+
+export function decodeGravityShiftDir(raw: number | undefined): GravityShiftDirection {
+  if (raw === undefined || !Number.isFinite(raw)) return 'up';
+  const code = Math.round(raw);
+  if (code === 1) return 'left';
+  if (code === 2) return 'right';
+  return 'up';
+}
 
 export function decodeGravityFlipParams(params: Record<string, number>): GravityFlipRuleParams {
   const L = GRAVITY_FLIP_LIMITS;
@@ -280,8 +298,9 @@ export function decodeGravityFlipParams(params: Record<string, number>): Gravity
     L.flipStrength.min,
     L.flipStrength.max,
   );
+  const shiftDir = decodeGravityShiftDir(params['shiftDir']);
 
-  return { onsetTime, intervalSec, flipDurationSec, warningSec, flipStrength };
+  return { onsetTime, intervalSec, flipDurationSec, warningSec, flipStrength, shiftDir };
 }
 
 /** Bounds for Rule Plugin #7: Industrial Laser Sweeper (`laserSweeper`). */
@@ -291,6 +310,7 @@ export const LASER_SWEEPER_LIMITS = {
   chargeSec: { min: 0.8, max: 3.0, step: 0.1 },
   sweepDurationSec: { min: 1.5, max: 8.0, step: 0.5 },
   beamWidth: { min: 6, max: 24, step: 2 },
+  anchorPos: { min: 0, max: 0.9, step: 0.05 },
 } as const;
 
 export const DEFAULT_LASER_SWEEPER_PARAMS: Readonly<LaserSweeperRuleParams> = {
@@ -301,7 +321,44 @@ export const DEFAULT_LASER_SWEEPER_PARAMS: Readonly<LaserSweeperRuleParams> = {
   beamWidth: 12,
   mode: 'eliminate',
   dualEmitter: false,
+  mountWall: 'auto',
+  anchorPos: 0,
 };
+
+export function encodeLaserMountSetting(setting: LaserMountSetting): 0 | 1 | 2 | 3 | 4 {
+  switch (setting) {
+    case 'left':
+      return 1;
+    case 'right':
+      return 2;
+    case 'top':
+      return 3;
+    case 'bottom':
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+export function decodeLaserMountSetting(raw: number | undefined): LaserMountSetting {
+  if (raw === undefined || !Number.isFinite(raw)) return 'auto';
+  const code = Math.round(raw);
+  if (code === 1) return 'left';
+  if (code === 2) return 'right';
+  if (code === 3) return 'top';
+  if (code === 4) return 'bottom';
+  return 'auto';
+}
+
+export function resolveLaserMountWall(
+  setting: LaserMountSetting,
+  orientation: ArenaOrientation,
+): LaserMountWall {
+  if (setting === 'auto') {
+    return orientation === 'horizontal' ? 'top' : 'left';
+  }
+  return setting;
+}
 
 export function encodeLaserSweeperMode(mode: LaserSweeperMode): 0 | 1 {
   return mode === 'deflect' ? 1 : 0;
@@ -354,8 +411,22 @@ export function decodeLaserSweeperParams(
     params?.['dualEmitter'] !== undefined
       ? Math.round(params['dualEmitter']) !== 0
       : DEFAULT_LASER_SWEEPER_PARAMS.dualEmitter;
+  const mountWall = decodeLaserMountSetting(params?.['mountWall']);
+  const rawAnchor = readNum('anchorPos', DEFAULT_LASER_SWEEPER_PARAMS.anchorPos);
+  const anchorPos =
+    rawAnchor < 0.05 ? 0 : Math.round(clamp(rawAnchor, 0.1, 0.9) * 100) / 100;
 
-  return { onsetTime, intervalSec, chargeSec, sweepDurationSec, beamWidth, mode, dualEmitter };
+  return {
+    onsetTime,
+    intervalSec,
+    chargeSec,
+    sweepDurationSec,
+    beamWidth,
+    mode,
+    dualEmitter,
+    mountWall,
+    anchorPos,
+  };
 }
 
 export const RULE_CATALOG: readonly RuleMetadata[] = [
@@ -433,6 +504,7 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'flipDurationSec', label: 'Duration', min: 2, max: 12, step: 0.5, defaultValue: 4.5, unit: 's' },
       { key: 'warningSec', label: 'Warning', min: 1.0, max: 3.0, step: 0.5, defaultValue: 2.0, unit: 's' },
       { key: 'flipStrength', label: 'Strength', min: 0.6, max: 1.6, step: 0.1, defaultValue: 1.0, unit: 'x' },
+      { key: 'shiftDir', label: 'Shift', min: 0, max: 2, step: 1, defaultValue: 0, unit: '' },
     ],
   },
   {
@@ -448,6 +520,8 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'beamWidth', label: 'Width', min: 6, max: 24, step: 2, defaultValue: 12, unit: 'px' },
       { key: 'mode', label: 'Mode', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
       { key: 'dualEmitter', label: 'Dual Emitter', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
+      { key: 'mountWall', label: 'Wall', min: 0, max: 4, step: 1, defaultValue: 0, unit: '' },
+      { key: 'anchorPos', label: 'Anchor', min: 0, max: 0.9, step: 0.05, defaultValue: 0, unit: '' },
     ],
   },
 ];
@@ -576,6 +650,7 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
       params['flipDurationSec'] = decoded.flipDurationSec;
       params['warningSec'] = decoded.warningSec;
       params['flipStrength'] = decoded.flipStrength;
+      params['shiftDir'] = encodeGravityShiftDir(decoded.shiftDir);
     } else if (entry.id === 'laserSweeper') {
       const decoded = decodeLaserSweeperParams(params);
       params['onsetTime'] = decoded.onsetTime;
@@ -585,6 +660,8 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
       params['beamWidth'] = decoded.beamWidth;
       params['mode'] = encodeLaserSweeperMode(decoded.mode);
       params['dualEmitter'] = decoded.dualEmitter ? 1 : 0;
+      params['mountWall'] = encodeLaserMountSetting(decoded.mountWall);
+      params['anchorPos'] = decoded.anchorPos;
     }
   }
   return { id: entry.id, enabled: entry.enabled, params };

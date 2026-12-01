@@ -462,6 +462,7 @@ describe('Config JSON Portability & Schema Validation', () => {
         flipDurationSec: 3.5,
         warningSec: 3.0,
         flipStrength: 1.6,
+        shiftDir: 0,
       });
 
       const reparsed = parseStudioConfigJson(serializeStudioConfig(parsedGf.bundle));
@@ -550,6 +551,8 @@ describe('Config JSON Portability & Schema Validation', () => {
         beamWidth: 24,
         mode: 1,
         dualEmitter: 1,
+        mountWall: 0,
+        anchorPos: 0,
       });
 
       const reparsed = parseStudioConfigJson(serializeStudioConfig(parsed.bundle));
@@ -625,6 +628,58 @@ describe('Config JSON Portability & Schema Validation', () => {
     if (legacyLava.ok) {
       const lava = legacyLava.bundle.simConfig.rules.find((r) => r.id === 'rising-lava');
       expect(lava?.params['direction']).toBe(0);
+    }
+  });
+
+  it('supports laserSweeper mountWall/anchorPos and gravityFlip shiftDir string/numeric round-trip with legacy fallback', () => {
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 88,
+        rules: [
+          {
+            id: 'laserSweeper',
+            enabled: true,
+            params: { mountWall: 'bottom', anchorPos: 1.5, dualEmitter: true },
+          },
+          {
+            id: 'gravityFlip',
+            enabled: true,
+            params: { shiftDir: 'left', onsetTime: 4 },
+          },
+        ],
+      },
+    });
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const ls = parsed.bundle.simConfig.rules.find((r) => r.id === 'laserSweeper');
+      expect(ls?.params['mountWall']).toBe(4); // 'bottom'
+      expect(ls?.params['anchorPos']).toBe(0.9); // clamped max
+      const gf = parsed.bundle.simConfig.rules.find((r) => r.id === 'gravityFlip');
+      expect(gf?.params['shiftDir']).toBe(1); // 'left'
+
+      const reparsed = parseStudioConfigJson(serializeStudioConfig(parsed.bundle));
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.bundle.simConfig.rules).toEqual(parsed.bundle.simConfig.rules);
+      }
+    }
+
+    // anchorPos < 0.05 snaps cleanly to 0 (Auto-Track)
+    const autoAnchor = parseStudioConfigJson(
+      JSON.stringify({
+        version: STUDIO_CONFIG_VERSION,
+        simConfig: {
+          seed: 1,
+          rules: [{ id: 'laserSweeper', enabled: true, params: { anchorPos: 0.02 } }],
+        },
+      }),
+    );
+    expect(autoAnchor.ok).toBe(true);
+    if (autoAnchor.ok) {
+      const ls = autoAnchor.bundle.simConfig.rules.find((r) => r.id === 'laserSweeper');
+      expect(ls?.params['anchorPos']).toBe(0);
     }
   });
 });

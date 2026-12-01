@@ -43,8 +43,8 @@ export const SCRUB_ENTITY_STRIDE = 5;
 export const SCRUB_GATE_STRIDE = 10;
 /** Black Hole floats per frame: [active, x, y, pullRadius, coreRadius, intensity]. */
 export const SCRUB_BLACK_HOLE_STRIDE = 6;
-/** Gravity Flip floats per frame: [phaseProgress, countdownSec, effectiveGravityY]. */
-export const SCRUB_GRAVITY_FLIP_STRIDE = 3;
+/** Gravity Flip floats per frame: [phaseProgress, countdownSec, effectiveGravityX, effectiveGravityY]. */
+export const SCRUB_GRAVITY_FLIP_STRIDE = 4;
 /** Laser Sweeper floats per frame: [phaseProgress, beamHalfWidth, b0ox, b0oy, b0ex, b0ey, b1ox, b1oy, b1ex, b1ey]. */
 export const SCRUB_LASER_STRIDE = 10;
 /** Piston floats per frame per piston: [x, y]. */
@@ -393,11 +393,13 @@ export class ScrubChunkBuilder {
     if (gf && gfCode !== 0) {
       this.gravityFlipData[gfBase] = gf.phaseProgress;
       this.gravityFlipData[gfBase + 1] = gf.countdownSec;
-      this.gravityFlipData[gfBase + 2] = gf.effectiveGravityY;
+      this.gravityFlipData[gfBase + 2] = gf.effectiveGravityX;
+      this.gravityFlipData[gfBase + 3] = gf.effectiveGravityY;
     } else {
       this.gravityFlipData[gfBase] = 0;
       this.gravityFlipData[gfBase + 1] = 0;
       this.gravityFlipData[gfBase + 2] = 0;
+      this.gravityFlipData[gfBase + 3] = 0;
     }
 
     const ls = h.laserSweeper;
@@ -1074,7 +1076,8 @@ export class ScrubCache {
           phase,
           phaseProgress: clamp(lerpGf(0), 0, 1),
           countdownSec: Math.max(0, lerpGf(1)),
-          effectiveGravityY: lerpGf(2),
+          effectiveGravityX: lerpGf(2),
+          effectiveGravityY: lerpGf(3),
         };
       }
     } else {
@@ -1088,7 +1091,8 @@ export class ScrubCache {
           phase,
           phaseProgress: clamp(gd[gb] ?? 0, 0, 1),
           countdownSec: Math.max(0, gd[gb + 1] ?? 0),
-          effectiveGravityY: gd[gb + 2] ?? 0,
+          effectiveGravityX: gd[gb + 2] ?? 0,
+          effectiveGravityY: gd[gb + 3] ?? 0,
         };
       }
     }

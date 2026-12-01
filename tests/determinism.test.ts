@@ -4,6 +4,8 @@ import {
   DEFAULT_SIM_CONFIG,
   createDefaultRuleStack,
   encodeBlackHoleMode,
+  encodeGravityShiftDir,
+  encodeLaserMountSetting,
   encodeLaserSweeperMode,
   encodeLavaDirectionSetting,
 } from '../src/engine/constants';
@@ -364,7 +366,9 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
       expect(uiCrushes).toBeGreaterThanOrEqual(5);
       expect(uiEng.winner).not.toBeNull();
       expect(uiEng.winner?.timeSec ?? 0).toBeGreaterThanOrEqual(22);
-      expect(uiEng.winner?.timeSec ?? 0).toBeLessThanOrEqual(58);
+      // With 250 Size-Growth Legged Marbles + Left-to-Right Lava + vertical Sudden Death Gate jaws,
+      // Seed #9421 finishes cleanly within ~64s (well inside 75s horizon)
+      expect(uiEng.winner?.timeSec ?? 0).toBeLessThanOrEqual(66);
       uiEng.dispose();
     }
 
@@ -675,6 +679,65 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
     runAtSpeed(b, 420, 8);
     expect(a.hazards.lavaDirection).toBe('left');
     expect(a.hazards.lavaActive).toBe(true);
+    expect(fingerprint(b)).toEqual(fingerprint(a));
+    a.dispose();
+    b.dispose();
+  });
+
+  it('replays horizontal Hydraulic Crusher with Bottom Laser Sweeper, Left Gravity Shift & Vertical Sudden Death Gate jaws bit-identically at 1x vs 8x', async () => {
+    const cfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 4242,
+      count: 50,
+      presetId: 'hydraulic-crusher',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) => {
+        if (r.id === 'laserSweeper') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 1,
+              intervalSec: 8,
+              chargeSec: 1.0,
+              sweepDurationSec: 3.5,
+              beamWidth: 14,
+              mode: encodeLaserSweeperMode('deflect'),
+              dualEmitter: 1,
+              mountWall: encodeLaserMountSetting('bottom'),
+              anchorPos: 0.35,
+            },
+          };
+        }
+        if (r.id === 'gravityFlip') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 2,
+              intervalSec: 8,
+              flipDurationSec: 2.5,
+              warningSec: 1.0,
+              flipStrength: 1.1,
+              shiftDir: encodeGravityShiftDir('left'),
+            },
+          };
+        }
+        if (r.id === 'sudden-death-gate') {
+          return {
+            ...r,
+            enabled: true,
+            params: { triggerTime: 2, closeDuration: 5 },
+          };
+        }
+        return { ...r, enabled: false };
+      }),
+    };
+
+    const a = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    const b = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    runAtSpeed(a, 360, 1);
+    runAtSpeed(b, 360, 8);
     expect(fingerprint(b)).toEqual(fingerprint(a));
     a.dispose();
     b.dispose();

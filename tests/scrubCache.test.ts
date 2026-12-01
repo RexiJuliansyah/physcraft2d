@@ -392,7 +392,7 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         ]),
         blackHoleMode: new Uint8Array([0, 1]),
         gravityFlipPhase: new Uint8Array([0, 0]),
-        gravityFlipData: new Float32Array(2 * 3),
+        gravityFlipData: new Float32Array(2 * 4),
         laserPhase: new Uint8Array([0, 0]),
         laserMeta: new Uint8Array([0, 0]),
         laserData: new Float32Array(2 * 10),
@@ -819,7 +819,7 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         blackHoleData: new Float32Array(2 * 6),
         blackHoleMode: new Uint8Array([0, 0]),
         gravityFlipPhase: new Uint8Array([0, 0]),
-        gravityFlipData: new Float32Array(2 * 3),
+        gravityFlipData: new Float32Array(2 * 4),
         laserPhase: new Uint8Array([0, 0]),
         laserMeta: new Uint8Array([0, 0]),
         laserData: new Float32Array(2 * 10),
@@ -842,6 +842,49 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
       expect(at06?.hazards.lavaDirection).toBe('bottom');
       expect(at06?.hazards.lavaFront).toBe(90.0);
       expect(at06?.hazards.lavaY).toBe(90.0);
+
+      // Guardrail #5: SCRUB_GRAVITY_FLIP_STRIDE = 4 preserves effectiveGravityX/Y & snaps across normal <-> flipped
+      const gfSynth = new ScrubCache({ seed: 2, entityCount: 0, kinematicCount: 0, survivalRanking: false });
+      gfSynth.appendChunk({
+        frameCount: 2,
+        entityCount: 0,
+        kinematicCount: 0,
+        pistonCount: 0,
+        ticks: new Int32Array([0, 60]),
+        simTimes: new Float32Array([0, 1]),
+        entityData: new Float32Array(0),
+        spinnerAngles: new Float32Array(0),
+        pistonPositions: new Float32Array(0),
+        gateData: new Float32Array(2 * 10),
+        blackHoleData: new Float32Array(2 * 6),
+        blackHoleMode: new Uint8Array([0, 0]),
+        gravityFlipPhase: new Uint8Array([1, 3]), // normal (1) -> flipped (3)
+        gravityFlipData: new Float32Array([
+          0.9, 0.2, 0.0, 12.0,
+          0.1, 3.8, -14.4, 3.0,
+        ]),
+        laserPhase: new Uint8Array([0, 0]),
+        laserMeta: new Uint8Array([0, 0]),
+        laserData: new Float32Array(2 * 10),
+        lavaY: new Float32Array([Number.NaN, Number.NaN]),
+        lavaDirection: new Uint8Array([0, 0]),
+        lavaStage: new Uint8Array([0, 0]),
+        aliveCounts: new Uint16Array([0, 0]),
+        infectedCounts: new Uint16Array([0, 0]),
+        top3Ids: new Int32Array([-1, -1, -1, -1, -1, -1]),
+        bannerIndices: new Int16Array([-1, -1]),
+        bannerTable: [],
+      });
+      const gfScratch = gfSynth.createScratch(engine.arena, [], []);
+      const preFlip = gfSynth.materializeSimulationView(0.4, gfScratch);
+      expect(preFlip?.gravityFlip?.phase).toBe('normal');
+      expect(preFlip?.gravityFlip?.effectiveGravityX).toBe(0);
+      expect(preFlip?.gravityFlip?.effectiveGravityY).toBe(12.0);
+
+      const postFlip = gfSynth.materializeSimulationView(0.6, gfScratch);
+      expect(postFlip?.gravityFlip?.phase).toBe('flipped');
+      expect(postFlip?.gravityFlip?.effectiveGravityX).toBeCloseTo(-14.4, 4);
+      expect(postFlip?.gravityFlip?.effectiveGravityY).toBeCloseTo(3.0, 4);
     } finally {
       engine.dispose();
     }

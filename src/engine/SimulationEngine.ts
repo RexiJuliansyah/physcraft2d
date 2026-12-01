@@ -160,6 +160,10 @@ export class SimulationEngine implements SimulationView {
   get laserSweeper(): LaserSweeperViewState | null {
     return this.hazards.laserSweeper;
   }
+  /** Active Rapier world horizontal gravity (non-zero during Left/Right Gravity Shift). */
+  get activeWorldGravityX(): number {
+    return this.world ? this.world.gravity.x : 0;
+  }
   /** Active Rapier world vertical gravity (differs from `config.gravity` during Gravity Flip). */
   get activeWorldGravityY(): number {
     return this.world ? this.world.gravity.y : this.cfg.gravity;
@@ -437,8 +441,8 @@ export class SimulationEngine implements SimulationView {
   private applyConveyorDrive(world: RapierWorld, arena: Arena): void {
     const targetVx = arena.conveyorSpeed;
     if (targetVx <= 0) return;
-    // Skip floor conveyor drive while anti-gravity (Gravity Flip) is active so orbs lift cleanly
-    if (world.gravity.y < 0) return;
+    // Skip floor conveyor drive while anti-gravity or lateral Gravity Shift is active
+    if (world.gravity.y < 0 || Math.abs(world.gravity.x) > 0.5) return;
     const floorY = arena.bounds.maxY;
     const bandY = floorY - 0.38;
     for (const e of this.entityManager.all) {

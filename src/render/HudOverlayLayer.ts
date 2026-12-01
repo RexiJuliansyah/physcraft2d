@@ -630,12 +630,17 @@ export class HudOverlayLayer {
         ? this.activeBannerMessage
         : null;
 
-    // Guardrail #5: derive live/scrub banner cleanly from active Gravity Flip phase (auto-clears on 'normal')
+    // Guardrail #4: derive live/scrub banner cleanly from active Gravity Flip/Shift phase (1:1 parity)
     let gravityFlipBanner: string | null = null;
     const gf = view.hazards.gravityFlip;
     if (gf?.active) {
       if (gf.phase === 'flipped') {
-        gravityFlipBanner = 'ANTI-GRAVITY ACTIVE';
+        gravityFlipBanner =
+          gf.effectiveGravityX < -0.5
+            ? 'GRAVITY SHIFT: LEFT'
+            : gf.effectiveGravityX > 0.5
+              ? 'GRAVITY SHIFT: RIGHT'
+              : 'ANTI-GRAVITY ACTIVE';
       } else if (gf.phase === 'warning') {
         const secs = Math.max(1, Math.ceil(gf.countdownSec));
         gravityFlipBanner = `GRAVITY FLIP IN ${secs}s`;
@@ -652,8 +657,11 @@ export class HudOverlayLayer {
       }
     }
 
+    const isGravityTimed =
+      timedMessage !== null &&
+      (timedMessage.startsWith('GRAVITY ') || timedMessage === 'ANTI-GRAVITY ACTIVE');
     const msg =
-      timedMessage ??
+      (isGravityTimed && gravityFlipBanner ? gravityFlipBanner : timedMessage) ??
       gravityFlipBanner ??
       laserBanner ??
       (view.hazards.lavaStage >= 3 ? persistentHazard : null);
@@ -682,6 +690,7 @@ export class HudOverlayLayer {
         : this.cachedBannerText.includes('GRAVITY FLIP')
           ? THEME.amber
           : this.cachedBannerText.includes('ANTI-GRAVITY') ||
+              this.cachedBannerText.includes('GRAVITY SHIFT') ||
               this.cachedBannerText.includes('GRAVITY RESTORED')
             ? THEME.cyan
             : THEME.lava;

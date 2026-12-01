@@ -3,14 +3,15 @@ import type {
   GravityFlipPhase,
   GravityFlipRuleParams,
   GravityFlipViewState,
+  GravityShiftDirection,
   RapierWorld,
   RuleContext,
   RuleHazardInfo,
   RulePlugin,
 } from '../engine/types';
 
-/** Deterministic upward lift nudge (m/s) applied on `'flipped'` entry so resting orbs unstick immediately. */
-const FLIP_ENTRY_UPWARD_NUDGE_MPS = 0.85;
+/** Deterministic directional nudge (m/s) applied on `'flipped'` entry so resting orbs unstick immediately. */
+const FLIP_ENTRY_NUDGE_MPS = 0.85;
 /** Hard ceiling (m/s) on entity speed when applying the flip-entry wake nudge. */
 const MAX_NUDGE_SPEED_MPS = 32.0;
 
@@ -20,9 +21,30 @@ export interface GravityFlipCycleEval {
   readonly countdownSec: number;
 }
 
+export function computeShiftGravityVector(
+  baseGravity: number,
+  flipStrength: number,
+  shiftDir: GravityShiftDirection,
+): { readonly x: number; readonly y: number } {
+  const mag = Math.abs(baseGravity) * flipStrength;
+  if (shiftDir === 'left') {
+    return { x: -mag, y: baseGravity * 0.25 };
+  }
+  if (shiftDir === 'right') {
+    return { x: mag, y: baseGravity * 0.25 };
+  }
+  return { x: 0, y: -mag };
+}
+
+export function getGravityShiftActiveBanner(shiftDir: GravityShiftDirection): string {
+  if (shiftDir === 'left') return 'GRAVITY SHIFT: LEFT';
+  if (shiftDir === 'right') return 'GRAVITY SHIFT: RIGHT';
+  return 'ANTI-GRAVITY ACTIVE';
+}
+
 /**
  * Pure deterministic phase evaluator for `GravityFlipRule`.
- * Guardrail #1: handles `simTime < onsetTime` explicitly (never runs negative JS modulo).
+ * Handles `simTime < onsetTime` explicitly (never runs negative JS modulo).
  */
 export function evaluateGravityFlipCycle(
   simTime: number,
@@ -32,7 +54,6 @@ export function evaluateGravityFlipCycle(
   const { onsetTime, intervalSec, flipDurationSec, warningSec } = params;
   const effWarning = Math.min(warningSec, Math.max(0.5, intervalSec - flipDurationSec - 0.1));
 
-  // Explicit pre-onset branch (zero negative modulo)
   if (t < onsetTime) {
     const remaining = onsetTime - t;
     if (remaining <= effWarning + 1e-6) {
@@ -53,7 +74,6 @@ export function evaluateGravityFlipCycle(
     };
   }
 
-  // Strictly t >= onsetTime -> cyclePos in [0, intervalSec)
   const cyclePos = (t - onsetTime) % intervalSec;
   if (cyclePos < flipDurationSec) {
     return {
@@ -81,12 +101,12 @@ export function evaluateGravityFlipCycle(
 }
 
 /**
- * Rule Plugin #6: Gravity Flip (`gravityFlip`).
+ * Rule Plugin #6: Gravity Flip / 3-Way Gravity Shift (`gravityFlip`).
  *
  * Pure headless TypeScript — zero DOM, PixiJS, React, `Math.random()`, or `Date.now()`.
- * Periodically warns and inverts Rapier2D world gravity (`-Math.abs(baseGravity) * flipStrength`)
- * while preserving `SimConfig.gravity` (`baseGravity`) cleanly across live slider drags,
- * toggles, resets, scrubbing, and offline MP4 exports.
+ * Supports `'up'` (anti-gravity, default bit-identical), `'left'` (leftward gravity surge), and
+ * `'right'` (rightward gravity surge). Always restores `world.gravity = { x: 0, y: baseGravity }`
+ * on `'normal'`, live toggle-off, or `reset()` (Guardrail #4).
  */
 export class GravityFlipRule implements RulePlugin {
   readonly id = 'gravityFlip' as const;
@@ -97,8 +117,10 @@ export class GravityFlipRule implements RulePlugin {
   private phase: GravityFlipPhase = 'normal';
   private phaseProgress = 0;
   private countdownSec = 0;
+  private effectiveGravityX = 0;
   private effectiveGravityY = 12.0;
   private lastBaseGravity = 12.0;
+  private lastShiftDir: GravityShiftDirection = 'up';
 
   constructor(enabled: boolean, params: Record<string, number>) {
     this.enabled = enabled;
@@ -110,7 +132,9 @@ export class GravityFlipRule implements RulePlugin {
     this.phase = 'normal';
     this.phaseProgress = 0;
     this.countdownSec = 0;
+    this.effectiveGravityX = 0;
     this.effectiveGravityY = baseGravity;
+    this.lastShiftDir = 'up';
   }
 
   onInit(ctx: RuleContext): void {
@@ -118,6 +142,7 @@ export class GravityFlipRule implements RulePlugin {
     ctx.world.gravity = { x: 0, y: ctx.baseGravity };
     if (this.enabled) {
       const p = decodeGravityFlipParams(this.params);
+      this.lastShiftDir = p.shiftDir;
       const initial = evaluateGravityFlipCycle(ctx.simTime, p);
       this.countdownSec = initial.countdownSec;
       this.phaseProgress = initial.phaseProgress;
@@ -125,8 +150,8 @@ export class GravityFlipRule implements RulePlugin {
   }
 
   /**
-   * Guardrail #3: immediately recalculates `world.gravity.y` and cached view state when
-   * `setGravity()` or `syncRules()` runs live (including toggling `gravityFlip` OFF).
+   * Guardrail #4: immediately recalculates `(world.gravity.x, world.gravity.y)` and cached view
+   * state when `setGravity()` or `syncRules()` runs live (including toggling OFF or switching `shiftDir`).
    */
   syncLiveGravity(world: RapierWorld | null, simTime: number, baseGravity: number): void {
     this.lastBaseGravity = baseGravity;
@@ -134,27 +159,39 @@ export class GravityFlipRule implements RulePlugin {
       this.phase = 'normal';
       this.phaseProgress = 0;
       this.countdownSec = 0;
+      this.effectiveGravityX = 0;
       this.effectiveGravityY = baseGravity;
       if (world) world.gravity = { x: 0, y: baseGravity };
       return;
     }
 
     const p = decodeGravityFlipParams(this.params);
+    this.lastShiftDir = p.shiftDir;
     const evalState = evaluateGravityFlipCycle(simTime, p);
     this.phase = evalState.phase;
     this.phaseProgress = evalState.phaseProgress;
     this.countdownSec = evalState.countdownSec;
-    this.effectiveGravityY =
-      evalState.phase === 'flipped' ? -Math.abs(baseGravity) * p.flipStrength : baseGravity;
+    if (evalState.phase === 'flipped') {
+      const g = computeShiftGravityVector(baseGravity, p.flipStrength, p.shiftDir);
+      this.effectiveGravityX = g.x;
+      this.effectiveGravityY = g.y;
+    } else {
+      this.effectiveGravityX = 0;
+      this.effectiveGravityY = baseGravity;
+    }
     if (world) {
-      world.gravity = { x: 0, y: this.effectiveGravityY };
+      world.gravity = { x: this.effectiveGravityX, y: this.effectiveGravityY };
     }
   }
 
   onPreStep(ctx: RuleContext): void {
     this.lastBaseGravity = ctx.baseGravity;
     if (!this.enabled) {
-      if (this.phase !== 'normal' || this.effectiveGravityY !== ctx.baseGravity) {
+      if (
+        this.phase !== 'normal' ||
+        this.effectiveGravityX !== 0 ||
+        this.effectiveGravityY !== ctx.baseGravity
+      ) {
         this.reset(ctx.baseGravity);
         ctx.world.gravity = { x: 0, y: ctx.baseGravity };
       }
@@ -164,25 +201,31 @@ export class GravityFlipRule implements RulePlugin {
     const p = decodeGravityFlipParams(this.params);
     const evalState = evaluateGravityFlipCycle(ctx.simTime, p);
     const prevPhase = this.phase;
+    const prevDir = this.lastShiftDir;
     const nextPhase = evalState.phase;
-    const nextGravityY =
-      nextPhase === 'flipped' ? -Math.abs(ctx.baseGravity) * p.flipStrength : ctx.baseGravity;
+
+    const nextG =
+      nextPhase === 'flipped'
+        ? computeShiftGravityVector(ctx.baseGravity, p.flipStrength, p.shiftDir)
+        : { x: 0, y: ctx.baseGravity };
 
     this.phase = nextPhase;
     this.phaseProgress = evalState.phaseProgress;
     this.countdownSec = evalState.countdownSec;
-    this.effectiveGravityY = nextGravityY;
+    this.effectiveGravityX = nextG.x;
+    this.effectiveGravityY = nextG.y;
+    this.lastShiftDir = p.shiftDir;
 
-    // Apply exact effective gravity to Rapier2D world
-    ctx.world.gravity = { x: 0, y: nextGravityY };
+    ctx.world.gravity = { x: nextG.x, y: nextG.y };
 
-    // Guardrail #2: fire phase transitions & banners strictly on actual phase changes
     if (nextPhase !== prevPhase) {
       ctx.emit('gravityFlipPhaseChanged', {
         phase: nextPhase,
         prevPhase,
         countdownSec: evalState.countdownSec,
-        effectiveGravityY: nextGravityY,
+        effectiveGravityX: nextG.x,
+        effectiveGravityY: nextG.y,
+        shiftDir: p.shiftDir,
       });
 
       if (nextPhase === 'warning') {
@@ -195,11 +238,10 @@ export class GravityFlipRule implements RulePlugin {
       } else if (nextPhase === 'flipped') {
         ctx.emit('stageChanged', {
           stage: 2,
-          label: 'ANTI-GRAVITY ACTIVE',
+          label: getGravityShiftActiveBanner(p.shiftDir),
           triggerSlowMo: false,
         });
-        // Guardrail #3: explicitly wake alive bodies & apply tiny deterministic upward nudge
-        this.wakeAndNudgeEntitiesUpward(ctx);
+        this.wakeAndNudgeEntities(ctx, p.shiftDir);
       } else if (prevPhase === 'flipped') {
         ctx.emit('stageChanged', {
           stage: 2,
@@ -207,6 +249,14 @@ export class GravityFlipRule implements RulePlugin {
           triggerSlowMo: false,
         });
       }
+    } else if (nextPhase === 'flipped' && p.shiftDir !== prevDir) {
+      // Guardrail #4: live shiftDir change during active flip updates banner & wakes bodies immediately
+      ctx.emit('stageChanged', {
+        stage: 2,
+        label: getGravityShiftActiveBanner(p.shiftDir),
+        triggerSlowMo: false,
+      });
+      this.wakeAndNudgeEntities(ctx, p.shiftDir);
     }
   }
 
@@ -224,6 +274,7 @@ export class GravityFlipRule implements RulePlugin {
       phase: this.phase,
       phaseProgress: this.phaseProgress,
       countdownSec: this.countdownSec,
+      effectiveGravityX: this.effectiveGravityX,
       effectiveGravityY: this.effectiveGravityY,
     };
 
@@ -234,17 +285,18 @@ export class GravityFlipRule implements RulePlugin {
     };
   }
 
-  private wakeAndNudgeEntitiesUpward(ctx: RuleContext): void {
-    // Ascending entity.id order for strict determinism
+  private wakeAndNudgeEntities(ctx: RuleContext, shiftDir: GravityShiftDirection): void {
+    const dvx = shiftDir === 'left' ? -FLIP_ENTRY_NUDGE_MPS : shiftDir === 'right' ? FLIP_ENTRY_NUDGE_MPS : 0;
+    const dvy = shiftDir === 'up' ? -FLIP_ENTRY_NUDGE_MPS : 0;
+
     for (const e of ctx.entities.all) {
       if (!e.alive) continue;
       const body = ctx.world.getRigidBody(e.bodyHandle);
       if (!body) continue;
       body.wakeUp();
       const vel = body.linvel();
-      let vx = Number.isFinite(vel.x) ? vel.x : 0;
-      let vy = Number.isFinite(vel.y) ? vel.y : 0;
-      vy -= FLIP_ENTRY_UPWARD_NUDGE_MPS;
+      let vx = (Number.isFinite(vel.x) ? vel.x : 0) + dvx;
+      let vy = (Number.isFinite(vel.y) ? vel.y : 0) + dvy;
       const spd = Math.hypot(vx, vy);
       if (spd > MAX_NUDGE_SPEED_MPS && spd > 1e-6) {
         const scale = MAX_NUDGE_SPEED_MPS / spd;

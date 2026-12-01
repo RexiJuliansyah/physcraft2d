@@ -276,7 +276,9 @@ export class EntityManager implements EntityLookup {
     const lavaFront = hazards.lavaFront ?? hazards.lavaY;
     const lavaActive = hazards.lavaActive && lavaFront !== null;
     const lavaDir = hazards.lavaDirection;
-    const gateActive = hazards.suddenDeathGate?.active ?? false;
+    const gate = hazards.suddenDeathGate;
+    const gateActive = gate?.active ?? false;
+    const gateCenterX = gate ? gate.leftWall.x + gate.leftWall.width * 0.5 : 0;
     const bh = hazards.blackHole;
     const bhPanicActive = Boolean(bh?.active && bh.mode === 'eventHorizon' && bh.intensity > 0.05);
     const bhPanicRadiusSq = bhPanicActive && bh ? (bh.pullRadius * 0.65) ** 2 : 0;
@@ -306,7 +308,11 @@ export class EntityManager implements EntityLookup {
         lavaActive &&
         lavaFront !== null &&
         computeLavaDistanceM(lavaDir, lavaFront, t.x, t.y) < LAVA_PANIC_DISTANCE_M;
-      const nearGate = gateActive && Math.abs(t.y - gateZoneY) < GATE_PANIC_DISTANCE_M;
+      const nearGate =
+        gateActive &&
+        (isHorizontal
+          ? Math.abs(t.x - gateCenterX) < GATE_PANIC_DISTANCE_M
+          : Math.abs(t.y - gateZoneY) < GATE_PANIC_DISTANCE_M);
       const nearBlackHole =
         bhPanicActive && bh !== null && (t.x - bh.x) ** 2 + (t.y - bh.y) ** 2 < bhPanicRadiusSq;
       let underPress = false;

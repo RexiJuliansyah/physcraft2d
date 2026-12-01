@@ -7,6 +7,8 @@ import {
   DEFAULT_SIM_CONFIG,
   RULE_CATALOG,
   createDefaultRuleStack,
+  encodeGravityShiftDir,
+  encodeLaserMountSetting,
   encodeLavaDirectionSetting,
   sanitizeAudioConfig,
   sanitizeBgImageConfig,
@@ -183,10 +185,18 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
           params[k] = v === 'eventHorizon' ? 1 : 0;
         } else if (id === 'blackHole' && k === 'drift' && typeof v === 'boolean') {
           params[k] = v ? 1 : 0;
+        } else if (id === 'gravityFlip' && k === 'shiftDir' && typeof v === 'string') {
+          if (v === 'up' || v === 'left' || v === 'right') {
+            params[k] = encodeGravityShiftDir(v);
+          }
         } else if (id === 'laserSweeper' && k === 'mode' && typeof v === 'string') {
           params[k] = v === 'deflect' ? 1 : 0;
         } else if (id === 'laserSweeper' && k === 'dualEmitter' && typeof v === 'boolean') {
           params[k] = v ? 1 : 0;
+        } else if (id === 'laserSweeper' && k === 'mountWall' && typeof v === 'string') {
+          if (v === 'auto' || v === 'left' || v === 'right' || v === 'top' || v === 'bottom') {
+            params[k] = encodeLaserMountSetting(v);
+          }
         }
       }
       nextRules.push({

@@ -31,8 +31,11 @@ export type RuleId =
   | 'laserSweeper';
 export type BlackHoleMode = 'slingshot' | 'eventHorizon';
 export type GravityFlipPhase = 'normal' | 'warning' | 'flipped';
+export type GravityShiftDirection = 'up' | 'left' | 'right';
 export type LaserSweeperPhase = 'idle' | 'charging' | 'firing';
 export type LaserSweeperMode = 'eliminate' | 'deflect';
+export type LaserMountWall = 'left' | 'right' | 'top' | 'bottom';
+export type LaserMountSetting = 'auto' | LaserMountWall;
 export type LavaDirection = 'bottom' | 'left' | 'right' | 'top';
 export type LavaDirectionSetting = 'auto' | LavaDirection;
 
@@ -44,6 +47,8 @@ export interface LaserSweeperRuleParams {
   beamWidth: number; // 6–24 world px
   mode: LaserSweeperMode;
   dualEmitter: boolean;
+  mountWall: LaserMountSetting; // 'auto' | 'left' | 'right' | 'top' | 'bottom'
+  anchorPos: number; // 0 = auto-track active orb band, 0.1–0.9 = fixed normalized wall anchor
 }
 
 /** World-meter ray geometry for a single laser beam (clipped cleanly to arena.bounds). */
@@ -71,6 +76,7 @@ export interface GravityFlipRuleParams {
   flipDurationSec: number; // 2–12 s (clamped <= intervalSec - 2.5)
   warningSec: number; // 1.0–3.0 s
   flipStrength: number; // 0.6–1.6x relative to base SimConfig.gravity
+  shiftDir: GravityShiftDirection; // 'up' (anti-gravity) | 'left' | 'right'
 }
 
 /** Read-only Gravity Flip cycle state consumed by renderer, HUD, and ScrubCache. */
@@ -79,6 +85,7 @@ export interface GravityFlipViewState {
   readonly phase: GravityFlipPhase;
   readonly phaseProgress: number; // 0..1 within current phase
   readonly countdownSec: number; // seconds until next flip (normal/warning) or flip end (flipped)
+  readonly effectiveGravityX: number; // active Rapier world.gravity.x (0 when 'up' or 'normal')
   readonly effectiveGravityY: number; // active Rapier world.gravity.y
 }
 

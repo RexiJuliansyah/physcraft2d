@@ -17,6 +17,8 @@ import {
   decodeLaserSweeperParams,
   decodeLavaDirectionSetting,
   encodeBlackHoleMode,
+  encodeGravityShiftDir,
+  encodeLaserMountSetting,
   encodeLaserSweeperMode,
   encodeLavaDirectionSetting,
   type RuleMetadata,
@@ -25,6 +27,8 @@ import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
 import { useStudioStore } from '../store/studioStore';
 import { SectionCard, SliderControl, ToggleRow } from './controls';
 import type {
+  GravityShiftDirection,
+  LaserMountSetting,
   LavaDirectionSetting,
   ObstaclePresetId,
   RuleConfigEntry,
@@ -47,6 +51,27 @@ const LAVA_DIR_SUMMARY: Readonly<Record<LavaDirectionSetting, string>> = {
   top: 'Top',
 };
 
+const GRAVITY_SHIFT_OPTIONS: readonly {
+  readonly id: GravityShiftDirection;
+  readonly label: string;
+}[] = [
+  { id: 'up', label: 'Up' },
+  { id: 'left', label: 'Left' },
+  { id: 'right', label: 'Right' },
+];
+
+const LASER_WALL_OPTIONS: readonly {
+  readonly id: LaserMountSetting;
+  readonly label: string;
+  readonly full: string;
+}[] = [
+  { id: 'auto', label: 'Auto', full: 'Auto' },
+  { id: 'left', label: 'L', full: 'Left' },
+  { id: 'right', label: 'R', full: 'Right' },
+  { id: 'top', label: 'T', full: 'Top' },
+  { id: 'bottom', label: 'B', full: 'Bottom' },
+];
+
 function formatRuleSummary(entry: RuleConfigEntry): string {
   switch (entry.id) {
     case 'rising-lava': {
@@ -66,13 +91,16 @@ function formatRuleSummary(entry: RuleConfigEntry): string {
     }
     case 'gravityFlip': {
       const gf = decodeGravityFlipParams(entry.params);
-      return `@${Math.round(gf.onsetTime)}s • every ${Math.round(gf.intervalSec)}s • ${gf.flipDurationSec.toFixed(1)}s • ${gf.flipStrength.toFixed(1)}x`;
+      const shiftLabel = gf.shiftDir === 'left' ? 'Left' : gf.shiftDir === 'right' ? 'Right' : 'Up';
+      return `${shiftLabel} • @${Math.round(gf.onsetTime)}s • ${Math.round(gf.intervalSec)}s • ${gf.flipDurationSec.toFixed(1)}s`;
     }
     case 'laserSweeper': {
       const ls = decodeLaserSweeperParams(entry.params);
       const modeLabel = ls.mode === 'deflect' ? 'Deflect' : 'Eliminate';
       const emitLabel = ls.dualEmitter ? 'Dual' : 'Single';
-      return `${modeLabel} • @${Math.round(ls.onsetTime)}s • ${Math.round(ls.intervalSec)}s • ${emitLabel}`;
+      const wallOpt = LASER_WALL_OPTIONS.find((w) => w.id === ls.mountWall);
+      const wallSuffix = ls.mountWall !== 'auto' && wallOpt ? ` • ${wallOpt.full}` : '';
+      return `${modeLabel} • @${Math.round(ls.onsetTime)}s • ${emitLabel}${wallSuffix}`;
     }
   }
 }
@@ -350,42 +378,88 @@ function RuleRow({
               const gf = decodeGravityFlipParams(entry.params);
               const maxDur = Math.min(12, Math.max(2, gf.intervalSec - 2.5));
               const visibleKeys = ['onsetTime', 'intervalSec', 'flipDurationSec', 'flipStrength'];
-              return meta.params
-                .filter((p) => visibleKeys.includes(p.key))
-                .map((p) => {
-                  const val =
-                    p.key === 'flipDurationSec'
-                      ? gf.flipDurationSec
-                      : (entry.params[p.key] ?? p.defaultValue);
-                  const sliderMax = p.key === 'flipDurationSec' ? maxDur : p.max;
-                  const suffix = p.unit === 'x' ? 'x' : p.unit ? ` ${p.unit}` : '';
-                  const formatted =
-                    p.step < 1
-                      ? `${val.toFixed(p.step <= 0.05 ? 2 : 1)}${suffix}`
-                      : `${Math.round(val)}${p.unit}`;
-                  return (
-                    <SliderControl
-                      key={p.key}
-                      label={p.label}
-                      value={val}
-                      min={p.min}
-                      max={sliderMax}
-                      step={p.step}
-                      displayValue={formatted}
-                      onChange={(next) => {
-                        onUpdateParam(p.key, next);
-                      }}
-                      live={!p.structural}
-                    />
-                  );
-                });
+              return (
+                <>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Shift</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Gravity Shift Direction"
+                      className="grid grid-cols-3 gap-1 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      {GRAVITY_SHIFT_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-label={`Gravity Shift ${opt.label}`}
+                          aria-pressed={gf.shiftDir === opt.id}
+                          onClick={() => {
+                            onUpdateParam('shiftDir', encodeGravityShiftDir(opt.id));
+                          }}
+                          className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                            gf.shiftDir === opt.id
+                              ? 'bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/60'
+                              : 'text-text-secondary hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {meta.params
+                    .filter((p) => visibleKeys.includes(p.key))
+                    .map((p) => {
+                      const val =
+                        p.key === 'flipDurationSec'
+                          ? gf.flipDurationSec
+                          : (entry.params[p.key] ?? p.defaultValue);
+                      const sliderMax = p.key === 'flipDurationSec' ? maxDur : p.max;
+                      const suffix = p.unit === 'x' ? 'x' : p.unit ? ` ${p.unit}` : '';
+                      const formatted =
+                        p.step < 1
+                          ? `${val.toFixed(p.step <= 0.05 ? 2 : 1)}${suffix}`
+                          : `${Math.round(val)}${p.unit}`;
+                      return (
+                        <SliderControl
+                          key={p.key}
+                          label={p.label}
+                          value={val}
+                          min={p.min}
+                          max={sliderMax}
+                          step={p.step}
+                          displayValue={formatted}
+                          onChange={(next) => {
+                            onUpdateParam(p.key, next);
+                          }}
+                          live={!p.structural}
+                        />
+                      );
+                    })}
+                </>
+              );
             })()
           ) : entry.id === 'laserSweeper' ? (
             (() => {
               const ls = decodeLaserSweeperParams(entry.params);
               const maxSweep = Math.min(8, Math.max(1.5, ls.intervalSec - ls.chargeSec - 1.0));
               const sliderParams = meta.params.filter(
-                (p) => p.key !== 'mode' && p.key !== 'dualEmitter',
+                (p) =>
+                  p.key !== 'mode' &&
+                  p.key !== 'dualEmitter' &&
+                  p.key !== 'mountWall' &&
+                  p.key !== 'anchorPos',
               );
               return (
                 <>
@@ -436,6 +510,57 @@ function RuleRow({
                       </button>
                     </div>
                   </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Wall</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Laser Mount Wall"
+                      className="grid grid-cols-5 gap-0.5 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      {LASER_WALL_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-label={`Laser Wall ${opt.full}`}
+                          aria-pressed={ls.mountWall === opt.id}
+                          onClick={() => {
+                            onUpdateParam('mountWall', encodeLaserMountSetting(opt.id));
+                          }}
+                          className={`rounded px-1 py-1 text-[10px] font-medium transition-colors ${
+                            ls.mountWall === opt.id
+                              ? 'bg-red-500/25 text-red-200 ring-1 ring-red-400/60'
+                              : 'text-text-secondary hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <SliderControl
+                    label="Anchor"
+                    value={ls.anchorPos}
+                    min={0}
+                    max={0.9}
+                    step={0.05}
+                    displayValue={ls.anchorPos < 0.05 ? 'Auto' : `${Math.round(ls.anchorPos * 100)}%`}
+                    onChange={(next) => {
+                      onUpdateParam('anchorPos', next < 0.05 ? 0 : Math.max(0.1, next));
+                    }}
+                    live
+                  />
 
                   {sliderParams.map((p) => {
                     const val =
