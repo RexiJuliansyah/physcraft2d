@@ -38,6 +38,30 @@ const CONTACT_FORCE_THRESHOLD = 22.0;
 /** Distance (meters) above Rising Lava or near closing Sudden Death Gate that triggers panic eyes. */
 const LAVA_PANIC_DISTANCE_M = 8.5;
 const GATE_PANIC_DISTANCE_M = 5.0;
+const LASER_PANIC_MARGIN_M = 2.8;
+
+/** Squared distance from point (px, py) to segment (ax, ay)-(bx, by). */
+function pointToSegmentDistSq(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const lenSq = vx * vx + vy * vy;
+  let t = 0;
+  if (lenSq > 1e-8) {
+    t = ((px - ax) * vx + (py - ay) * vy) / lenSq;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+  }
+  const dx = px - (ax + vx * t);
+  const dy = py - (ay + vy * t);
+  return dx * dx + dy * dy;
+}
 
 export interface SpawnParams {
   readonly count: number;
@@ -254,6 +278,12 @@ export class EntityManager implements EntityLookup {
     const bh = hazards.blackHole;
     const bhPanicActive = Boolean(bh?.active && bh.mode === 'eventHorizon' && bh.intensity > 0.05);
     const bhPanicRadiusSq = bhPanicActive && bh ? (bh.pullRadius * 0.65) ** 2 : 0;
+    const ls = hazards.laserSweeper;
+    const lsBeams =
+      ls?.active && (ls.phase === 'charging' || ls.phase === 'firing') && ls.beams.length > 0
+        ? ls.beams
+        : null;
+    const lsHalfW = ls ? ls.beamHalfWidth : 0;
     const isHorizontal = this.orientation === 'horizontal';
 
     for (const e of this.records) {
@@ -284,7 +314,20 @@ export class EntityManager implements EntityLookup {
           break;
         }
       }
-      e.isPanicking = nearLava || nearGate || nearBlackHole || underPress;
+      let nearLaser = false;
+      if (lsBeams !== null) {
+        const thresh = lsHalfW + e.radius + LASER_PANIC_MARGIN_M;
+        const threshSq = thresh * thresh;
+        for (let bi = 0; bi < lsBeams.length; bi++) {
+          const b = lsBeams[bi];
+          if (!b) continue;
+          if (pointToSegmentDistSq(t.x, t.y, b.originX, b.originY, b.endX, b.endY) <= threshSq) {
+            nearLaser = true;
+            break;
+          }
+        }
+      }
+      e.isPanicking = nearLava || nearGate || nearBlackHole || underPress || nearLaser;
 
       if (e.speed < 0.18) e.idleTicks += 1;
       else e.idleTicks = 0;

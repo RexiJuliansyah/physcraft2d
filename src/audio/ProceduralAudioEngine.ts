@@ -1,5 +1,5 @@
 import { DEFAULT_AUDIO_CONFIG } from '../engine/constants';
-import type { AudioConfig, GravityFlipPhase } from '../engine/types';
+import type { AudioConfig, GravityFlipPhase, LaserSweeperPhase } from '../engine/types';
 import {
   createBrownNoiseBuffer,
   createMasterAudioChain,
@@ -10,6 +10,7 @@ import {
 
 const MAX_CONCURRENT_COLLISION_VOICES = 12;
 const MAX_CONCURRENT_BOOST_VOICES = 4;
+const MAX_CONCURRENT_LASER_VOICES = 4;
 const PITCH_BAND_COOLDOWN_MS = 25;
 const MIN_COLLISION_IMPULSE = 1.6;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_MS = 45;
@@ -18,6 +19,9 @@ const GRAVITY_FLIP_CUE_COOLDOWN_MS = 100;
 const PISTON_SLAM_COOLDOWN_MS = 90;
 const ORB_CRUSHED_COOLDOWN_MS = 40;
 const BOOST_PAD_COOLDOWN_MS = 35;
+const LASER_PHASE_COOLDOWN_MS = 100;
+const LASER_ELIM_COOLDOWN_MS = 45;
+const LASER_DEFLECT_COOLDOWN_MS = 40;
 
 /**
  * Live Web Audio API procedural sound engine.
@@ -40,6 +44,7 @@ export class ProceduralAudioEngine {
   private enabled = true;
   private activeCollisionVoices = 0;
   private activeBoostVoices = 0;
+  private activeLaserVoices = 0;
   private readonly bandLastPlayedMs = new Float64Array(8);
   private lastElimSoundMs = 0;
   private lastBlackHoleSlingshotMs = 0;
@@ -48,6 +53,9 @@ export class ProceduralAudioEngine {
   private lastPistonSlamMs = 0;
   private lastOrbCrushedMs = 0;
   private lastBoostPadMs = 0;
+  private lastLaserPhaseMs = 0;
+  private lastLaserElimMs = 0;
+  private lastLaserDeflectMs = 0;
   private disposed = false;
 
   private readonly onVisibilityChange = (): void => {
@@ -204,6 +212,28 @@ export class ProceduralAudioEngine {
       return;
     }
 
+    if (reason === 'laser') {
+      if (this.config.collisionPop <= 0) return;
+      if (this.activeLaserVoices >= MAX_CONCURRENT_LASER_VOICES) return;
+      if (nowMs - this.lastLaserElimMs < LASER_ELIM_COOLDOWN_MS) return;
+      this.lastLaserElimMs = nowMs;
+      const osc = synthesizeCue(
+        this.ctx,
+        this.chain.input,
+        { type: 'laserElimination' },
+        this.config,
+        this.ctx.currentTime,
+        this.noiseBuffer ?? undefined,
+      );
+      if (osc) {
+        this.activeLaserVoices += 1;
+        osc.onended = () => {
+          this.activeLaserVoices = Math.max(0, this.activeLaserVoices - 1);
+        };
+      }
+      return;
+    }
+
     if (this.config.collisionPop <= 0) return;
     if (nowMs - this.lastElimSoundMs < 40) return;
     this.lastElimSoundMs = nowMs;
@@ -331,6 +361,71 @@ export class ProceduralAudioEngine {
       this.activeBoostVoices += 1;
       osc.onended = () => {
         this.activeBoostVoices = Math.max(0, this.activeBoostVoices - 1);
+      };
+    }
+  }
+
+  playLaserPhase(phase: LaserSweeperPhase, prevPhase: LaserSweeperPhase): void {
+    if (
+      this.disposed ||
+      !this.enabled ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0
+    ) {
+      return;
+    }
+    const cueType =
+      phase === 'charging' && prevPhase !== 'charging'
+        ? 'laserCharge'
+        : phase === 'firing' && prevPhase !== 'firing'
+          ? 'laserFire'
+          : null;
+    if (!cueType) return;
+
+    const nowMs = performance.now();
+    if (nowMs - this.lastLaserPhaseMs < LASER_PHASE_COOLDOWN_MS) return;
+    this.lastLaserPhaseMs = nowMs;
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: cueType },
+      this.config,
+      this.ctx.currentTime,
+      this.noiseBuffer ?? undefined,
+    );
+  }
+
+  playLaserDeflect(): void {
+    if (
+      this.disposed ||
+      !this.enabled ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      this.config.collisionPop <= 0
+    ) {
+      return;
+    }
+    if (this.activeLaserVoices >= MAX_CONCURRENT_LASER_VOICES) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastLaserDeflectMs < LASER_DEFLECT_COOLDOWN_MS) return;
+    this.lastLaserDeflectMs = nowMs;
+    const osc = synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'laserDeflect' },
+      this.config,
+      this.ctx.currentTime,
+    );
+    if (osc) {
+      this.activeLaserVoices += 1;
+      osc.onended = () => {
+        this.activeLaserVoices = Math.max(0, this.activeLaserVoices - 1);
       };
     }
   }

@@ -27,9 +27,41 @@ export type RuleId =
   | 'size-growth'
   | 'sudden-death-gate'
   | 'blackHole'
-  | 'gravityFlip';
+  | 'gravityFlip'
+  | 'laserSweeper';
 export type BlackHoleMode = 'slingshot' | 'eventHorizon';
 export type GravityFlipPhase = 'normal' | 'warning' | 'flipped';
+export type LaserSweeperPhase = 'idle' | 'charging' | 'firing';
+export type LaserSweeperMode = 'eliminate' | 'deflect';
+
+export interface LaserSweeperRuleParams {
+  onsetTime: number; // 0–120 s
+  intervalSec: number; // 5–30 s
+  chargeSec: number; // 0.8–3.0 s
+  sweepDurationSec: number; // 1.5–8.0 s (clamped so chargeSec + sweepDurationSec <= intervalSec - 1.0)
+  beamWidth: number; // 6–24 world px
+  mode: LaserSweeperMode;
+  dualEmitter: boolean;
+}
+
+/** World-meter ray geometry for a single laser beam (clipped cleanly to arena.bounds). */
+export interface LaserBeamState {
+  readonly originX: number;
+  readonly originY: number;
+  readonly endX: number;
+  readonly endY: number;
+  readonly angle: number;
+}
+
+/** Read-only Industrial Laser Sweeper state consumed by renderer, HUD, and ScrubCache. */
+export interface LaserSweeperViewState {
+  readonly active: boolean;
+  readonly phase: LaserSweeperPhase;
+  readonly phaseProgress: number; // 0..1 within current phase
+  readonly mode: LaserSweeperMode;
+  readonly beamHalfWidth: number; // world meters
+  readonly beams: readonly LaserBeamState[];
+}
 
 export interface GravityFlipRuleParams {
   onsetTime: number; // 0–120 s
@@ -238,6 +270,7 @@ export interface HazardRenderState {
   readonly suddenDeathGate: SuddenDeathGateRenderState | null;
   readonly blackHole: BlackHoleViewState | null;
   readonly gravityFlip: GravityFlipViewState | null;
+  readonly laserSweeper: LaserSweeperViewState | null;
 }
 
 export type RunState = 'running' | 'paused' | 'winner' | 'exporting';
@@ -277,6 +310,8 @@ export interface RuleContext {
   readonly arena: Arena;
   readonly entities: EntityLookup;
   readonly baseGravity: number;
+  /** Active Rising Lava Y elevation in world meters (`null` when lava is inactive). */
+  readonly activeLavaY?: number | null;
   readonly simTime: number;
   readonly tick: number;
   readonly dt: number;
@@ -294,6 +329,7 @@ export interface RuleHazardInfo {
   readonly suddenDeathGate?: SuddenDeathGateRenderState;
   readonly blackHole?: BlackHoleViewState | null;
   readonly gravityFlip?: GravityFlipViewState | null;
+  readonly laserSweeper?: LaserSweeperViewState | null;
 }
 
 export interface RulePlugin {
@@ -448,6 +484,7 @@ export interface SimulationView {
   readonly hazards: HazardRenderState;
   readonly blackHole: BlackHoleViewState | null;
   readonly gravityFlip: GravityFlipViewState | null;
+  readonly laserSweeper: LaserSweeperViewState | null;
   readonly winner: WinnerRecord | null;
   readonly timelineEvents: readonly TimelineEvent[];
   /** Alive entity ids ordered by rank (#1 first). */

@@ -16,6 +16,8 @@ import type {
   CameraMode,
   FollowWeightKey,
   GravityFlipRuleParams,
+  LaserSweeperMode,
+  LaserSweeperRuleParams,
   RuleConfigEntry,
   RuleId,
   RuleStackConfig,
@@ -203,6 +205,80 @@ export function decodeGravityFlipParams(params: Record<string, number>): Gravity
   return { onsetTime, intervalSec, flipDurationSec, warningSec, flipStrength };
 }
 
+/** Bounds for Rule Plugin #7: Industrial Laser Sweeper (`laserSweeper`). */
+export const LASER_SWEEPER_LIMITS = {
+  onsetTime: { min: 0, max: 120, step: 1 },
+  intervalSec: { min: 5, max: 30, step: 1 },
+  chargeSec: { min: 0.8, max: 3.0, step: 0.1 },
+  sweepDurationSec: { min: 1.5, max: 8.0, step: 0.5 },
+  beamWidth: { min: 6, max: 24, step: 2 },
+} as const;
+
+export const DEFAULT_LASER_SWEEPER_PARAMS: Readonly<LaserSweeperRuleParams> = {
+  onsetTime: 10,
+  intervalSec: 10,
+  chargeSec: 1.5,
+  sweepDurationSec: 3.5,
+  beamWidth: 12,
+  mode: 'eliminate',
+  dualEmitter: false,
+};
+
+export function encodeLaserSweeperMode(mode: LaserSweeperMode): 0 | 1 {
+  return mode === 'deflect' ? 1 : 0;
+}
+
+export function decodeLaserSweeperMode(raw: number | undefined): LaserSweeperMode {
+  return raw !== undefined && Math.round(raw) === 1 ? 'deflect' : 'eliminate';
+}
+
+export function decodeLaserSweeperParams(
+  params: Readonly<Record<string, number>> | undefined,
+): LaserSweeperRuleParams {
+  const L = LASER_SWEEPER_LIMITS;
+  const readNum = (key: string, fallback: number): number => {
+    const v = params?.[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  };
+  const onsetTime = clamp(
+    readNum('onsetTime', DEFAULT_LASER_SWEEPER_PARAMS.onsetTime),
+    L.onsetTime.min,
+    L.onsetTime.max,
+  );
+  const intervalSec = clamp(
+    readNum('intervalSec', DEFAULT_LASER_SWEEPER_PARAMS.intervalSec),
+    L.intervalSec.min,
+    L.intervalSec.max,
+  );
+  const maxCharge = Math.min(L.chargeSec.max, Math.max(L.chargeSec.min, intervalSec - 2.5));
+  const chargeSec = clamp(
+    readNum('chargeSec', DEFAULT_LASER_SWEEPER_PARAMS.chargeSec),
+    L.chargeSec.min,
+    maxCharge,
+  );
+  const maxSweep = Math.min(
+    L.sweepDurationSec.max,
+    Math.max(L.sweepDurationSec.min, intervalSec - chargeSec - 1.0),
+  );
+  const sweepDurationSec = clamp(
+    readNum('sweepDurationSec', DEFAULT_LASER_SWEEPER_PARAMS.sweepDurationSec),
+    L.sweepDurationSec.min,
+    maxSweep,
+  );
+  const beamWidth = clamp(
+    readNum('beamWidth', DEFAULT_LASER_SWEEPER_PARAMS.beamWidth),
+    L.beamWidth.min,
+    L.beamWidth.max,
+  );
+  const mode = decodeLaserSweeperMode(params?.['mode']);
+  const dualEmitter =
+    params?.['dualEmitter'] !== undefined
+      ? Math.round(params['dualEmitter']) !== 0
+      : DEFAULT_LASER_SWEEPER_PARAMS.dualEmitter;
+
+  return { onsetTime, intervalSec, chargeSec, sweepDurationSec, beamWidth, mode, dualEmitter };
+}
+
 export const RULE_CATALOG: readonly RuleMetadata[] = [
   {
     id: 'rising-lava',
@@ -275,6 +351,21 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'flipDurationSec', label: 'Duration', min: 2, max: 12, step: 0.5, defaultValue: 4.5, unit: 's' },
       { key: 'warningSec', label: 'Warning', min: 1.0, max: 3.0, step: 0.5, defaultValue: 2.0, unit: 's' },
       { key: 'flipStrength', label: 'Strength', min: 0.6, max: 1.6, step: 0.1, defaultValue: 1.0, unit: 'x' },
+    ],
+  },
+  {
+    id: 'laserSweeper',
+    label: 'Laser Sweeper',
+    accentHex: '#EF4444',
+    defaultEnabled: false,
+    params: [
+      { key: 'onsetTime', label: 'Onset', min: 0, max: 120, step: 1, defaultValue: 10, unit: 's' },
+      { key: 'intervalSec', label: 'Interval', min: 5, max: 30, step: 1, defaultValue: 10, unit: 's' },
+      { key: 'chargeSec', label: 'Charge', min: 0.8, max: 3.0, step: 0.1, defaultValue: 1.5, unit: 's' },
+      { key: 'sweepDurationSec', label: 'Sweep', min: 1.5, max: 8.0, step: 0.5, defaultValue: 3.5, unit: 's' },
+      { key: 'beamWidth', label: 'Width', min: 6, max: 24, step: 2, defaultValue: 12, unit: 'px' },
+      { key: 'mode', label: 'Mode', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
+      { key: 'dualEmitter', label: 'Dual Emitter', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
     ],
   },
 ];
@@ -402,6 +493,15 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
       params['flipDurationSec'] = decoded.flipDurationSec;
       params['warningSec'] = decoded.warningSec;
       params['flipStrength'] = decoded.flipStrength;
+    } else if (entry.id === 'laserSweeper') {
+      const decoded = decodeLaserSweeperParams(params);
+      params['onsetTime'] = decoded.onsetTime;
+      params['intervalSec'] = decoded.intervalSec;
+      params['chargeSec'] = decoded.chargeSec;
+      params['sweepDurationSec'] = decoded.sweepDurationSec;
+      params['beamWidth'] = decoded.beamWidth;
+      params['mode'] = encodeLaserSweeperMode(decoded.mode);
+      params['dualEmitter'] = decoded.dualEmitter ? 1 : 0;
     }
   }
   return { id: entry.id, enabled: entry.enabled, params };

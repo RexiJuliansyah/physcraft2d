@@ -4,6 +4,7 @@ import {
   DEFAULT_SIM_CONFIG,
   createDefaultRuleStack,
   encodeBlackHoleMode,
+  encodeLaserSweeperMode,
 } from '../src/engine/constants';
 import {
   buildProceduralTrack,
@@ -548,5 +549,74 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
 
     a.dispose();
     b.dispose();
+  });
+
+  it('replays Industrial Laser Sweeper bit-identically at 1x vs 8x on vertical and horizontal arenas', async () => {
+    const vertCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 100,
+      presetId: 'abyssal-plunge',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) =>
+        r.id === 'laserSweeper'
+          ? {
+              ...r,
+              enabled: true,
+              params: {
+                onsetTime: 2,
+                intervalSec: 8,
+                chargeSec: 1.5,
+                sweepDurationSec: 3.0,
+                beamWidth: 14,
+                mode: encodeLaserSweeperMode('eliminate'),
+                dualEmitter: 1,
+              },
+            }
+          : { ...r, enabled: false },
+      ),
+    };
+
+    const va = await SimulationEngine.create(buildProceduralTrack, vertCfg, new RuleRegistry());
+    const vb = await SimulationEngine.create(buildProceduralTrack, vertCfg, new RuleRegistry());
+    runAtSpeed(va, 420, 1);
+    runAtSpeed(vb, 420, 8);
+    expect(fingerprint(vb)).toEqual(fingerprint(va));
+    expect(va.aliveCount).toBeLessThan(100);
+    va.dispose();
+    vb.dispose();
+
+    const horizCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 31415,
+      count: 60,
+      presetId: 'hydraulic-crusher',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) =>
+        r.id === 'laserSweeper'
+          ? {
+              ...r,
+              enabled: true,
+              params: {
+                onsetTime: 2,
+                intervalSec: 7,
+                chargeSec: 1.0,
+                sweepDurationSec: 3.0,
+                beamWidth: 14,
+                mode: encodeLaserSweeperMode('deflect'),
+                dualEmitter: 1,
+              },
+            }
+          : { ...r, enabled: false },
+      ),
+    };
+
+    const ha = await SimulationEngine.create(buildProceduralTrack, horizCfg, new RuleRegistry());
+    const hb = await SimulationEngine.create(buildProceduralTrack, horizCfg, new RuleRegistry());
+    runAtSpeed(ha, 360, 1);
+    runAtSpeed(hb, 360, 8);
+    expect(fingerprint(hb)).toEqual(fingerprint(ha));
+    ha.dispose();
+    hb.dispose();
   });
 });

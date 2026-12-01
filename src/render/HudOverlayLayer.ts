@@ -350,7 +350,9 @@ export class HudOverlayLayer {
           ? 'lost to Black Hole!'
           : reason === 'crushed'
             ? 'crushed by Hydraulic Press!'
-            : 'crushed by Gate!';
+            : reason === 'laser'
+              ? 'vaporized by Laser Sweeper!'
+              : 'crushed by Gate!';
     this.killFeedEntries.unshift({
       text: `${name} ${cause}`,
       colorHex,
@@ -640,8 +642,21 @@ export class HudOverlayLayer {
       }
     }
 
+    let laserBanner: string | null = null;
+    const ls = view.hazards.laserSweeper;
+    if (ls?.active) {
+      if (ls.phase === 'firing') {
+        laserBanner = 'LASER SWEEP ACTIVE';
+      } else if (ls.phase === 'charging') {
+        laserBanner = 'LASER SWEEPER CHARGING';
+      }
+    }
+
     const msg =
-      timedMessage ?? gravityFlipBanner ?? (view.hazards.lavaStage >= 3 ? persistentHazard : null);
+      timedMessage ??
+      gravityFlipBanner ??
+      laserBanner ??
+      (view.hazards.lavaStage >= 3 ? persistentHazard : null);
 
     if (!msg || view.winner !== null) {
       this.bannerRoot.visible = false;
@@ -662,12 +677,14 @@ export class HudOverlayLayer {
     const bh = 44 * s;
     const accent = this.cachedBannerText.includes('BLACK HOLE')
       ? THEME.violet
-      : this.cachedBannerText.includes('GRAVITY FLIP')
-        ? THEME.amber
-        : this.cachedBannerText.includes('ANTI-GRAVITY') ||
-            this.cachedBannerText.includes('GRAVITY RESTORED')
-          ? THEME.cyan
-          : THEME.lava;
+      : this.cachedBannerText.includes('LASER')
+        ? THEME.crimson
+        : this.cachedBannerText.includes('GRAVITY FLIP')
+          ? THEME.amber
+          : this.cachedBannerText.includes('ANTI-GRAVITY') ||
+              this.cachedBannerText.includes('GRAVITY RESTORED')
+            ? THEME.cyan
+            : THEME.lava;
     this.bannerBg
       .clear()
       .roundRect(-bw * 0.5, -bh * 0.5, bw, bh, 10 * s)

@@ -511,4 +511,61 @@ describe('Config JSON Portability & Schema Validation', () => {
     expect(useStudioStore.getState().audioEnabled).toBe(true);
     expect(useStudioStore.getState().isDirty).toBe(false);
   });
+
+  it('supports laserSweeper rule round-trip, clamps sweepDurationSec <= intervalSec - chargeSec - 1, coerces string/bool params, and preserves legacy JSON', () => {
+    const withLs = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 42,
+        rules: [
+          {
+            id: 'laserSweeper',
+            enabled: true,
+            params: {
+              onsetTime: -5,
+              intervalSec: 6,
+              chargeSec: 2.0,
+              sweepDurationSec: 8.0, // must clamp <= 6 - 2 - 1 = 3.0
+              beamWidth: 99,
+              mode: 'deflect',
+              dualEmitter: true,
+            },
+          },
+        ],
+      },
+    });
+    const parsed = parseStudioConfigJson(withLs);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const ls = parsed.bundle.simConfig.rules.find((r) => r.id === 'laserSweeper');
+      expect(ls).toBeDefined();
+      expect(ls?.enabled).toBe(true);
+      expect(ls?.params).toEqual({
+        onsetTime: 0,
+        intervalSec: 6,
+        chargeSec: 2.0,
+        sweepDurationSec: 3.0,
+        beamWidth: 24,
+        mode: 1,
+        dualEmitter: 1,
+      });
+
+      const reparsed = parseStudioConfigJson(serializeStudioConfig(parsed.bundle));
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.bundle.simConfig.rules).toEqual(parsed.bundle.simConfig.rules);
+      }
+    }
+
+    // Legacy v1 JSON without laserSweeper parses cleanly with no error
+    const legacy = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 123,
+        rules: [{ id: 'rising-lava', enabled: true, params: { baseSpeed: 2.8, onsetTime: 25 } }],
+      },
+    });
+    const legacyParsed = parseStudioConfigJson(legacy);
+    expect(legacyParsed.ok).toBe(true);
+  });
 });

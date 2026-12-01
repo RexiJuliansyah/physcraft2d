@@ -148,6 +148,14 @@ export interface ExportRenderTarget {
     dirY: number,
     tickSalt: number,
   ): void;
+  notifyLaserDeflect?(
+    worldX: number,
+    worldY: number,
+    nx: number,
+    ny: number,
+    colorHex: number,
+    tickSalt: number,
+  ): void;
   triggerShake(intensity: number, category?: ShakeCategory): void;
   renderFrame(alpha: number, dtRenderSec?: number, advanceCamera?: boolean): void;
 }
@@ -401,6 +409,17 @@ export async function runWebCodecsExport(
       renderer.notifyBoostPadHit?.(ev.padId, ev.x, ev.y, ev.dirX, ev.dirY, exportEngine.tick);
       if (hasAudio) {
         cueRecorder.recordBoostPadHit(currentOutputTimeSec);
+      }
+    }),
+    exportEngine.events.on('laserPhaseChanged', (ev) => {
+      if (hasAudio) {
+        cueRecorder.recordLaserPhase(currentOutputTimeSec, ev.phase, ev.prevPhase);
+      }
+    }),
+    exportEngine.events.on('laserDeflect', (ev) => {
+      renderer.notifyLaserDeflect?.(ev.x, ev.y, ev.nx, ev.ny, ev.colorHex, exportEngine.tick);
+      if (hasAudio) {
+        cueRecorder.recordLaserDeflect(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('eliminated', (ev) => {

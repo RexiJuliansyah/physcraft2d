@@ -6,6 +6,7 @@ import {
   Rectangle,
   Shader,
   Sprite,
+  TilingSprite,
   UniformGroup,
   type Renderer,
   type Texture,
@@ -73,6 +74,24 @@ interface GravityArrowSpec {
   readonly sprite: Sprite;
   readonly isLeft: boolean;
   readonly phase: number;
+}
+
+interface LaserBeamVisualSlot {
+  readonly root: Container;
+  readonly sciFiRoot: Container;
+  readonly turret: Container;
+  readonly lensGlow: Sprite;
+  readonly sightline: Sprite;
+  readonly beamOuter: Sprite;
+  readonly beamMid: Sprite;
+  readonly beamCore: Sprite;
+  readonly scorchFlare: Sprite;
+  readonly bpRoot: Container;
+  readonly bpEmitter: Graphics;
+  readonly bpSightline: TilingSprite;
+  readonly bpBeam: Sprite;
+  readonly bpCore: Sprite;
+  readonly bpScorchRing: Graphics;
 }
 
 const LAVA_VERTEX_GLSL = `
@@ -208,8 +227,15 @@ export class HazardLayer {
 
   private readonly gateG = new Graphics();
   private readonly lavaFallbackG = new Graphics();
+  private readonly laserContainer = new Container();
   private readonly emberContainer = new Container();
   private readonly particleContainer = new Container();
+
+  // Pre-allocated Industrial Laser Sweeper slots (max 2 emitters, zero per-frame redraws/allocations)
+  private readonly laserSlots: LaserBeamVisualSlot[] = [];
+  private laserBeamTex: Texture | null = null;
+  private laserCoreTex: Texture | null = null;
+  private laserDashTex: Texture | null = null;
 
   // Pre-allocated Gravity Flip flux container inside `underGlowContainer` (strictly behind orbs & HUD)
   private readonly gravityFluxContainer = new Container();
@@ -277,9 +303,11 @@ export class HazardLayer {
     this.blackHoleContainer.addChild(this.bhSciFiContainer, this.bhBlueprintContainer);
     this.underGlowContainer.addChild(this.gravityFluxContainer, this.blackHoleContainer);
 
+    this.laserContainer.visible = false;
     this.container.addChild(
       this.gateG,
       this.lavaFallbackG,
+      this.laserContainer,
       this.emberContainer,
       this.particleContainer,
     );
@@ -422,6 +450,9 @@ export class HazardLayer {
 
     // 7. Pre-build static Gravity Flip rail strips, 28 upward flux streaks & 16 Blueprint arrows
     this.initGravityFlipAssets(renderer);
+
+    // 8. Pre-build static Industrial Laser Sweeper textures, turrets & 2 beam slots (zero per-frame .clear())
+    this.initLaserAssets(renderer);
   }
 
   /**
@@ -562,6 +593,165 @@ export class HazardLayer {
     }
   }
 
+  private initLaserAssets(renderer: Renderer): void {
+    // 8a. Pre-bake soft vertical-gradient horizontal beam texture (16x64) for additive glow layers
+    const beamG = new Graphics();
+    const bands = 24;
+    const hTotal = 64;
+    const bandH = hTotal / bands;
+    for (let i = 0; i < bands; i++) {
+      const norm = Math.abs((i + 0.5) / bands - 0.5) * 2; // 0 at center -> 1 at edge
+      const falloff = Math.max(0, 1 - norm);
+      const alpha = falloff * falloff * 0.92;
+      beamG.rect(0, i * bandH, 16, bandH + 0.5).fill({ color: 0xffffff, alpha });
+    }
+    this.laserBeamTex = renderer.generateTexture({
+      target: beamG,
+      frame: new Rectangle(0, 0, 16, hTotal),
+      antialias: false,
+      resolution: 1,
+    });
+    beamG.destroy();
+
+    // 8b. Pre-bake crisp solid white core bar texture (16x16)
+    const coreG = new Graphics().rect(0, 0, 16, 16).fill({ color: 0xffffff, alpha: 1 });
+    this.laserCoreTex = renderer.generateTexture({
+      target: coreG,
+      frame: new Rectangle(0, 0, 16, 16),
+      antialias: false,
+      resolution: 1,
+    });
+    coreG.destroy();
+
+    // 8c. Pre-bake repeating dashed sightline texture (24x4) for 2D Blueprint TilingSprite (Guardrail #4)
+    const dashG = new Graphics().rect(0, 0, 13, 4).fill({ color: 0xffffff, alpha: 1 });
+    this.laserDashTex = renderer.generateTexture({
+      target: dashG,
+      frame: new Rectangle(0, 0, 24, 4),
+      antialias: false,
+      resolution: 1,
+    });
+    dashG.destroy();
+
+    const pTex = this.particleTex ?? this.laserCoreTex;
+
+    for (let i = 0; i < 2; i++) {
+      const root = new Container();
+      root.visible = false;
+
+      // ---- 2.5D Sci-Fi Laser Assembly ----
+      const sciFiRoot = new Container();
+
+      const sightline = new Sprite(this.laserBeamTex);
+      sightline.anchor.set(0, 0.5);
+      sightline.blendMode = 'add';
+      sightline.visible = false;
+
+      const beamOuter = new Sprite(this.laserBeamTex);
+      beamOuter.anchor.set(0, 0.5);
+      beamOuter.blendMode = 'add';
+      beamOuter.visible = false;
+
+      const beamMid = new Sprite(this.laserBeamTex);
+      beamMid.anchor.set(0, 0.5);
+      beamMid.blendMode = 'add';
+      beamMid.visible = false;
+
+      const beamCore = new Sprite(this.laserCoreTex);
+      beamCore.anchor.set(0, 0.5);
+      beamCore.blendMode = 'add';
+      beamCore.visible = false;
+
+      const scorchFlare = new Sprite(pTex);
+      scorchFlare.anchor.set(0.5);
+      scorchFlare.blendMode = 'add';
+      scorchFlare.visible = false;
+
+      const turret = new Container();
+      const turretBody = new Graphics()
+        // Drop shadow
+        .roundRect(-14, -18, 34, 40, 6)
+        .fill({ color: THEME.shadowColor, alpha: 0.65 })
+        // Heavy dark armored steel mounting collar
+        .roundRect(-16, -20, 28, 40, 6)
+        .fill({ color: THEME.bulkheadPanel, alpha: 1 })
+        .stroke({ width: 2, color: THEME.bulkheadBevel, alpha: 0.9 })
+        // Emitter barrel housing
+        .roundRect(4, -11, 20, 22, 4)
+        .fill({ color: THEME.bulkheadPlate, alpha: 1 })
+        .stroke({ width: 1.8, color: THEME.textSecondary, alpha: 0.85 })
+        // Focusing aperture ring + rivets
+        .rect(20, -8, 5, 16)
+        .fill({ color: 0xfef2f2, alpha: 0.95 })
+        .circle(-6, -11, 2.5)
+        .circle(-6, 11, 2.5)
+        .fill({ color: THEME.textSecondary, alpha: 0.75 });
+      const lensGlow = new Sprite(pTex);
+      lensGlow.anchor.set(0.5);
+      lensGlow.blendMode = 'add';
+      lensGlow.position.set(22, 0);
+      turret.addChild(turretBody, lensGlow);
+
+      sciFiRoot.addChild(sightline, beamOuter, beamMid, beamCore, scorchFlare, turret);
+
+      // ---- 2D Blueprint Schematic Assembly ----
+      const bpRoot = new Container();
+      const bpSightline = new TilingSprite({
+        texture: this.laserDashTex,
+        width: 200,
+        height: 3.5,
+        anchor: { x: 0, y: 0.5 },
+      });
+      bpSightline.visible = false;
+
+      const bpBeam = new Sprite(this.laserCoreTex);
+      bpBeam.anchor.set(0, 0.5);
+      bpBeam.visible = false;
+
+      const bpCore = new Sprite(this.laserCoreTex);
+      bpCore.anchor.set(0, 0.5);
+      bpCore.visible = false;
+
+      const bpScorchRing = new Graphics()
+        .circle(0, 0, 12)
+        .stroke({ width: 2.5, color: 0xffffff, alpha: 0.92 })
+        .circle(0, 0, 4.5)
+        .fill({ color: 0xffffff, alpha: 1 });
+      bpScorchRing.visible = false;
+
+      const bpEmitter = new Graphics()
+        .roundRect(-12, -14, 24, 28, 4)
+        .fill({ color: 0x160a12, alpha: 0.94 })
+        .stroke({ width: 2.2, color: 0xffffff, alpha: 0.95 })
+        .moveTo(12, -6)
+        .lineTo(20, 0)
+        .lineTo(12, 6)
+        .stroke({ width: 2.2, color: 0xffffff, alpha: 0.95 });
+
+      bpRoot.addChild(bpSightline, bpBeam, bpCore, bpScorchRing, bpEmitter);
+
+      root.addChild(sciFiRoot, bpRoot);
+      this.laserContainer.addChild(root);
+      this.laserSlots.push({
+        root,
+        sciFiRoot,
+        turret,
+        lensGlow,
+        sightline,
+        beamOuter,
+        beamMid,
+        beamCore,
+        scorchFlare,
+        bpRoot,
+        bpEmitter,
+        bpSightline,
+        bpBeam,
+        bpCore,
+        bpScorchRing,
+      });
+    }
+  }
+
   private initBlackHoleAssets(renderer: Renderer): void {
     const R = BH_UNIT_RADIUS;
 
@@ -695,6 +885,7 @@ export class HazardLayer {
     if (this.underGlowSprite) this.underGlowSprite.visible = false;
     this.gravityFluxContainer.visible = false;
     this.blackHoleContainer.visible = false;
+    this.laserContainer.visible = false;
     this.emberContainer.visible = false;
     this.lavaFallbackG.clear();
     this.gateG.clear();
@@ -707,7 +898,13 @@ export class HazardLayer {
     const py = worldY * PPM;
     const burst = reason === 'Lava' ? 12 : reason === 'blackHole' ? 11 : 9;
     const splashColor =
-      reason === 'Lava' ? THEME.lava : reason === 'blackHole' ? THEME.violet : colorHex;
+      reason === 'Lava'
+        ? THEME.lava
+        : reason === 'blackHole'
+          ? THEME.violet
+          : reason === 'laser'
+            ? THEME.crimson
+            : colorHex;
 
     for (let i = 0; i < burst; i++) {
       const p = this.particles[this.nextSlot] as SplashParticle;
@@ -947,6 +1144,9 @@ export class HazardLayer {
       this.emberContainer.visible = false;
     }
 
+    // 2.5. Industrial Laser Sweeper beams & turrets (Guardrail #4 & #5: zero redraws, instant hide)
+    this.syncLaserSweeper(h.laserSweeper, visualSimTime, is25d);
+
     // 3. Step pooled splash particles
     const dt = Math.min(0.05, Math.max(0.004, dtRenderSec));
     for (const p of this.particles) {
@@ -993,6 +1193,18 @@ export class HazardLayer {
     if (this.gfArrowTex) {
       this.gfArrowTex.destroy(true);
       this.gfArrowTex = null;
+    }
+    if (this.laserBeamTex) {
+      this.laserBeamTex.destroy(true);
+      this.laserBeamTex = null;
+    }
+    if (this.laserCoreTex) {
+      this.laserCoreTex.destroy(true);
+      this.laserCoreTex = null;
+    }
+    if (this.laserDashTex) {
+      this.laserDashTex.destroy(true);
+      this.laserDashTex = null;
     }
     if (this.particleTex) {
       this.particleTex.destroy(true);
@@ -1089,6 +1301,159 @@ export class HazardLayer {
         a.sprite.position.set(ax, ay);
         a.sprite.tint = THEME.cyan;
         a.sprite.alpha = 0.35 + 0.6 * edgeFade;
+      }
+    }
+  }
+
+  private syncLaserSweeper(
+    ls: SimulationView['hazards']['laserSweeper'],
+    visualSimTime: number,
+    is25d: boolean,
+  ): void {
+    // Guardrail #5: immediately hide on disabled, null, idle, or zero beams
+    if (!ls || !ls.active || ls.phase === 'idle' || ls.beams.length === 0) {
+      this.laserContainer.visible = false;
+      return;
+    }
+
+    this.laserContainer.visible = true;
+    const isFiring = ls.phase === 'firing';
+    const isDeflect = ls.mode === 'deflect';
+    const primaryColor = isDeflect ? THEME.amber : 0xef4444;
+    const secondaryColor = isDeflect ? 0xfde047 : 0xf97316;
+    const beamDiamPx = Math.max(6, ls.beamHalfWidth * 2 * PPM);
+    const chargePulse = 0.5 + 0.5 * Math.sin(visualSimTime * (12 + ls.phaseProgress * 22));
+    const fireShimmer = 0.92 + 0.08 * Math.sin(visualSimTime * 58);
+
+    for (let i = 0; i < this.laserSlots.length; i++) {
+      const slot = this.laserSlots[i] as LaserBeamVisualSlot;
+      const beam = ls.beams[i];
+      if (!beam) {
+        slot.root.visible = false;
+        continue;
+      }
+
+      slot.root.visible = true;
+      const ox = beam.originX * PPM;
+      const oy = beam.originY * PPM;
+      const ex = beam.endX * PPM;
+      const ey = beam.endY * PPM;
+      const lenPx = Math.max(4, Math.hypot(ex - ox, ey - oy));
+      const angle = beam.angle;
+
+      if (is25d) {
+        slot.sciFiRoot.visible = true;
+        slot.bpRoot.visible = false;
+
+        slot.turret.position.set(ox, oy);
+        slot.turret.rotation = angle;
+        slot.lensGlow.tint = isFiring ? 0xffffff : primaryColor;
+        slot.lensGlow.scale.set(
+          isFiring ? 2.1 * fireShimmer : 0.8 + ls.phaseProgress * 1.1 + chargePulse * 0.35,
+        );
+        slot.lensGlow.alpha = isFiring ? 0.95 : 0.45 + 0.5 * chargePulse;
+
+        if (!isFiring) {
+          slot.sightline.visible = true;
+          slot.sightline.position.set(ox, oy);
+          slot.sightline.rotation = angle;
+          slot.sightline.width = lenPx;
+          slot.sightline.height = 5 + ls.phaseProgress * 7;
+          slot.sightline.tint = primaryColor;
+          slot.sightline.alpha = 0.28 + ls.phaseProgress * 0.42 + chargePulse * 0.25;
+
+          slot.beamOuter.visible = false;
+          slot.beamMid.visible = false;
+          slot.beamCore.visible = false;
+
+          slot.scorchFlare.visible = true;
+          slot.scorchFlare.position.set(ex, ey);
+          slot.scorchFlare.tint = primaryColor;
+          slot.scorchFlare.scale.set(0.65 + chargePulse * 0.55);
+          slot.scorchFlare.alpha = 0.45 + 0.45 * chargePulse;
+        } else {
+          slot.sightline.visible = false;
+
+          slot.beamOuter.visible = true;
+          slot.beamOuter.position.set(ox, oy);
+          slot.beamOuter.rotation = angle;
+          slot.beamOuter.width = lenPx;
+          slot.beamOuter.height = beamDiamPx * 3.1 * fireShimmer;
+          slot.beamOuter.tint = primaryColor;
+          slot.beamOuter.alpha = 0.68;
+
+          slot.beamMid.visible = true;
+          slot.beamMid.position.set(ox, oy);
+          slot.beamMid.rotation = angle;
+          slot.beamMid.width = lenPx;
+          slot.beamMid.height = beamDiamPx * 1.55 * fireShimmer;
+          slot.beamMid.tint = secondaryColor;
+          slot.beamMid.alpha = 0.86;
+
+          slot.beamCore.visible = true;
+          slot.beamCore.position.set(ox, oy);
+          slot.beamCore.rotation = angle;
+          slot.beamCore.width = lenPx;
+          slot.beamCore.height = Math.max(3.5, beamDiamPx * 0.52);
+          slot.beamCore.tint = 0xffffff;
+          slot.beamCore.alpha = 0.98;
+
+          slot.scorchFlare.visible = true;
+          slot.scorchFlare.position.set(ex, ey);
+          slot.scorchFlare.tint = secondaryColor;
+          slot.scorchFlare.scale.set(2.2 + 0.6 * Math.sin(visualSimTime * 42 + i));
+          slot.scorchFlare.alpha = 0.94;
+        }
+      } else {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = true;
+
+        slot.bpEmitter.position.set(ox, oy);
+        slot.bpEmitter.rotation = angle;
+        slot.bpEmitter.tint = primaryColor;
+
+        if (!isFiring) {
+          slot.bpSightline.visible = true;
+          slot.bpSightline.position.set(ox, oy);
+          slot.bpSightline.rotation = angle;
+          slot.bpSightline.width = lenPx;
+          slot.bpSightline.height = 3.5;
+          slot.bpSightline.tilePosition.x = visualSimTime * 90;
+          slot.bpSightline.tint = primaryColor;
+          slot.bpSightline.alpha = 0.45 + 0.5 * chargePulse;
+
+          slot.bpBeam.visible = false;
+          slot.bpCore.visible = false;
+          slot.bpScorchRing.visible = true;
+          slot.bpScorchRing.position.set(ex, ey);
+          slot.bpScorchRing.tint = primaryColor;
+          slot.bpScorchRing.scale.set(0.55 + 0.25 * chargePulse);
+          slot.bpScorchRing.alpha = 0.65;
+        } else {
+          slot.bpSightline.visible = false;
+
+          slot.bpBeam.visible = true;
+          slot.bpBeam.position.set(ox, oy);
+          slot.bpBeam.rotation = angle;
+          slot.bpBeam.width = lenPx;
+          slot.bpBeam.height = Math.max(5, beamDiamPx);
+          slot.bpBeam.tint = primaryColor;
+          slot.bpBeam.alpha = 0.92;
+
+          slot.bpCore.visible = true;
+          slot.bpCore.position.set(ox, oy);
+          slot.bpCore.rotation = angle;
+          slot.bpCore.width = lenPx;
+          slot.bpCore.height = Math.max(2, beamDiamPx * 0.34);
+          slot.bpCore.tint = 0xffffff;
+          slot.bpCore.alpha = 0.98;
+
+          slot.bpScorchRing.visible = true;
+          slot.bpScorchRing.position.set(ex, ey);
+          slot.bpScorchRing.tint = primaryColor;
+          slot.bpScorchRing.scale.set(1.0 + 0.22 * Math.sin(visualSimTime * 36));
+          slot.bpScorchRing.alpha = 0.95;
+        }
       }
     }
   }

@@ -4,11 +4,13 @@ import { SizeGrowthRule } from './SizeGrowthRule';
 import { SuddenDeathGateRule } from './SuddenDeathGateRule';
 import { BlackHoleRule } from './BlackHoleRule';
 import { GravityFlipRule } from './GravityFlipRule';
-import { decodeBlackHoleMode } from '../engine/constants';
+import { LaserSweeperRule } from './LaserSweeperRule';
+import { decodeBlackHoleMode, decodeLaserSweeperMode } from '../engine/constants';
 import type {
   BlackHoleViewState,
   GravityFlipViewState,
   HazardRenderState,
+  LaserSweeperViewState,
   RapierWorld,
   RuleConfigEntry,
   RuleContext,
@@ -32,6 +34,8 @@ export function createRulePlugin(entry: RuleConfigEntry): RulePlugin {
       return new BlackHoleRule(entry.enabled, entry.params);
     case 'gravityFlip':
       return new GravityFlipRule(entry.enabled, entry.params);
+    case 'laserSweeper':
+      return new LaserSweeperRule(entry.enabled, entry.params);
   }
 }
 
@@ -55,7 +59,11 @@ export class RuleRegistry {
       return true;
     }
     const bh = this.plugins.find((r) => r.id === 'blackHole');
-    return Boolean(bh?.enabled && decodeBlackHoleMode(bh.params['mode']) === 'eventHorizon');
+    if (bh?.enabled && decodeBlackHoleMode(bh.params['mode']) === 'eventHorizon') {
+      return true;
+    }
+    const ls = this.plugins.find((r) => r.id === 'laserSweeper');
+    return Boolean(ls?.enabled && decodeLaserSweeperMode(ls.params['mode']) === 'eliminate');
   }
 
   /** Apply live toggle/parameter changes without resetting the physics world. */
@@ -114,6 +122,7 @@ export class RuleRegistry {
     let suddenDeathGate: SuddenDeathGateRenderState | null = null;
     let blackHole: BlackHoleViewState | null = null;
     let gravityFlip: GravityFlipViewState | null = null;
+    let laserSweeper: LaserSweeperViewState | null = null;
 
     for (const p of this.plugins) {
       const info = p.getHazardLevel?.();
@@ -129,9 +138,20 @@ export class RuleRegistry {
         blackHole = info.blackHole ?? null;
       } else if (p.id === 'gravityFlip') {
         gravityFlip = info.gravityFlip ?? null;
+      } else if (p.id === 'laserSweeper') {
+        laserSweeper = info.laserSweeper ?? null;
       }
     }
 
-    return { lavaActive, lavaY, lavaStage, bannerText, suddenDeathGate, blackHole, gravityFlip };
+    return {
+      lavaActive,
+      lavaY,
+      lavaStage,
+      bannerText,
+      suddenDeathGate,
+      blackHole,
+      gravityFlip,
+      laserSweeper,
+    };
   }
 }

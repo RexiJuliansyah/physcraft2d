@@ -393,6 +393,9 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         blackHoleMode: new Uint8Array([0, 1]),
         gravityFlipPhase: new Uint8Array([0, 0]),
         gravityFlipData: new Float32Array(2 * 3),
+        laserPhase: new Uint8Array([0, 0]),
+        laserMeta: new Uint8Array([0, 0]),
+        laserData: new Float32Array(2 * 10),
         lavaY: new Float32Array([Number.NaN, Number.NaN]),
         lavaStage: new Uint8Array([0, 0]),
         aliveCounts: new Uint16Array([0, 0]),
@@ -651,6 +654,90 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
       const view = cache.materializeSimulationView(0.1, scratch);
       expect(view?.boostPads).toBe(engine.arena.boostPads);
       expect(view?.arena.boostPads.length).toBe(engine.boostPads.length);
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  it('captures & interpolates Industrial Laser Sweeper beams with recomputed beam.angle parity (Guardrail #4)', async () => {
+    const cfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 40,
+      presetId: 'abyssal-plunge',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) =>
+        r.id === 'laserSweeper'
+          ? {
+              ...r,
+              enabled: true,
+              params: {
+                onsetTime: 2,
+                intervalSec: 8,
+                chargeSec: 1.0,
+                sweepDurationSec: 3.0,
+                beamWidth: 12,
+                mode: 0,
+                dualEmitter: 1,
+              },
+            }
+          : { ...r, enabled: false },
+      ),
+    };
+    const engine = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    try {
+      const entityMeta = extractEntityMeta(engine.entities);
+      const baseEvents = engine.cloneTimelineEvents();
+      const cache = new ScrubCache({
+        seed: engine.seed,
+        entityCount: engine.entities.length,
+        kinematicCount: engine.arena.kinematics.length,
+        pistonCount: engine.pistons.length,
+        survivalRanking: false,
+      });
+      const builder = new ScrubChunkBuilder(
+        engine.entities.length,
+        engine.arena.kinematics.length,
+        64,
+        engine.pistons.length,
+      );
+
+      builder.captureFrame(engine);
+      for (let i = 0; i < 30; i++) {
+        engine.stepFixedBatch(SCRUB_SAMPLE_STRIDE_TICKS);
+        builder.captureFrame(engine);
+      }
+      const chunk = builder.flush();
+      expect(chunk).not.toBeNull();
+      if (chunk) {
+        const xfers = collectChunkTransferables(chunk);
+        expect(xfers).toContain(chunk.laserPhase.buffer);
+        expect(xfers).toContain(chunk.laserMeta.buffer);
+        expect(xfers).toContain(chunk.laserData.buffer);
+        cache.appendChunk(chunk);
+      }
+
+      const scratch = cache.createScratch(engine.arena, entityMeta, baseEvents);
+
+      // Idle before charging (t=0.4s) -> null
+      expect(cache.materializeSimulationView(0.4, scratch)?.laserSweeper).toBeNull();
+
+      // Charging at t=1.4s -> 2 beams in charging phase
+      const chargingView = cache.materializeSimulationView(1.4, scratch);
+      expect(chargingView?.laserSweeper?.phase).toBe('charging');
+      expect(chargingView?.laserSweeper?.beams.length).toBe(2);
+
+      // Midpoint interpolation during firing (t=2.5s between 2.4s and 2.6s): angle matches atan2(dy, dx)
+      const firingMid = cache.materializeSimulationView(2.5, scratch);
+      expect(firingMid?.laserSweeper?.phase).toBe('firing');
+      expect(firingMid?.laserSweeper?.beams.length).toBe(2);
+      for (const b of firingMid?.laserSweeper?.beams ?? []) {
+        const expectedAngle = Math.atan2(b.endY - b.originY, b.endX - b.originX);
+        expect(b.angle).toBeCloseTo(expectedAngle, 5);
+      }
+
+      // Idle again after sweep finishes (t=5.4s) -> null
+      expect(cache.materializeSimulationView(5.4, scratch)?.laserSweeper).toBeNull();
     } finally {
       engine.dispose();
     }

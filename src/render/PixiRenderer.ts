@@ -304,6 +304,19 @@ export class PixiRenderer {
     this.sparks.emitBoostBurst(worldX, worldY, dirX, dirY, tickSalt);
   }
 
+  /** Deterministic amber/crimson plasma ricochet burst + micro-shake on Laser Sweeper deflection. */
+  notifyLaserDeflect(
+    worldX: number,
+    worldY: number,
+    nx: number,
+    ny: number,
+    colorHex: number,
+    tickSalt: number,
+  ): void {
+    this.sparks.emitLaserDeflect(worldX, worldY, nx, ny, colorHex, tickSalt);
+    this.triggerShake(0.14, 'collision');
+  }
+
   /** Peak-clamped screen-space trauma trigger (0..1) applied only to `worldContainer`. */
   triggerShake(targetTrauma: number, category: ShakeCategory = 'milestone'): void {
     this.shake.trigger(targetTrauma, category);
@@ -327,6 +340,10 @@ export class PixiRenderer {
         this.sparks.spawnCrushSplat(worldX, worldY, colorHex, Math.round(simTime * 60));
         this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
         this.triggerShake(Math.max(0.28, computeEliminationShakeTrauma(aliveCount)), 'elimination');
+      } else if (reason === 'laser') {
+        this.sparks.emitLaserVaporize(worldX, worldY, colorHex, Math.round(simTime * 60));
+        this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
+        this.triggerShake(Math.max(0.24, computeEliminationShakeTrauma(aliveCount)), 'elimination');
       } else {
         this.hazards.spawnSplash(worldX, worldY, colorHex, reason);
         this.triggerShake(computeEliminationShakeTrauma(aliveCount), 'elimination');

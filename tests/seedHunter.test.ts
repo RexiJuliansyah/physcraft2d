@@ -286,4 +286,29 @@ describe('BatchSeedHunter Pool (WASM Cleanup, Top-10 Cap, Abort & Worker Error S
     expect(snap.error).toBeTruthy();
     expect(terminated).toBeGreaterThanOrEqual(1);
   });
+
+  it('treats Laser Sweeper as an elimination rule in eliminate mode only', () => {
+    const baseNoElim: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      presetId: 'abyssal-plunge',
+      rules: createDefaultRuleStack().map((r) => ({ ...r, enabled: false })),
+    };
+    expect(hasEliminationRuleEnabled(baseNoElim)).toBe(false);
+
+    const laserElim: SimConfig = {
+      ...baseNoElim,
+      rules: baseNoElim.rules.map((r) =>
+        r.id === 'laserSweeper' ? { ...r, enabled: true, params: { ...r.params, mode: 0 } } : r,
+      ),
+    };
+    expect(hasEliminationRuleEnabled(laserElim)).toBe(true);
+
+    const laserDeflect: SimConfig = {
+      ...baseNoElim,
+      rules: baseNoElim.rules.map((r) =>
+        r.id === 'laserSweeper' ? { ...r, enabled: true, params: { ...r.params, mode: 1 } } : r,
+      ),
+    };
+    expect(hasEliminationRuleEnabled(laserDeflect)).toBe(false);
+  });
 });

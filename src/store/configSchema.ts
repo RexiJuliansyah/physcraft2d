@@ -177,6 +177,10 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
           params[k] = v === 'eventHorizon' ? 1 : 0;
         } else if (id === 'blackHole' && k === 'drift' && typeof v === 'boolean') {
           params[k] = v ? 1 : 0;
+        } else if (id === 'laserSweeper' && k === 'mode' && typeof v === 'string') {
+          params[k] = v === 'deflect' ? 1 : 0;
+        } else if (id === 'laserSweeper' && k === 'dualEmitter' && typeof v === 'boolean') {
+          params[k] = v ? 1 : 0;
         }
       }
       nextRules.push({

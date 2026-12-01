@@ -1,4 +1,4 @@
-import type { GravityFlipPhase } from '../engine/types';
+import type { GravityFlipPhase, LaserSweeperPhase } from '../engine/types';
 import { mapCollisionPitch, type AudioCue } from './synthGraph';
 
 export interface RecordedAudioCue {
@@ -24,6 +24,11 @@ const ORB_CRUSHED_COOLDOWN_SEC = 0.04;
 const BOOST_PAD_COOLDOWN_SEC = 0.035;
 const BOOST_VOICE_DURATION_SEC = 0.16;
 const MAX_CONCURRENT_BOOST_VOICES = 4;
+const LASER_PHASE_COOLDOWN_SEC = 0.1;
+const LASER_ELIM_COOLDOWN_SEC = 0.045;
+const LASER_DEFLECT_COOLDOWN_SEC = 0.04;
+const LASER_VOICE_DURATION_SEC = 0.13;
+const MAX_CONCURRENT_LASER_VOICES = 4;
 
 /**
  * Records exact output-video-timeline audio cues during offline WebCodecs export.
@@ -36,6 +41,7 @@ export class AudioCueRecorder {
   private readonly bandLastTimeSec = new Float64Array(8);
   private readonly activeVoiceEnds: number[] = [];
   private readonly activeBoostVoiceEnds: number[] = [];
+  private readonly activeLaserVoiceEnds: number[] = [];
   private lastElimTimeSec = -1;
   private lastBlackHoleSlingshotTimeSec = -1;
   private lastBlackHoleElimTimeSec = -1;
@@ -43,6 +49,9 @@ export class AudioCueRecorder {
   private lastPistonSlamTimeSec = -1;
   private lastOrbCrushedTimeSec = -1;
   private lastBoostPadTimeSec = -1;
+  private lastLaserPhaseTimeSec = -1;
+  private lastLaserElimTimeSec = -1;
+  private lastLaserDeflectTimeSec = -1;
   private lastRumbleSampleSec = -1;
 
   constructor() {
@@ -55,6 +64,7 @@ export class AudioCueRecorder {
     this.bandLastTimeSec.fill(-1);
     this.activeVoiceEnds.length = 0;
     this.activeBoostVoiceEnds.length = 0;
+    this.activeLaserVoiceEnds.length = 0;
     this.lastElimTimeSec = -1;
     this.lastBlackHoleSlingshotTimeSec = -1;
     this.lastBlackHoleElimTimeSec = -1;
@@ -62,6 +72,9 @@ export class AudioCueRecorder {
     this.lastPistonSlamTimeSec = -1;
     this.lastOrbCrushedTimeSec = -1;
     this.lastBoostPadTimeSec = -1;
+    this.lastLaserPhaseTimeSec = -1;
+    this.lastLaserElimTimeSec = -1;
+    this.lastLaserDeflectTimeSec = -1;
     this.lastRumbleSampleSec = -1;
   }
 
@@ -126,6 +139,30 @@ export class AudioCueRecorder {
       this.recordedCues.push({
         timeSec: outputTimeSec,
         cue: { type: 'orbCrushed' },
+      });
+      return true;
+    }
+
+    if (reason === 'laser') {
+      if (
+        this.lastLaserElimTimeSec >= 0 &&
+        outputTimeSec - this.lastLaserElimTimeSec < LASER_ELIM_COOLDOWN_SEC
+      ) {
+        return false;
+      }
+      for (let i = this.activeLaserVoiceEnds.length - 1; i >= 0; i--) {
+        if ((this.activeLaserVoiceEnds[i] ?? 0) <= outputTimeSec) {
+          this.activeLaserVoiceEnds.splice(i, 1);
+        }
+      }
+      if (this.activeLaserVoiceEnds.length >= MAX_CONCURRENT_LASER_VOICES) {
+        return false;
+      }
+      this.lastLaserElimTimeSec = outputTimeSec;
+      this.activeLaserVoiceEnds.push(outputTimeSec + LASER_VOICE_DURATION_SEC);
+      this.recordedCues.push({
+        timeSec: outputTimeSec,
+        cue: { type: 'laserElimination' },
       });
       return true;
     }
@@ -219,6 +256,56 @@ export class AudioCueRecorder {
     this.recordedCues.push({
       timeSec: outputTimeSec,
       cue: { type: 'boostPadHit' },
+    });
+    return true;
+  }
+
+  recordLaserPhase(
+    outputTimeSec: number,
+    phase: LaserSweeperPhase,
+    prevPhase: LaserSweeperPhase,
+  ): boolean {
+    const cueType =
+      phase === 'charging' && prevPhase !== 'charging'
+        ? 'laserCharge'
+        : phase === 'firing' && prevPhase !== 'firing'
+          ? 'laserFire'
+          : null;
+    if (!cueType) return false;
+    if (
+      this.lastLaserPhaseTimeSec >= 0 &&
+      outputTimeSec - this.lastLaserPhaseTimeSec < LASER_PHASE_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    this.lastLaserPhaseTimeSec = outputTimeSec;
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: cueType },
+    });
+    return true;
+  }
+
+  recordLaserDeflect(outputTimeSec: number): boolean {
+    if (
+      this.lastLaserDeflectTimeSec >= 0 &&
+      outputTimeSec - this.lastLaserDeflectTimeSec < LASER_DEFLECT_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    for (let i = this.activeLaserVoiceEnds.length - 1; i >= 0; i--) {
+      if ((this.activeLaserVoiceEnds[i] ?? 0) <= outputTimeSec) {
+        this.activeLaserVoiceEnds.splice(i, 1);
+      }
+    }
+    if (this.activeLaserVoiceEnds.length >= MAX_CONCURRENT_LASER_VOICES) {
+      return false;
+    }
+    this.lastLaserDeflectTimeSec = outputTimeSec;
+    this.activeLaserVoiceEnds.push(outputTimeSec + LASER_VOICE_DURATION_SEC);
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'laserDeflect' },
     });
     return true;
   }

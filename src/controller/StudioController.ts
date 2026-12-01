@@ -1231,6 +1231,19 @@ class StudioControllerImpl {
         renderer.notifyBoostPadHit(ev.padId, ev.x, ev.y, ev.dirX, ev.dirY, engine.tick);
         audio.playBoostPadHit();
       }),
+      engine.events.on('laserPhaseChanged', (ev) => {
+        if (this.suppressRealtimeFx || this.exportAbort !== null) return;
+        const speed = useStudioStore.getState().speed;
+        if (speed === 'MAX') return;
+        audio.playLaserPhase(ev.phase, ev.prevPhase);
+      }),
+      engine.events.on('laserDeflect', (ev) => {
+        if (this.suppressRealtimeFx || this.exportAbort !== null) return;
+        const speed = useStudioStore.getState().speed;
+        if (speed === 'MAX') return;
+        renderer.notifyLaserDeflect(ev.x, ev.y, ev.nx, ev.ny, ev.colorHex, engine.tick);
+        audio.playLaserDeflect();
+      }),
       engine.events.on('eliminated', (ev) => {
         if (this.exportAbort !== null) return;
         const allowVisual = !this.suppressRealtimeFx;

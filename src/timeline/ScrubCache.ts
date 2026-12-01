@@ -17,6 +17,10 @@ import type {
   GravityFlipViewState,
   HazardRenderState,
   KinematicObstacle,
+  LaserBeamState,
+  LaserSweeperMode,
+  LaserSweeperPhase,
+  LaserSweeperViewState,
   PistonObstacle,
   SimulationView,
   SuddenDeathGateRenderState,
@@ -40,6 +44,8 @@ export const SCRUB_GATE_STRIDE = 10;
 export const SCRUB_BLACK_HOLE_STRIDE = 6;
 /** Gravity Flip floats per frame: [phaseProgress, countdownSec, effectiveGravityY]. */
 export const SCRUB_GRAVITY_FLIP_STRIDE = 3;
+/** Laser Sweeper floats per frame: [phaseProgress, beamHalfWidth, b0ox, b0oy, b0ex, b0ey, b1ox, b1oy, b1ex, b1ey]. */
+export const SCRUB_LASER_STRIDE = 10;
 /** Piston floats per frame per piston: [x, y]. */
 export const SCRUB_PISTON_STRIDE = 2;
 
@@ -55,6 +61,23 @@ function decodeGravityFlipPhaseCode(code: number | undefined): GravityFlipPhase 
   if (code === 2) return 'warning';
   if (code === 3) return 'flipped';
   return null;
+}
+
+function encodeLaserPhaseCode(ls: LaserSweeperViewState | null): number {
+  if (!ls || !ls.active) return 0;
+  if (ls.phase === 'charging') return 2;
+  if (ls.phase === 'firing') return 3;
+  return 1;
+}
+
+function decodeLaserPhaseCode(code: number | undefined): LaserSweeperPhase | null {
+  if (code === 2) return 'charging';
+  if (code === 3) return 'firing';
+  return null;
+}
+
+function decodeLaserModeBit(meta: number): LaserSweeperMode {
+  return (meta & 0x4) !== 0 ? 'deflect' : 'eliminate';
 }
 
 export const SCRUB_FLAG_ALIVE = 1;
@@ -87,6 +110,9 @@ export interface ScrubCacheChunk {
   readonly blackHoleMode: Uint8Array;
   readonly gravityFlipPhase: Uint8Array;
   readonly gravityFlipData: Float32Array;
+  readonly laserPhase: Uint8Array;
+  readonly laserMeta: Uint8Array;
+  readonly laserData: Float32Array;
   readonly lavaY: Float32Array;
   readonly lavaStage: Uint8Array;
   readonly aliveCounts: Uint16Array;
@@ -126,6 +152,7 @@ interface MutableScrubView extends SimulationView {
   hazards: HazardRenderState;
   blackHole: BlackHoleViewState | null;
   gravityFlip: GravityFlipViewState | null;
+  laserSweeper: LaserSweeperViewState | null;
   winner: WinnerRecord | null;
 }
 
@@ -161,6 +188,9 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
     chunk.blackHoleMode.buffer as ArrayBuffer,
     chunk.gravityFlipPhase.buffer as ArrayBuffer,
     chunk.gravityFlipData.buffer as ArrayBuffer,
+    chunk.laserPhase.buffer as ArrayBuffer,
+    chunk.laserMeta.buffer as ArrayBuffer,
+    chunk.laserData.buffer as ArrayBuffer,
     chunk.lavaY.buffer as ArrayBuffer,
     chunk.lavaStage.buffer as ArrayBuffer,
     chunk.aliveCounts.buffer as ArrayBuffer,
@@ -199,6 +229,9 @@ export class ScrubChunkBuilder {
   private blackHoleMode: Uint8Array;
   private gravityFlipPhase: Uint8Array;
   private gravityFlipData: Float32Array;
+  private laserPhase: Uint8Array;
+  private laserMeta: Uint8Array;
+  private laserData: Float32Array;
   private lavaY: Float32Array;
   private lavaStage: Uint8Array;
   private aliveCounts: Uint16Array;
@@ -229,6 +262,9 @@ export class ScrubChunkBuilder {
     this.blackHoleMode = new Uint8Array(this.capacity);
     this.gravityFlipPhase = new Uint8Array(this.capacity);
     this.gravityFlipData = new Float32Array(this.capacity * SCRUB_GRAVITY_FLIP_STRIDE);
+    this.laserPhase = new Uint8Array(this.capacity);
+    this.laserMeta = new Uint8Array(this.capacity);
+    this.laserData = new Float32Array(this.capacity * SCRUB_LASER_STRIDE);
     this.lavaY = new Float32Array(this.capacity);
     this.lavaStage = new Uint8Array(this.capacity);
     this.aliveCounts = new Uint16Array(this.capacity);
@@ -343,6 +379,37 @@ export class ScrubChunkBuilder {
       this.gravityFlipData[gfBase + 2] = 0;
     }
 
+    const ls = h.laserSweeper;
+    const lsBase = f * SCRUB_LASER_STRIDE;
+    const lsCode = encodeLaserPhaseCode(ls);
+    this.laserPhase[f] = lsCode;
+    if (ls && (lsCode === 2 || lsCode === 3) && ls.beams.length > 0) {
+      const cnt = Math.min(2, ls.beams.length);
+      this.laserMeta[f] = (cnt & 0x3) | ((ls.mode === 'deflect' ? 1 : 0) << 2);
+      this.laserData[lsBase] = ls.phaseProgress;
+      this.laserData[lsBase + 1] = ls.beamHalfWidth;
+      for (let bi = 0; bi < 2; bi++) {
+        const off = lsBase + 2 + bi * 4;
+        const b = ls.beams[bi];
+        if (b && bi < cnt) {
+          this.laserData[off] = b.originX;
+          this.laserData[off + 1] = b.originY;
+          this.laserData[off + 2] = b.endX;
+          this.laserData[off + 3] = b.endY;
+        } else {
+          this.laserData[off] = 0;
+          this.laserData[off + 1] = 0;
+          this.laserData[off + 2] = 0;
+          this.laserData[off + 3] = 0;
+        }
+      }
+    } else {
+      this.laserMeta[f] = 0;
+      for (let k = 0; k < SCRUB_LASER_STRIDE; k++) {
+        this.laserData[lsBase + k] = 0;
+      }
+    }
+
     this.lavaY[f] = h.lavaActive && h.lavaY !== null ? h.lavaY : Number.NaN;
     this.lavaStage[f] = h.lavaStage;
     this.aliveCounts[f] = view.aliveCount;
@@ -404,6 +471,9 @@ export class ScrubChunkBuilder {
       gravityFlipData: exact
         ? this.gravityFlipData
         : this.gravityFlipData.slice(0, n * SCRUB_GRAVITY_FLIP_STRIDE),
+      laserPhase: exact ? this.laserPhase : this.laserPhase.slice(0, n),
+      laserMeta: exact ? this.laserMeta : this.laserMeta.slice(0, n),
+      laserData: exact ? this.laserData : this.laserData.slice(0, n * SCRUB_LASER_STRIDE),
       lavaY: exact ? this.lavaY : this.lavaY.slice(0, n),
       lavaStage: exact ? this.lavaStage : this.lavaStage.slice(0, n),
       aliveCounts: exact ? this.aliveCounts : this.aliveCounts.slice(0, n),
@@ -425,6 +495,9 @@ export class ScrubChunkBuilder {
     this.blackHoleMode = new Uint8Array(this.capacity);
     this.gravityFlipPhase = new Uint8Array(this.capacity);
     this.gravityFlipData = new Float32Array(this.capacity * SCRUB_GRAVITY_FLIP_STRIDE);
+    this.laserPhase = new Uint8Array(this.capacity);
+    this.laserMeta = new Uint8Array(this.capacity);
+    this.laserData = new Float32Array(this.capacity * SCRUB_LASER_STRIDE);
     this.lavaY = new Float32Array(this.capacity);
     this.lavaStage = new Uint8Array(this.capacity);
     this.aliveCounts = new Uint16Array(this.capacity);
@@ -521,6 +594,9 @@ export class ScrubCache {
       chunk.blackHoleMode.byteLength +
       chunk.gravityFlipPhase.byteLength +
       chunk.gravityFlipData.byteLength +
+      chunk.laserPhase.byteLength +
+      chunk.laserMeta.byteLength +
+      chunk.laserData.byteLength +
       chunk.lavaY.byteLength +
       chunk.lavaStage.byteLength +
       chunk.aliveCounts.byteLength +
@@ -633,9 +709,11 @@ export class ScrubCache {
         suddenDeathGate: null,
         blackHole: null,
         gravityFlip: null,
+        laserSweeper: null,
       },
       blackHole: null,
       gravityFlip: null,
+      laserSweeper: null,
       winner: null,
       timelineEvents,
       getRanking: () => ranking,
@@ -973,6 +1051,85 @@ export class ScrubCache {
       }
     }
 
+    // Laser Sweeper state: interpolate smoothly within matching active phase & beamCount,
+    // recomputing beam.angle from materialized endpoints (Guardrail #4); snap cleanly across transitions.
+    const lsCode0 = c0.chunk.laserPhase[c0.localIdx] ?? 0;
+    const lsCode1 = c1.chunk.laserPhase[c1.localIdx] ?? 0;
+    const lsMeta0 = c0.chunk.laserMeta[c0.localIdx] ?? 0;
+    const lsMeta1 = c1.chunk.laserMeta[c1.localIdx] ?? 0;
+    const lsCnt0 = lsMeta0 & 0x3;
+    const lsCnt1 = lsMeta1 & 0x3;
+    let laserSweeper: LaserSweeperViewState | null = null;
+    if ((lsCode0 === 2 || lsCode0 === 3) && lsCode0 === lsCode1 && lsCnt0 > 0 && lsCnt0 === lsCnt1) {
+      const phase = decodeLaserPhaseCode(lsCode0);
+      if (phase !== null) {
+        const ld0 = c0.chunk.laserData;
+        const ld1 = c1.chunk.laserData;
+        const b0 = c0.localIdx * SCRUB_LASER_STRIDE;
+        const b1 = c1.localIdx * SCRUB_LASER_STRIDE;
+        const lerpLs = (k: number): number => {
+          const a = ld0[b0 + k] ?? 0;
+          const b = ld1[b1 + k] ?? a;
+          return idx0 === idx1 ? a : a + (b - a) * u;
+        };
+        const beams: LaserBeamState[] = [];
+        for (let bi = 0; bi < lsCnt0; bi++) {
+          const k = 2 + bi * 4;
+          const ox = lerpLs(k);
+          const oy = lerpLs(k + 1);
+          const ex = lerpLs(k + 2);
+          const ey = lerpLs(k + 3);
+          beams.push({
+            originX: ox,
+            originY: oy,
+            endX: ex,
+            endY: ey,
+            angle: Math.atan2(ey - oy, ex - ox),
+          });
+        }
+        laserSweeper = {
+          active: true,
+          phase,
+          phaseProgress: clamp(lerpLs(0), 0, 1),
+          mode: decodeLaserModeBit(useRightDiscrete ? lsMeta1 : lsMeta0),
+          beamHalfWidth: Math.max(0.02, lerpLs(1)),
+          beams,
+        };
+      }
+    } else {
+      const discCode = discrete.chunk.laserPhase[discrete.localIdx] ?? 0;
+      const discMeta = discrete.chunk.laserMeta[discrete.localIdx] ?? 0;
+      const discCnt = discMeta & 0x3;
+      const phase = decodeLaserPhaseCode(discCode);
+      if (phase !== null && discCnt > 0) {
+        const ld = discrete.chunk.laserData;
+        const lb = discrete.localIdx * SCRUB_LASER_STRIDE;
+        const beams: LaserBeamState[] = [];
+        for (let bi = 0; bi < discCnt; bi++) {
+          const k = lb + 2 + bi * 4;
+          const ox = ld[k] ?? 0;
+          const oy = ld[k + 1] ?? 0;
+          const ex = ld[k + 2] ?? 0;
+          const ey = ld[k + 3] ?? 0;
+          beams.push({
+            originX: ox,
+            originY: oy,
+            endX: ex,
+            endY: ey,
+            angle: Math.atan2(ey - oy, ex - ox),
+          });
+        }
+        laserSweeper = {
+          active: true,
+          phase,
+          phaseProgress: clamp(ld[lb] ?? 0, 0, 1),
+          mode: decodeLaserModeBit(discMeta),
+          beamHalfWidth: Math.max(0.02, ld[lb + 1] ?? 0.15),
+          beams,
+        };
+      }
+    }
+
     const bannerIdx = discrete.chunk.bannerIndices[discrete.localIdx] ?? -1;
     const bannerText =
       bannerIdx >= 0 ? (discrete.chunk.bannerTable[bannerIdx] ?? null) : null;
@@ -1037,9 +1194,11 @@ export class ScrubCache {
       suddenDeathGate,
       blackHole,
       gravityFlip,
+      laserSweeper,
     };
     view.blackHole = blackHole;
     view.gravityFlip = gravityFlip;
+    view.laserSweeper = laserSweeper;
     view.winner = winner;
 
     return view;

@@ -20,6 +20,7 @@ import type {
   EntityRecord,
   GravityFlipViewState,
   HazardRenderState,
+  LaserSweeperViewState,
   PistonObstacle,
   RapierWorld,
   RuleConfigEntry,
@@ -63,6 +64,7 @@ const EMPTY_HAZARDS: HazardRenderState = {
   suddenDeathGate: null,
   blackHole: null,
   gravityFlip: null,
+  laserSweeper: null,
 };
 
 /**
@@ -152,6 +154,9 @@ export class SimulationEngine implements SimulationView {
   }
   get gravityFlip(): GravityFlipViewState | null {
     return this.hazards.gravityFlip;
+  }
+  get laserSweeper(): LaserSweeperViewState | null {
+    return this.hazards.laserSweeper;
   }
   /** Active Rapier world vertical gravity (differs from `config.gravity` during Gravity Flip). */
   get activeWorldGravityY(): number {
@@ -537,12 +542,14 @@ export class SimulationEngine implements SimulationView {
   }
 
   private buildRuleContext(world: RapierWorld, arena: Arena): RuleContext {
+    const h = this.hazards;
     return {
       world,
       rapier: RAPIER,
       arena,
       entities: this.entityManager,
       baseGravity: this.cfg.gravity,
+      activeLavaY: h.lavaActive ? h.lavaY : null,
       simTime: this.simTime,
       tick: this.tickCount,
       dt: FIXED_DT,

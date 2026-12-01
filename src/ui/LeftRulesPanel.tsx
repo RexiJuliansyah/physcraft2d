@@ -14,7 +14,9 @@ import {
   RULE_CATALOG,
   decodeBlackHoleParams,
   decodeGravityFlipParams,
+  decodeLaserSweeperParams,
   encodeBlackHoleMode,
+  encodeLaserSweeperMode,
   type RuleMetadata,
 } from '../engine/constants';
 import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
@@ -40,6 +42,12 @@ function formatRuleSummary(entry: RuleConfigEntry): string {
     case 'gravityFlip': {
       const gf = decodeGravityFlipParams(entry.params);
       return `@${Math.round(gf.onsetTime)}s • every ${Math.round(gf.intervalSec)}s • ${gf.flipDurationSec.toFixed(1)}s • ${gf.flipStrength.toFixed(1)}x`;
+    }
+    case 'laserSweeper': {
+      const ls = decodeLaserSweeperParams(entry.params);
+      const modeLabel = ls.mode === 'deflect' ? 'Deflect' : 'Eliminate';
+      const emitLabel = ls.dualEmitter ? 'Dual' : 'Single';
+      return `${modeLabel} • @${Math.round(ls.onsetTime)}s • ${Math.round(ls.intervalSec)}s • ${emitLabel}`;
     }
   }
 }
@@ -242,6 +250,101 @@ function RuleRow({
                     />
                   );
                 });
+            })()
+          ) : entry.id === 'laserSweeper' ? (
+            (() => {
+              const ls = decodeLaserSweeperParams(entry.params);
+              const maxSweep = Math.min(8, Math.max(1.5, ls.intervalSec - ls.chargeSec - 1.0));
+              const sliderParams = meta.params.filter(
+                (p) => p.key !== 'mode' && p.key !== 'dualEmitter',
+              );
+              return (
+                <>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Mode</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Laser Sweeper Mode"
+                      className="grid grid-cols-2 gap-1 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={ls.mode === 'eliminate'}
+                        onClick={() => {
+                          onUpdateParam('mode', encodeLaserSweeperMode('eliminate'));
+                        }}
+                        className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                          ls.mode === 'eliminate'
+                            ? 'bg-red-500/25 text-red-200 ring-1 ring-red-400/60'
+                            : 'text-text-secondary hover:text-slate-200'
+                        }`}
+                      >
+                        Eliminate
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={ls.mode === 'deflect'}
+                        onClick={() => {
+                          onUpdateParam('mode', encodeLaserSweeperMode('deflect'));
+                        }}
+                        className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                          ls.mode === 'deflect'
+                            ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/60'
+                            : 'text-text-secondary hover:text-slate-200'
+                        }`}
+                      >
+                        Deflect
+                      </button>
+                    </div>
+                  </div>
+
+                  {sliderParams.map((p) => {
+                    const val =
+                      p.key === 'sweepDurationSec'
+                        ? ls.sweepDurationSec
+                        : (entry.params[p.key] ?? p.defaultValue);
+                    const sliderMax = p.key === 'sweepDurationSec' ? maxSweep : p.max;
+                    const formatted =
+                      p.step < 1
+                        ? `${val.toFixed(1)}${p.unit}`
+                        : `${Math.round(val)}${p.unit}`;
+                    return (
+                      <SliderControl
+                        key={p.key}
+                        label={p.label}
+                        value={val}
+                        min={p.min}
+                        max={sliderMax}
+                        step={p.step}
+                        displayValue={formatted}
+                        onChange={(next) => {
+                          onUpdateParam(p.key, next);
+                        }}
+                        live={!p.structural}
+                      />
+                    );
+                  })}
+
+                  <ToggleRow
+                    label="Dual Emitter"
+                    checked={ls.dualEmitter}
+                    onChange={(next) => {
+                      onUpdateParam('dualEmitter', next ? 1 : 0);
+                    }}
+                    title="Fires opposing counter-sweeping plasma beams from both sides"
+                  />
+                </>
+              );
             })()
           ) : (
             meta.params.map((p) => {

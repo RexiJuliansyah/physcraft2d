@@ -1,4 +1,4 @@
-import type { GravityFlipPhase } from './types';
+import type { GravityFlipPhase, LaserSweeperPhase } from './types';
 
 /**
  * Strongly-typed synchronous pub/sub for discrete simulation occurrences.
@@ -32,6 +32,18 @@ export interface SimEventMap {
     y: number;
     dirX: number;
     dirY: number;
+  };
+  laserPhaseChanged: {
+    phase: LaserSweeperPhase;
+    prevPhase: LaserSweeperPhase;
+  };
+  laserDeflect: {
+    entityId: number;
+    x: number;
+    y: number;
+    nx: number;
+    ny: number;
+    colorHex: number;
   };
   stageChanged: { stage: number; label: string; triggerSlowMo: boolean };
   winnerFound: { entityId: number; name: string; colorHex: number; simTime: number; seed: number };

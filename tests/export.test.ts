@@ -415,4 +415,32 @@ describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed 
     expect(framesClosed).toBe(framesCreated);
     expect(encoderClosed).toBe(true);
   });
+
+  it('records Laser Sweeper phase, vaporization & deflection cues with cooldowns and 4-voice cap', () => {
+    const rec = new AudioCueRecorder();
+
+    // Phase transitions: charging -> laserCharge, firing -> laserFire, idle -> ignored
+    expect(rec.recordLaserPhase(1.0, 'charging', 'idle')).toBe(true);
+    expect(rec.recordLaserPhase(1.05, 'firing', 'charging')).toBe(false); // 100ms cooldown
+    expect(rec.recordLaserPhase(1.15, 'firing', 'charging')).toBe(true);
+    expect(rec.recordLaserPhase(1.5, 'idle', 'firing')).toBe(false);
+
+    // Vaporization cooldown (45ms) & max-4 voice concurrency (duration 130ms)
+    expect(rec.recordElimination(2.0, 'laser')).toBe(true);
+    expect(rec.recordElimination(2.02, 'laser')).toBe(false); // < 45ms
+    expect(rec.recordElimination(2.05, 'laser')).toBe(true);
+    expect(rec.recordElimination(2.1, 'laser')).toBe(true);
+    expect(rec.recordElimination(2.15, 'laser')).toBe(true); // voice 1 expired at 2.13 -> allowed
+
+    // Deflect cooldown (40ms)
+    expect(rec.recordLaserDeflect(3.0)).toBe(true);
+    expect(rec.recordLaserDeflect(3.02)).toBe(false);
+    expect(rec.recordLaserDeflect(3.05)).toBe(true);
+
+    const types = rec.cues.map((c) => c.cue.type);
+    expect(types).toContain('laserCharge');
+    expect(types).toContain('laserFire');
+    expect(types).toContain('laserElimination');
+    expect(types).toContain('laserDeflect');
+  });
 });

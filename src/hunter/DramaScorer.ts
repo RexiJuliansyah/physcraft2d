@@ -2,7 +2,13 @@
  * Headless Batch Seed Hunter — Drama Scoring & Deterministic Single-Seed Runner.
  * Pure ES2022 (Layer 1–2 CORE): zero DOM, Worker, PixiJS, React, Math.random, or Date.now.
  */
-import { FIXED_DT, clamp, decodeBlackHoleMode, sanitizeConfig } from '../engine/constants';
+import {
+  FIXED_DT,
+  clamp,
+  decodeBlackHoleMode,
+  decodeLaserSweeperMode,
+  sanitizeConfig,
+} from '../engine/constants';
 import { PRNG } from '../engine/PRNG';
 import { SimulationEngine } from '../engine/SimulationEngine';
 import type { SimConfig } from '../engine/types';
@@ -108,8 +114,9 @@ const LEAD_CHANGE_DWELL_SAMPLES = 3; // 0.30s sustained lead before counting swa
 const COMEBACK_WARMUP_SEC = 5.0;
 
 /**
- * Returns true if at least one elimination rule (`rising-lava`, `sudden-death-gate`, or `blackHole`
- * in `eventHorizon` mode) is enabled OR the selected preset is self-eliminating (`hydraulic-crusher`).
+ * Returns true if at least one elimination rule (`rising-lava`, `sudden-death-gate`, `blackHole`
+ * in `eventHorizon` mode, or `laserSweeper` in `eliminate` mode) is enabled OR the selected preset
+ * is self-eliminating (`hydraulic-crusher`).
  */
 export function hasEliminationRuleEnabled(cfg: SimConfig): boolean {
   if (cfg.presetId === 'hydraulic-crusher') return true;
@@ -118,7 +125,8 @@ export function hasEliminationRuleEnabled(cfg: SimConfig): boolean {
       r.enabled &&
       (r.id === 'rising-lava' ||
         r.id === 'sudden-death-gate' ||
-        (r.id === 'blackHole' && decodeBlackHoleMode(r.params['mode']) === 'eventHorizon')),
+        (r.id === 'blackHole' && decodeBlackHoleMode(r.params['mode']) === 'eventHorizon') ||
+        (r.id === 'laserSweeper' && decodeLaserSweeperMode(r.params['mode']) === 'eliminate')),
   );
 }
 

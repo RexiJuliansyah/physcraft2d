@@ -11,6 +11,10 @@ export type AudioCue =
   | { readonly type: 'pistonSlam' }
   | { readonly type: 'orbCrushed' }
   | { readonly type: 'boostPadHit' }
+  | { readonly type: 'laserCharge' }
+  | { readonly type: 'laserFire' }
+  | { readonly type: 'laserElimination' }
+  | { readonly type: 'laserDeflect' }
   | { readonly type: 'stageChanged'; readonly stage: number }
   | { readonly type: 'winnerFound' };
 
@@ -457,6 +461,155 @@ export function synthesizeCue(
         src.stop(startTime + 0.14);
       }
 
+      return osc;
+    }
+
+    case 'laserCharge': {
+      if (popLevel <= 0.001) return null;
+      // Rising sci-fi capacitor charge whine (260 Hz -> 1240 Hz)
+      const osc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(260, startTime);
+      osc.frequency.exponentialRampToValueAtTime(1240, startTime + 0.38);
+
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(4.2, startTime);
+      bp.frequency.setValueAtTime(420, startTime);
+      bp.frequency.exponentialRampToValueAtTime(2400, startTime + 0.38);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.14, startTime + 0.06);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.2, startTime + 0.34);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.42);
+
+      osc.connect(bp);
+      bp.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.43);
+      return osc;
+    }
+
+    case 'laserFire': {
+      const rumbleLevel = Math.max(0, Math.min(1, volumes.lowRumble / 100));
+      const level = Math.max(popLevel, rumbleLevel * 0.85);
+      if (level <= 0.001) return null;
+
+      // Searing plasma beam ignition transient + resonant beam buzz
+      const osc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(195, startTime);
+      osc.frequency.exponentialRampToValueAtTime(92, startTime + 0.24);
+
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(3.6, startTime);
+      bp.frequency.setValueAtTime(1650, startTime);
+      bp.frequency.exponentialRampToValueAtTime(560, startTime + 0.24);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(level * 0.24, startTime + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.26);
+
+      osc.connect(bp);
+      bp.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.27);
+
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'bandpass';
+        hp.Q.setValueAtTime(2.0, startTime);
+        hp.frequency.setValueAtTime(2200, startTime);
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(level * 0.16, startTime + 0.006);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.18);
+        src.connect(hp);
+        hp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.19);
+      }
+      return osc;
+    }
+
+    case 'laserElimination': {
+      if (popLevel <= 0.001) return null;
+      // Sharp plasma vaporization zap (1150 Hz -> 185 Hz)
+      const osc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(1150, startTime);
+      osc.frequency.exponentialRampToValueAtTime(185, startTime + 0.11);
+
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(3.2, startTime);
+      bp.frequency.setValueAtTime(2400, startTime);
+      bp.frequency.exponentialRampToValueAtTime(520, startTime + 0.11);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.21, startTime + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.125);
+
+      osc.connect(bp);
+      bp.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.13);
+
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'bandpass';
+        hp.Q.setValueAtTime(2.2, startTime);
+        hp.frequency.setValueAtTime(2800, startTime);
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(popLevel * 0.15, startTime + 0.004);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.095);
+        src.connect(hp);
+        hp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.105);
+      }
+      return osc;
+    }
+
+    case 'laserDeflect': {
+      if (popLevel <= 0.001) return null;
+      // Crisp high-energy laser ricochet ping
+      const osc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(620, startTime);
+      osc.frequency.exponentialRampToValueAtTime(1480, startTime + 0.045);
+      osc.frequency.exponentialRampToValueAtTime(420, startTime + 0.105);
+
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(4.0, startTime);
+      bp.frequency.setValueAtTime(1400, startTime);
+      bp.frequency.exponentialRampToValueAtTime(760, startTime + 0.11);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.2, startTime + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.115);
+
+      osc.connect(bp);
+      bp.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.12);
       return osc;
     }
 

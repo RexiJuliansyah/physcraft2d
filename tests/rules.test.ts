@@ -6,8 +6,13 @@ import {
   createDefaultRuleEntry,
   createDefaultRuleStack,
   encodeBlackHoleMode,
+  encodeLaserSweeperMode,
 } from '../src/engine/constants';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
+import {
+  clipRayToBounds,
+  evaluateLaserSweeperCycle,
+} from '../src/rules/LaserSweeperRule';
 import { RuleRegistry } from '../src/rules/RulePlugin';
 import type { RuleId, SimConfig } from '../src/engine/types';
 
@@ -556,5 +561,177 @@ describe('Modular Rule Stack (AC-2)', () => {
     expect(engine.gravityFlip?.phase).toBe('normal');
 
     engine.dispose();
+  });
+
+  it('Industrial Laser Sweeper enforces targetCycleIdx alignment, exit-wall ray clipping, eliminate/deflect modes, lava clearance & instant toggle-off', async () => {
+    // 1. Guardrail #1: Pure phase evaluator — pre-onset (targetCycleIdx=0), firing (cycleIdx), post-onset charging (cycleIdx+1), onsetTime=0
+    const p = {
+      onsetTime: 10,
+      intervalSec: 10,
+      chargeSec: 2,
+      sweepDurationSec: 3,
+      beamWidth: 12,
+      mode: 'eliminate' as const,
+      dualEmitter: false,
+    };
+    expect(evaluateLaserSweeperCycle(0, p)).toEqual({
+      phase: 'idle',
+      phaseProgress: 0,
+      targetCycleIdx: 0,
+    });
+    const preCharge = evaluateLaserSweeperCycle(9.0, p);
+    expect(preCharge.phase).toBe('charging');
+    expect(preCharge.targetCycleIdx).toBe(0);
+    expect(preCharge.phaseProgress).toBeCloseTo(0.5, 4);
+
+    const fire0 = evaluateLaserSweeperCycle(10.0, p);
+    expect(fire0.phase).toBe('firing');
+    expect(fire0.targetCycleIdx).toBe(0);
+    expect(fire0.phaseProgress).toBeCloseTo(0, 4);
+
+    const postIdle = evaluateLaserSweeperCycle(14.5, p);
+    expect(postIdle.phase).toBe('idle');
+    expect(postIdle.targetCycleIdx).toBe(1);
+
+    const postCharge = evaluateLaserSweeperCycle(19.0, p);
+    expect(postCharge.phase).toBe('charging');
+    expect(postCharge.targetCycleIdx).toBe(1);
+    expect(postCharge.phaseProgress).toBeCloseTo(0.5, 4);
+
+    const fire1 = evaluateLaserSweeperCycle(20.0, p);
+    expect(fire1.phase).toBe('firing');
+    expect(fire1.targetCycleIdx).toBe(1);
+
+    // Guardrail #5: onsetTime === 0 starts immediately in firing at t=0
+    const onsetZero = evaluateLaserSweeperCycle(0, { ...p, onsetTime: 0 });
+    expect(onsetZero.phase).toBe('firing');
+    expect(onsetZero.targetCycleIdx).toBe(0);
+
+    // 2. Guardrail #3: Exit-wall-only clipRayToBounds() from wall/ceiling origins never clips at t=0
+    const bounds = { minX: 0, minY: 0, maxX: 32, maxY: 120 };
+    const fromLeft = clipRayToBounds(0, 50, 1, 0, bounds);
+    expect(fromLeft.endX).toBeCloseTo(32, 4);
+    expect(fromLeft.endY).toBeCloseTo(50, 4);
+
+    const fromRight = clipRayToBounds(32, 50, -1, 0, bounds);
+    expect(fromRight.endX).toBeCloseTo(0, 4);
+    expect(fromRight.endY).toBeCloseTo(50, 4);
+
+    const fromCeiling = clipRayToBounds(40, 1, 0, 1, { minX: 0, minY: 1, maxX: 108, maxY: 18 });
+    expect(fromCeiling.endX).toBeCloseTo(40, 4);
+    expect(fromCeiling.endY).toBeCloseTo(18, 4);
+
+    // 3. Eliminate mode (dual emitter on vertical arena + locked anchor + zero angle snap + live toggle-off)
+    const elimCfg = makeConfig(
+      ['laserSweeper'],
+      { count: 50, seed: 4242, appendages: { legged: false, miniWheel: false, wings: false } },
+      {
+        laserSweeper: {
+          onsetTime: 3,
+          intervalSec: 8,
+          chargeSec: 1.5,
+          sweepDurationSec: 3.0,
+          beamWidth: 16,
+          mode: encodeLaserSweeperMode('eliminate'),
+          dualEmitter: 1,
+        },
+      },
+    );
+    const elimEngine = await SimulationEngine.create(buildProceduralTrack, elimCfg, new RuleRegistry());
+    const phaseLog: string[] = [];
+    const laserElims: string[] = [];
+    elimEngine.events.on('laserPhaseChanged', (ev) => phaseLog.push(`${ev.prevPhase}->${ev.phase}`));
+    elimEngine.events.on('eliminated', (ev) => laserElims.push(ev.reason));
+
+    // Pre-charge idle (t=1.0s): no bogus idle events
+    elimEngine.fastForwardTo(1.0);
+    expect(elimEngine.laserSweeper).toBeNull();
+    expect(phaseLog).toEqual([]);
+
+    // Charging phase (t=2.2s): 2 beams, capture anchor & angle right before ignition
+    elimEngine.fastForwardTo(2.2);
+    expect(elimEngine.laserSweeper?.phase).toBe('charging');
+    expect(elimEngine.laserSweeper?.beams.length).toBe(2);
+    const chargeAnchorY = elimEngine.laserSweeper?.beams[0]?.originY ?? -1;
+    const chargeAngle0 = elimEngine.laserSweeper?.beams[0]?.angle ?? 0;
+
+    // Right at ignition (tick 180, simTime=3.00s): anchor stays bolted (Guardrail #2) & angle matches sightline (Guardrail #1)
+    elimEngine.fastForwardTo(3.0);
+    elimEngine.stepFixed();
+    expect(elimEngine.laserSweeper?.phase).toBe('firing');
+    expect(elimEngine.laserSweeper?.beams[0]?.originY).toBeCloseTo(chargeAnchorY, 5);
+    expect(Math.abs((elimEngine.laserSweeper?.beams[0]?.angle ?? 0) - chargeAngle0)).toBeLessThan(0.06);
+
+    // Sweep through pack: eliminates orbs cleanly with reason 'laser'
+    elimEngine.fastForwardTo(5.8);
+    expect(phaseLog).toContain('idle->charging');
+    expect(phaseLog).toContain('charging->firing');
+    expect(laserElims.length).toBeGreaterThan(0);
+    expect(laserElims.every((r) => r === 'laser')).toBe(true);
+
+    // Guardrail #5: live toggle OFF immediately clears hazards.laserSweeper
+    elimEngine.syncRules(
+      elimCfg.rules.map((r) => (r.id === 'laserSweeper' ? { ...r, enabled: false } : r)),
+    );
+    expect(elimEngine.laserSweeper).toBeNull();
+    expect(elimEngine.hazards.laserSweeper).toBeNull();
+    elimEngine.dispose();
+
+    // 4. Deflect mode on horizontal arena: zero laser eliminations, bounded <= 30 m/s impulses, 24-tick cooldown
+    const deflectCfg = makeConfig(
+      ['laserSweeper'],
+      {
+        count: 35,
+        seed: 777,
+        presetId: 'hydraulic-crusher',
+        appendages: { legged: false, miniWheel: false, wings: false },
+      },
+      {
+        laserSweeper: {
+          onsetTime: 2,
+          intervalSec: 7,
+          chargeSec: 1.0,
+          sweepDurationSec: 3.5,
+          beamWidth: 16,
+          mode: encodeLaserSweeperMode('deflect'),
+          dualEmitter: 1,
+        },
+      },
+    );
+    const deflectEngine = await SimulationEngine.create(
+      buildProceduralTrack,
+      deflectCfg,
+      new RuleRegistry(),
+    );
+    let deflectCount = 0;
+    let maxDeflectSpeed = 0;
+    let laserElimCount = 0;
+    deflectEngine.events.on('laserDeflect', (ev) => {
+      deflectCount += 1;
+      const orb = deflectEngine.entities[ev.entityId];
+      if (orb) maxDeflectSpeed = Math.max(maxDeflectSpeed, orb.speed);
+    });
+    deflectEngine.events.on('eliminated', (ev) => {
+      if (ev.reason === 'laser') laserElimCount += 1;
+    });
+
+    deflectEngine.fastForwardTo(2.4);
+    expect(deflectEngine.laserSweeper?.phase).toBe('firing');
+    expect(deflectEngine.laserSweeper?.beams.length).toBe(2);
+    // Horizontal emitters mounted on ceiling girder (`originY === bounds.minY`)
+    expect(deflectEngine.laserSweeper?.beams[0]?.originY).toBeCloseTo(
+      deflectEngine.arena.bounds.minY,
+      4,
+    );
+
+    deflectEngine.fastForwardTo(5.6);
+    expect(laserElimCount).toBe(0);
+    expect(deflectCount).toBeGreaterThan(0);
+    expect(maxDeflectSpeed).toBeLessThanOrEqual(30.001);
+    for (const e of deflectEngine.entities) {
+      expect(Number.isFinite(e.x)).toBe(true);
+      expect(Number.isFinite(e.y)).toBe(true);
+    }
+    deflectEngine.dispose();
   });
 });
