@@ -605,6 +605,7 @@ export class ScrubCache {
       statics: arena.statics,
       kinematics,
       pistons,
+      boostPads: arena.boostPads,
       preStep: () => {
         // Read-only visual preview arena
       },
@@ -618,6 +619,7 @@ export class ScrubCache {
       entities,
       arena: clonedArena,
       pistons,
+      boostPads: arena.boostPads,
       tick: 0,
       simTime: 0,
       seed: this.seed,

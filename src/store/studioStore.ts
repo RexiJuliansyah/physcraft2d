@@ -48,6 +48,27 @@ export type FxKey = Exclude<keyof VisualFxConfig, 'visualTheme'>;
 export type AudioKey = keyof AudioConfig;
 
 const PERF_BUFFER_SIZE = 60;
+const STORAGE_KEY_AUDIO_ENABLED = 'physcraft.audioEnabled';
+
+function loadAudioEnabledPref(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return true;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_AUDIO_ENABLED);
+    if (raw === 'false' || raw === '0') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function saveAudioEnabledPref(enabled: boolean): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY_AUDIO_ENABLED, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
 
 function cloneRules(rules: RuleStackConfig): RuleStackConfig {
   return rules.map((r) => ({ id: r.id, enabled: r.enabled, params: { ...r.params } }));
@@ -130,6 +151,8 @@ export interface StudioState {
   bgImage: BgImageConfig;
   bgImageName: string | null;
   audio: AudioConfig;
+  /** Live studio monitor audio toggle (persisted in localStorage, strictly outside SimConfig & MP4 export). */
+  audioEnabled: boolean;
   branding: BrandingConfig;
   autoSaveLocal: boolean;
   statusToast: StatusToast | null;
@@ -215,6 +238,8 @@ export interface StudioState {
   setTimelinePrebakeState: (bufferedSec: number, actualDurationSec: number | null) => void;
   setScrubState: (isScrubbing: boolean, scrubTimeSec: number | null) => void;
   setIsSeeking: (isSeeking: boolean) => void;
+  setAudioEnabled: (enabled: boolean) => void;
+  toggleAudioEnabled: () => void;
 
   // ---- Export / Import & Controller Bridge Actions ----
   getExportBundle: () => StudioExportBundle;
@@ -257,6 +282,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   bgImage: sanitizeBgImageConfig(bootBundle.bgImage),
   bgImageName: null,
   audio: { ...bootBundle.audio },
+  audioEnabled: loadAudioEnabledPref(),
   branding: sanitizeBrandingConfig(bootBundle.branding),
   autoSaveLocal: stored.autoSave,
   statusToast: null,
@@ -635,6 +661,17 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setIsSeeking: (isSeeking) => {
     set({ isSeeking });
+  },
+
+  setAudioEnabled: (audioEnabled) => {
+    saveAudioEnabledPref(audioEnabled);
+    set({ audioEnabled });
+  },
+
+  toggleAudioEnabled: () => {
+    const next = !get().audioEnabled;
+    saveAudioEnabledPref(next);
+    set({ audioEnabled: next });
   },
 
   getExportBundle: () => {

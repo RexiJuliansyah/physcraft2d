@@ -613,4 +613,46 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
       engine.dispose();
     }
   });
+
+  it('forwards Gravity Chamber boostPads cleanly onto materialized SimulationView with zero extra RAM', async () => {
+    const cfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 25,
+      presetId: 'gravity-chamber',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) => ({ ...r, enabled: false })),
+    };
+    const engine = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    try {
+      expect(engine.boostPads.length).toBeGreaterThanOrEqual(6);
+      const entityMeta = extractEntityMeta(engine.entities);
+      const baseEvents = engine.cloneTimelineEvents();
+      const cache = new ScrubCache({
+        seed: engine.seed,
+        entityCount: engine.entities.length,
+        kinematicCount: engine.arena.kinematics.length,
+        pistonCount: engine.pistons.length,
+        survivalRanking: false,
+      });
+      const builder = new ScrubChunkBuilder(
+        engine.entities.length,
+        engine.arena.kinematics.length,
+        12,
+        engine.pistons.length,
+      );
+      builder.captureFrame(engine);
+      engine.stepFixedBatch(SCRUB_SAMPLE_STRIDE_TICKS);
+      builder.captureFrame(engine);
+      const chunk = builder.flush();
+      if (chunk) cache.appendChunk(chunk);
+
+      const scratch = cache.createScratch(engine.arena, entityMeta, baseEvents);
+      const view = cache.materializeSimulationView(0.1, scratch);
+      expect(view?.boostPads).toBe(engine.arena.boostPads);
+      expect(view?.arena.boostPads.length).toBe(engine.boostPads.length);
+    } finally {
+      engine.dispose();
+    }
+  });
 });

@@ -9,6 +9,7 @@ import {
 } from './synthGraph';
 
 const MAX_CONCURRENT_COLLISION_VOICES = 12;
+const MAX_CONCURRENT_BOOST_VOICES = 4;
 const PITCH_BAND_COOLDOWN_MS = 25;
 const MIN_COLLISION_IMPULSE = 1.6;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_MS = 45;
@@ -16,6 +17,7 @@ const BLACK_HOLE_ELIM_COOLDOWN_MS = 60;
 const GRAVITY_FLIP_CUE_COOLDOWN_MS = 100;
 const PISTON_SLAM_COOLDOWN_MS = 90;
 const ORB_CRUSHED_COOLDOWN_MS = 40;
+const BOOST_PAD_COOLDOWN_MS = 35;
 
 /**
  * Live Web Audio API procedural sound engine.
@@ -35,7 +37,9 @@ export class ProceduralAudioEngine {
   private rumbleGain: GainNode | null = null;
 
   private config: AudioConfig = { ...DEFAULT_AUDIO_CONFIG };
+  private enabled = true;
   private activeCollisionVoices = 0;
+  private activeBoostVoices = 0;
   private readonly bandLastPlayedMs = new Float64Array(8);
   private lastElimSoundMs = 0;
   private lastBlackHoleSlingshotMs = 0;
@@ -43,6 +47,7 @@ export class ProceduralAudioEngine {
   private lastGravityFlipCueMs = 0;
   private lastPistonSlamMs = 0;
   private lastOrbCrushedMs = 0;
+  private lastBoostPadMs = 0;
   private disposed = false;
 
   private readonly onVisibilityChange = (): void => {
@@ -69,7 +74,7 @@ export class ProceduralAudioEngine {
       try {
         const ctx = new AudioCtx();
         this.ctx = ctx;
-        this.chain = createMasterAudioChain(ctx, this.config.masterVolume);
+        this.chain = createMasterAudioChain(ctx, this.enabled ? this.config.masterVolume : 0);
         this.noiseBuffer = createBrownNoiseBuffer(ctx, 2.0);
         this.initRumbleBus(ctx, this.chain.input, this.noiseBuffer);
       } catch {
@@ -77,19 +82,43 @@ export class ProceduralAudioEngine {
       }
     }
 
-    if (this.ctx.state === 'suspended') {
+    if (this.enabled && this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {
         // Ignore browser gesture rejections cleanly
       });
     }
   }
 
-  setConfig(next: AudioConfig): void {
-    this.config = { ...next };
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  /**
+   * Studio live monitor mute/unmute toggle (never affects offline WebCodecs MP4 export audio).
+   * When muted, silences master gain + continuous rumble immediately and allocates zero audio nodes.
+   */
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    if (!enabled) {
+      this.rampRumbleTo(0);
+      if (this.ctx && this.chain) {
+        this.chain.masterGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.01);
+      }
+      return;
+    }
+    this.unlock();
     if (this.ctx && this.chain) {
       const target = Math.max(0, Math.min(1, this.config.masterVolume / 100));
       this.chain.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.02);
-      if (this.config.lowRumble <= 0 || this.config.masterVolume <= 0) {
+    }
+  }
+
+  setConfig(next: AudioConfig): void {
+    this.config = { ...next };
+    if (this.ctx && this.chain) {
+      const target = this.enabled ? Math.max(0, Math.min(1, this.config.masterVolume / 100)) : 0;
+      this.chain.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.02);
+      if (!this.enabled || this.config.lowRumble <= 0 || this.config.masterVolume <= 0) {
         this.rampRumbleTo(0);
       }
     }
@@ -98,6 +127,7 @@ export class ProceduralAudioEngine {
   playCollision(impulse: number, radiusM: number): void {
     if (
       this.disposed ||
+      !this.enabled ||
       !this.ctx ||
       !this.chain ||
       this.ctx.state !== 'running' ||
@@ -135,6 +165,7 @@ export class ProceduralAudioEngine {
   playElimination(reason: string): void {
     if (
       this.disposed ||
+      !this.enabled ||
       !this.ctx ||
       !this.chain ||
       this.ctx.state !== 'running' ||
@@ -189,6 +220,7 @@ export class ProceduralAudioEngine {
   playBlackHoleSlingshot(): void {
     if (
       this.disposed ||
+      !this.enabled ||
       !this.ctx ||
       !this.chain ||
       this.ctx.state !== 'running' ||
@@ -213,6 +245,7 @@ export class ProceduralAudioEngine {
   playGravityFlipPhase(phase: GravityFlipPhase, prevPhase: GravityFlipPhase): void {
     if (
       this.disposed ||
+      !this.enabled ||
       !this.ctx ||
       !this.chain ||
       this.ctx.state !== 'running' ||
@@ -246,6 +279,7 @@ export class ProceduralAudioEngine {
   playPistonSlam(): void {
     if (
       this.disposed ||
+      !this.enabled ||
       !this.ctx ||
       !this.chain ||
       this.ctx.state !== 'running' ||
@@ -267,9 +301,44 @@ export class ProceduralAudioEngine {
     );
   }
 
+  /** Guardrail #3: 35ms cooldown + 4-voice concurrency cap cleanly decremented in `onended`. */
+  playBoostPadHit(): void {
+    if (
+      this.disposed ||
+      !this.enabled ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      this.config.collisionPop <= 0
+    ) {
+      return;
+    }
+    if (this.activeBoostVoices >= MAX_CONCURRENT_BOOST_VOICES) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastBoostPadMs < BOOST_PAD_COOLDOWN_MS) return;
+    this.lastBoostPadMs = nowMs;
+    const osc = synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'boostPadHit' },
+      this.config,
+      this.ctx.currentTime,
+      this.noiseBuffer ?? undefined,
+    );
+    if (osc) {
+      this.activeBoostVoices += 1;
+      osc.onended = () => {
+        this.activeBoostVoices = Math.max(0, this.activeBoostVoices - 1);
+      };
+    }
+  }
+
   playStageChanged(stage: number): void {
     if (
       this.disposed ||
+      !this.enabled ||
       !this.ctx ||
       !this.chain ||
       this.ctx.state !== 'running' ||
@@ -290,6 +359,7 @@ export class ProceduralAudioEngine {
   playWinnerFound(): void {
     if (
       this.disposed ||
+      !this.enabled ||
       !this.ctx ||
       !this.chain ||
       this.ctx.state !== 'running' ||
@@ -309,7 +379,7 @@ export class ProceduralAudioEngine {
 
   /**
    * Smoothly modulates continuous Low Rumble Bass gain.
-   * Guardrail #4: automatically ramps to 0 when paused, winner found, hidden tab, or lava inactive.
+   * Guardrail #4: automatically ramps to 0 when paused, muted, winner found, hidden tab, or lava inactive.
    */
   updateRumble(
     lavaActive: boolean,
@@ -319,6 +389,7 @@ export class ProceduralAudioEngine {
   ): void {
     if (
       this.disposed ||
+      !this.enabled ||
       !this.ctx ||
       !this.rumbleGain ||
       this.ctx.state !== 'running' ||

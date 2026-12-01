@@ -21,6 +21,9 @@ const BLACK_HOLE_ELIM_COOLDOWN_SEC = 0.06;
 const GRAVITY_FLIP_CUE_COOLDOWN_SEC = 0.1;
 const PISTON_SLAM_COOLDOWN_SEC = 0.09;
 const ORB_CRUSHED_COOLDOWN_SEC = 0.04;
+const BOOST_PAD_COOLDOWN_SEC = 0.035;
+const BOOST_VOICE_DURATION_SEC = 0.16;
+const MAX_CONCURRENT_BOOST_VOICES = 4;
 
 /**
  * Records exact output-video-timeline audio cues during offline WebCodecs export.
@@ -32,12 +35,14 @@ export class AudioCueRecorder {
   private readonly rumbleCurve: RumbleSample[] = [];
   private readonly bandLastTimeSec = new Float64Array(8);
   private readonly activeVoiceEnds: number[] = [];
+  private readonly activeBoostVoiceEnds: number[] = [];
   private lastElimTimeSec = -1;
   private lastBlackHoleSlingshotTimeSec = -1;
   private lastBlackHoleElimTimeSec = -1;
   private lastGravityFlipTimeSec = -1;
   private lastPistonSlamTimeSec = -1;
   private lastOrbCrushedTimeSec = -1;
+  private lastBoostPadTimeSec = -1;
   private lastRumbleSampleSec = -1;
 
   constructor() {
@@ -49,12 +54,14 @@ export class AudioCueRecorder {
     this.rumbleCurve.length = 0;
     this.bandLastTimeSec.fill(-1);
     this.activeVoiceEnds.length = 0;
+    this.activeBoostVoiceEnds.length = 0;
     this.lastElimTimeSec = -1;
     this.lastBlackHoleSlingshotTimeSec = -1;
     this.lastBlackHoleElimTimeSec = -1;
     this.lastGravityFlipTimeSec = -1;
     this.lastPistonSlamTimeSec = -1;
     this.lastOrbCrushedTimeSec = -1;
+    this.lastBoostPadTimeSec = -1;
     this.lastRumbleSampleSec = -1;
   }
 
@@ -188,6 +195,30 @@ export class AudioCueRecorder {
     this.recordedCues.push({
       timeSec: outputTimeSec,
       cue: { type: 'pistonSlam' },
+    });
+    return true;
+  }
+
+  recordBoostPadHit(outputTimeSec: number): boolean {
+    if (
+      this.lastBoostPadTimeSec >= 0 &&
+      outputTimeSec - this.lastBoostPadTimeSec < BOOST_PAD_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    for (let i = this.activeBoostVoiceEnds.length - 1; i >= 0; i--) {
+      if ((this.activeBoostVoiceEnds[i] ?? 0) <= outputTimeSec) {
+        this.activeBoostVoiceEnds.splice(i, 1);
+      }
+    }
+    if (this.activeBoostVoiceEnds.length >= MAX_CONCURRENT_BOOST_VOICES) {
+      return false;
+    }
+    this.lastBoostPadTimeSec = outputTimeSec;
+    this.activeBoostVoiceEnds.push(outputTimeSec + BOOST_VOICE_DURATION_SEC);
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'boostPadHit' },
     });
     return true;
   }

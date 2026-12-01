@@ -19,7 +19,8 @@ export type ObstaclePresetId =
   | 'abyssal-plunge'
   | 'spinner-gauntlet'
   | 'pinball-drop'
-  | 'hydraulic-crusher';
+  | 'hydraulic-crusher'
+  | 'gravity-chamber';
 export type RuleId =
   | 'rising-lava'
   | 'infection'
@@ -320,7 +321,8 @@ export type ObstacleKind =
   | 'basin'
   | 'spinner'
   | 'peg'
-  | 'piston';
+  | 'piston'
+  | 'boostPad';
 
 export interface Bounds {
   minX: number;
@@ -332,7 +334,7 @@ export interface Bounds {
 /** Static obstacle polygon in world meters (closed, convex). */
 export interface StaticObstacleShape {
   readonly id: number;
-  readonly kind: Exclude<ObstacleKind, 'spinner' | 'piston'>;
+  readonly kind: Exclude<ObstacleKind, 'spinner' | 'piston' | 'boostPad'>;
   readonly points: readonly Vec2[];
 }
 
@@ -377,6 +379,26 @@ export interface PistonObstacle {
   y: number;
 }
 
+/** Interactive directional Boost Pad (world meters). `angle === Math.atan2(dirY, dirX)` strictly. */
+export interface BoostPadObstacle {
+  readonly id: number;
+  readonly kind: 'boostPad';
+  readonly x: number;
+  readonly y: number;
+  /** Pad length along the launch axis `(dirX, dirY)` in world meters. */
+  readonly width: number;
+  /** Pad thickness perpendicular to the launch axis in world meters. */
+  readonly height: number;
+  /** Exact orientation angle `Math.atan2(dirY, dirX)` in radians. */
+  readonly angle: number;
+  readonly dirX: number;
+  readonly dirY: number;
+  /** Target launch speed along `(dirX, dirY)` in world m/s (bounded 14–22 m/s). */
+  readonly boostSpeed: number;
+  /** Per-(entityId, padId) cooldown in fixed 60 Hz ticks (default 18 = 0.3s). */
+  readonly cooldownTicks: number;
+}
+
 export interface Arena {
   readonly presetId: ObstaclePresetId;
   readonly label: string;
@@ -395,6 +417,7 @@ export interface Arena {
   readonly statics: readonly StaticObstacleShape[];
   readonly kinematics: readonly KinematicObstacle[];
   readonly pistons: readonly PistonObstacle[];
+  readonly boostPads: readonly BoostPadObstacle[];
   /** Drive kinematic bodies toward their pose at `nextSimTime` (called before world.step). */
   preStep(nextSimTime: number, onPistonSlam?: (piston: PistonObstacle) => void): void;
 }
@@ -416,6 +439,7 @@ export interface SimulationView {
   readonly entities: readonly EntityRecord[];
   readonly arena: Arena;
   readonly pistons: readonly PistonObstacle[];
+  readonly boostPads: readonly BoostPadObstacle[];
   readonly tick: number;
   readonly simTime: number;
   readonly seed: number;

@@ -149,6 +149,19 @@ describe('AudioCueRecorder (Output-Timeline Sync & Polyphony Cap)', () => {
     expect(rec.cues.filter((c) => c.cue.type === 'pistonSlam')).toHaveLength(2);
     expect(rec.cues.filter((c) => c.cue.type === 'orbCrushed')).toHaveLength(2);
   });
+
+  it('rate-limits boostPadHit (35ms cooldown) and enforces max 4 concurrent boost voices', () => {
+    const rec = new AudioCueRecorder();
+    expect(rec.recordBoostPadHit(1.0)).toBe(true);
+    expect(rec.recordBoostPadHit(1.02)).toBe(false); // < 35ms rejected
+    expect(rec.recordBoostPadHit(1.04)).toBe(true); // voice 2
+    expect(rec.recordBoostPadHit(1.08)).toBe(true); // voice 3
+    expect(rec.recordBoostPadHit(1.12)).toBe(true); // voice 4
+    expect(rec.recordBoostPadHit(1.155)).toBe(false); // 4 active voices still < 1.16s -> capped!
+    expect(rec.recordBoostPadHit(1.17)).toBe(true); // first voice (ends 1.16s) expired -> accepted!
+
+    expect(rec.cues.filter((c) => c.cue.type === 'boostPadHit')).toHaveLength(5);
+  });
 });
 
 describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed Parity)', () => {

@@ -291,6 +291,19 @@ export class PixiRenderer {
     this.triggerShake(0.2, 'collision');
   }
 
+  /** Deterministic Boost Pad flare pulse + directional cyan/emerald thruster sparks. */
+  notifyBoostPadHit(
+    padId: number,
+    worldX: number,
+    worldY: number,
+    dirX: number,
+    dirY: number,
+    tickSalt: number,
+  ): void {
+    this.obstacles.triggerBoostPadFlash(padId);
+    this.sparks.emitBoostBurst(worldX, worldY, dirX, dirY, tickSalt);
+  }
+
   /** Peak-clamped screen-space trauma trigger (0..1) applied only to `worldContainer`. */
   triggerShake(targetTrauma: number, category: ShakeCategory = 'milestone'): void {
     this.shake.trigger(targetTrauma, category);
@@ -357,7 +370,7 @@ export class PixiRenderer {
       this.applyCamera();
       this.backdrop.sync(camera);
       this.backdrop.updateConveyor(previewView.simTime);
-      this.obstacles.sync(previewView, 0, 1);
+      this.obstacles.sync(previewView, 0, 1, previewView.simTime);
       this.creatures.sync(previewView, 1);
       this.sparks.sync(0);
       this.hazards.sync(previewView, 1, 0);
@@ -381,7 +394,7 @@ export class PixiRenderer {
       this.applyCamera();
       this.backdrop.sync(camera);
       this.backdrop.updateConveyor(visualSimTime);
-      this.obstacles.sync(scene, dtRenderSec, alpha);
+      this.obstacles.sync(scene, dtRenderSec, alpha, visualSimTime);
       this.trails.sync(scene, alpha);
       this.creatures.sync(scene, alpha);
       this.sparks.sync(dtRenderSec);

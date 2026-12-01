@@ -490,4 +490,25 @@ describe('Config JSON Portability & Schema Validation', () => {
       expect(camelAlias.bundle.simConfig.presetId).toBe('hydraulic-crusher');
     }
   });
+
+  it('supports gravity-chamber preset round-trip and toggles studio audioEnabled without marking isDirty', () => {
+    const bundle = createDefaultExportBundle();
+    bundle.simConfig.presetId = 'gravity-chamber';
+    const parsed = parseStudioConfigJson(serializeStudioConfig(bundle));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.bundle.simConfig.presetId).toBe('gravity-chamber');
+    }
+
+    // Audio monitor toggle lives strictly outside SimConfig -> never marks isDirty
+    useStudioStore.getState().markApplied(useStudioStore.getState().simConfig);
+    expect(useStudioStore.getState().isDirty).toBe(false);
+    const prev = useStudioStore.getState().audioEnabled;
+    useStudioStore.getState().toggleAudioEnabled();
+    expect(useStudioStore.getState().audioEnabled).toBe(!prev);
+    expect(useStudioStore.getState().isDirty).toBe(false);
+    useStudioStore.getState().setAudioEnabled(true);
+    expect(useStudioStore.getState().audioEnabled).toBe(true);
+    expect(useStudioStore.getState().isDirty).toBe(false);
+  });
 });

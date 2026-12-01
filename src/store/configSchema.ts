@@ -67,6 +67,7 @@ const VALID_PRESETS = new Set<ObstaclePresetId>([
   'spinner-gauntlet',
   'pinball-drop',
   'hydraulic-crusher',
+  'gravity-chamber',
 ]);
 const VALID_ASPECTS = new Set<AspectRatio>(['16:9', '9:16']);
 const VALID_CAMERA_MODES = new Set<CameraMode>([

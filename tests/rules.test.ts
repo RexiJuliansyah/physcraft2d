@@ -105,6 +105,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         statics: [],
         kinematics: [],
         pistons: [],
+        boostPads: [],
         preStep() {},
       };
     };
@@ -188,6 +189,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         statics: [],
         kinematics: [],
         pistons: [],
+        boostPads: [],
         preStep() {},
       };
     };
@@ -281,6 +283,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         statics: [],
         kinematics: [],
         pistons: [],
+        boostPads: [],
         preStep() {},
       };
     };
@@ -371,6 +374,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         statics: [],
         kinematics: [],
         pistons: [],
+        boostPads: [],
         preStep() {},
       };
     };
@@ -466,6 +470,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         statics: [],
         kinematics: [],
         pistons: [],
+        boostPads: [],
         preStep() {},
       };
     };

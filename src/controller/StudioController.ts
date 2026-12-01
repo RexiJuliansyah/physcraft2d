@@ -165,6 +165,7 @@ class StudioControllerImpl {
 
     const audio = new ProceduralAudioEngine();
     audio.setConfig(state.audio);
+    audio.setEnabled(state.audioEnabled);
 
     this.renderer = renderer;
     this.engine = engine;
@@ -265,6 +266,9 @@ class StudioControllerImpl {
       }
       if (curr.audio !== prev.audio) {
         this.audio?.setConfig(curr.audio);
+      }
+      if (curr.audioEnabled !== prev.audioEnabled) {
+        this.audio?.setEnabled(curr.audioEnabled);
       }
       if (curr.speed !== prev.speed && curr.speed !== 1) {
         this.visualStepAccum = 0;
@@ -434,6 +438,14 @@ class StudioControllerImpl {
 
   setSpeed(speed: SpeedMultiplier): void {
     useStudioStore.getState().setSpeed(speed);
+  }
+
+  /** Toggle live studio monitor audio (never alters SimConfig, isDirty, or offline MP4 export audio). */
+  toggleAudioEnabled(): void {
+    const store = useStudioStore.getState();
+    const next = !store.audioEnabled;
+    store.setAudioEnabled(next);
+    this.audio?.setEnabled(next);
   }
 
   /** Deterministic fast-forward to a specific timestamp (bypasses slow-mo & burst SFX). */
@@ -1210,6 +1222,14 @@ class StudioControllerImpl {
         if (speed === 'MAX') return;
         renderer.notifyPistonSlam(ev.pistonId, ev.x, ev.y, ev.width, engine.tick);
         audio.playPistonSlam();
+      }),
+      engine.events.on('boostPadHit', (ev) => {
+        // Guardrail #3: suppress Boost Pad FX/audio during background deterministic seeks & export
+        if (this.suppressRealtimeFx || this.exportAbort !== null) return;
+        const speed = useStudioStore.getState().speed;
+        if (speed === 'MAX') return;
+        renderer.notifyBoostPadHit(ev.padId, ev.x, ev.y, ev.dirX, ev.dirY, engine.tick);
+        audio.playBoostPadHit();
       }),
       engine.events.on('eliminated', (ev) => {
         if (this.exportAbort !== null) return;

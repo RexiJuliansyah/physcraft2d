@@ -10,6 +10,7 @@ export type AudioCue =
   | { readonly type: 'gravityFlipEnd' }
   | { readonly type: 'pistonSlam' }
   | { readonly type: 'orbCrushed' }
+  | { readonly type: 'boostPadHit' }
   | { readonly type: 'stageChanged'; readonly stage: number }
   | { readonly type: 'winnerFound' };
 
@@ -413,6 +414,50 @@ export function synthesizeCue(
         src.stop(startTime + 0.095);
       }
       return popOsc;
+    }
+
+    case 'boostPadHit': {
+      if (popLevel <= 0.001) return null;
+
+      // 1. Crisp sci-fi upward thruster chirp/sweep (260 Hz -> 940 Hz)
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(260, startTime);
+      osc.frequency.exponentialRampToValueAtTime(940, startTime + 0.13);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.18, startTime + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.155);
+
+      osc.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.16);
+
+      // 2. Short upward-sweeping bandpass air whoosh (if noise buffer provided)
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.Q.setValueAtTime(2.6, startTime);
+        bp.frequency.setValueAtTime(620, startTime);
+        bp.frequency.exponentialRampToValueAtTime(2400, startTime + 0.12);
+
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(popLevel * 0.14, startTime + 0.01);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.13);
+
+        src.connect(bp);
+        bp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.14);
+      }
+
+      return osc;
     }
 
     case 'stageChanged': {

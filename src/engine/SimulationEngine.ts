@@ -16,6 +16,7 @@ import type {
   Arena,
   ArenaFactory,
   BlackHoleViewState,
+  BoostPadObstacle,
   EntityRecord,
   GravityFlipViewState,
   HazardRenderState,
@@ -35,6 +36,10 @@ type EventQueue = InstanceType<typeof RAPIER.EventQueue>;
 
 /** Consecutive low-speed ticks (1.5s) before applying deterministic anti-stall nudge above basin. */
 const IDLE_NUDGE_THRESHOLD_TICKS = 90;
+/** Hard maximum entity speed (m/s) enforced on Boost Pad launches to prevent wall tunneling. */
+const MAX_BOOST_SPEED_MPS = 30.0;
+/** Fraction of velocity perpendicular to the boost pad launch axis retained on launch. */
+const BOOST_PERP_RETENTION = 0.35;
 
 export interface RuleRunner {
   load(config: RuleStackConfig): void;
@@ -86,6 +91,8 @@ export class SimulationEngine implements SimulationView {
   private readonly pendingContactForces: number[] = []; // flat [h1, h2, force, ...]
   private readonly pendingRemovals = new Map<number, string>();
   private readonly pendingRadius = new Map<number, number>();
+  /** Per-(entityId, padId) deterministic cooldown map keyed by `entityId * 4096 + padId`. */
+  private readonly boostPadCooldowns = new Map<number, number>();
 
   private constructor(
     private readonly arenaFactory: ArenaFactory,
@@ -118,6 +125,9 @@ export class SimulationEngine implements SimulationView {
   }
   get pistons(): readonly PistonObstacle[] {
     return this.arena.pistons;
+  }
+  get boostPads(): readonly BoostPadObstacle[] {
+    return this.arena.boostPads;
   }
   get tick(): number {
     return this.tickCount;
@@ -181,6 +191,7 @@ export class SimulationEngine implements SimulationView {
     this.pendingContactForces.length = 0;
     this.pendingRemovals.clear();
     this.pendingRadius.clear();
+    this.boostPadCooldowns.clear();
 
     const radiusM = this.cfg.baseRadiusPx / PIXELS_PER_METER;
     // Fixed PRNG consumption order: 1) arena, 2) entities + appendages, 3) rule initialization.
@@ -314,12 +325,93 @@ export class SimulationEngine implements SimulationView {
     this.entityManager.syncCurrent(world, this.hazards, arena.gateZoneY, arena.pistons);
     // Guardrail #2: post-step geometric pinch crush safety pass
     this.detectCrushedOrbs(arena);
+    this.applyBoostPads(world, arena);
     this.rules?.onPostStep(ctx);
     this.flushDeferredWorldMutations(world);
 
     this.tickCount += 1;
     this.evaluateWinner();
     this.timeline.evaluate(this.simTime, this.events.emit);
+  }
+
+  /**
+   * Deterministic post-step oriented-box Boost Pad launcher.
+   * Zero Rapier sensor misses on high-speed orbs, zero extra collision allocations,
+   * strict `entityId * 4096 + padId` cooldown enforcement, body wake, and <= 30 m/s speed clamp.
+   */
+  private applyBoostPads(world: RapierWorld, arena: Arena): void {
+    const pads = arena.boostPads;
+    if (pads.length === 0) return;
+
+    const tick = this.tickCount;
+    const entities = this.entityManager.all;
+
+    for (let pi = 0; pi < pads.length; pi++) {
+      const pad = pads[pi] as BoostPadObstacle;
+      const halfW = pad.width * 0.5;
+      const halfH = pad.height * 0.5;
+      // Rotate world offset by -angle: cos(-a) = dirX, sin(-a) = -dirY
+      const cosNeg = pad.dirX;
+      const sinNeg = -pad.dirY;
+      const perpX = -pad.dirY;
+      const perpY = pad.dirX;
+
+      for (let ei = 0; ei < entities.length; ei++) {
+        const e = entities[ei] as EntityRecord;
+        if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+
+        const dx = e.x - pad.x;
+        const dy = e.y - pad.y;
+        const localX = dx * cosNeg - dy * sinNeg;
+        const localY = dx * sinNeg + dy * cosNeg;
+        const rPad = e.radius * 0.75;
+        if (Math.abs(localX) > halfW + rPad || Math.abs(localY) > halfH + rPad) continue;
+
+        const cdKey = e.id * 4096 + pad.id;
+        const nextAllowed = this.boostPadCooldowns.get(cdKey);
+        if (nextAllowed !== undefined && tick < nextAllowed) continue;
+
+        const body = world.getRigidBody(e.bodyHandle);
+        if (!body) continue;
+
+        const v = body.linvel();
+        const vx0 = Number.isFinite(v.x) ? v.x : 0;
+        const vy0 = Number.isFinite(v.y) ? v.y : 0;
+        const along = vx0 * pad.dirX + vy0 * pad.dirY;
+        const perp = vx0 * perpX + vy0 * perpY;
+
+        const targetAlong = Math.max(along, pad.boostSpeed);
+        const retainedPerp = perp * BOOST_PERP_RETENTION;
+        let nextVx = pad.dirX * targetAlong + perpX * retainedPerp;
+        let nextVy = pad.dirY * targetAlong + perpY * retainedPerp;
+
+        const spd = Math.hypot(nextVx, nextVy);
+        if (!Number.isFinite(spd) || spd <= 1e-6) {
+          nextVx = pad.dirX * pad.boostSpeed;
+          nextVy = pad.dirY * pad.boostSpeed;
+        } else if (spd > MAX_BOOST_SPEED_MPS) {
+          const scale = MAX_BOOST_SPEED_MPS / spd;
+          nextVx *= scale;
+          nextVy *= scale;
+        }
+
+        body.setLinvel({ x: nextVx, y: nextVy }, true);
+        e.vx = nextVx;
+        e.vy = nextVy;
+        e.speed = Math.hypot(nextVx, nextVy);
+        e.idleTicks = 0;
+        this.boostPadCooldowns.set(cdKey, tick + pad.cooldownTicks);
+
+        this.events.emit('boostPadHit', {
+          padId: pad.id,
+          entityId: e.id,
+          x: pad.x,
+          y: pad.y,
+          dirX: pad.dirX,
+          dirY: pad.dirY,
+        });
+      }
+    }
   }
 
   private readonly handlePistonSlam = (p: PistonObstacle): void => {

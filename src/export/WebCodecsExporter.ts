@@ -140,6 +140,14 @@ export interface ExportRenderTarget {
     widthM: number,
     tickSalt: number,
   ): void;
+  notifyBoostPadHit?(
+    padId: number,
+    worldX: number,
+    worldY: number,
+    dirX: number,
+    dirY: number,
+    tickSalt: number,
+  ): void;
   triggerShake(intensity: number, category?: ShakeCategory): void;
   renderFrame(alpha: number, dtRenderSec?: number, advanceCamera?: boolean): void;
 }
@@ -387,6 +395,12 @@ export async function runWebCodecsExport(
       renderer.notifyPistonSlam?.(ev.pistonId, ev.x, ev.y, ev.width, exportEngine.tick);
       if (hasAudio) {
         cueRecorder.recordPistonSlam(currentOutputTimeSec);
+      }
+    }),
+    exportEngine.events.on('boostPadHit', (ev) => {
+      renderer.notifyBoostPadHit?.(ev.padId, ev.x, ev.y, ev.dirX, ev.dirY, exportEngine.tick);
+      if (hasAudio) {
+        cueRecorder.recordBoostPadHit(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('eliminated', (ev) => {

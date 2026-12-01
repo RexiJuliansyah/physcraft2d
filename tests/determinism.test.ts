@@ -421,4 +421,132 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
     a.dispose();
     b.dispose();
   });
+
+  it('Boost Pad launches orbs deterministically along (dirX, dirY) with 18-tick cooldown, <=30 m/s clamp, and Gravity Chamber 250-orb 1x vs 8x parity', async () => {
+    // 1. Validate Gravity Chamber Boost Pads across min (35px) & max (120px) Obstacle Spacing
+    for (const spacingPx of [35, 120]) {
+      const cfg: SimConfig = {
+        ...DEFAULT_SIM_CONFIG,
+        seed: 9421,
+        count: 80,
+        presetId: 'gravity-chamber',
+        obstacleSpacingPx: spacingPx,
+        appendages: { legged: false, miniWheel: false, wings: false },
+        rules: createDefaultRuleStack().map((r) => ({ ...r, enabled: false })),
+      };
+      const eng = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+      expect(eng.arena.orientation).toBe('vertical');
+      expect(eng.arena.conveyorSpeed).toBe(0);
+      expect(eng.arena.finishLineX).toBeNull();
+      expect(eng.boostPads.length).toBeGreaterThanOrEqual(6);
+
+      // Guardrail #1 & #2: angle === Math.atan2(dirY, dirX), bounded boostSpeed, strictly inside walls
+      const { bounds } = eng.arena;
+      for (const pad of eng.boostPads) {
+        expect(pad.angle).toBeCloseTo(Math.atan2(pad.dirY, pad.dirX), 6);
+        expect(Math.hypot(pad.dirX, pad.dirY)).toBeCloseTo(1, 5);
+        expect(pad.boostSpeed).toBeGreaterThanOrEqual(14);
+        expect(pad.boostSpeed).toBeLessThanOrEqual(22);
+        const halfExtentX =
+          Math.abs(Math.cos(pad.angle)) * pad.width * 0.5 +
+          Math.abs(Math.sin(pad.angle)) * pad.height * 0.5;
+        expect(pad.x - halfExtentX).toBeGreaterThan(bounds.minX + 0.5);
+        expect(pad.x + halfExtentX).toBeLessThan(bounds.maxX - 0.5);
+      }
+
+      // Track per-(entityId, padId) hit ticks & verify <= 30 m/s speed clamp right on launch
+      const hitTicks = new Map<number, number[]>();
+      let maxLaunchSpeed = 0;
+      eng.events.on('boostPadHit', (ev) => {
+        const key = ev.entityId * 4096 + ev.padId;
+        const arr = hitTicks.get(key) ?? [];
+        arr.push(eng.tick);
+        hitTicks.set(key, arr);
+        const orb = eng.entities[ev.entityId];
+        if (orb) {
+          maxLaunchSpeed = Math.max(maxLaunchSpeed, orb.speed);
+        }
+      });
+
+      eng.stepFixedBatch(600);
+      expect(hitTicks.size).toBeGreaterThan(10);
+      expect(maxLaunchSpeed).toBeGreaterThanOrEqual(14);
+      expect(maxLaunchSpeed).toBeLessThanOrEqual(30.001);
+      for (const ticks of hitTicks.values()) {
+        for (let i = 1; i < ticks.length; i++) {
+          expect((ticks[i] as number) - (ticks[i - 1] as number)).toBeGreaterThanOrEqual(18);
+        }
+      }
+      for (const e of eng.entities) {
+        expect(Number.isFinite(e.x)).toBe(true);
+        expect(Number.isFinite(e.y)).toBe(true);
+        expect(Number.isFinite(e.vx)).toBe(true);
+        expect(Number.isFinite(e.vy)).toBe(true);
+        expect(e.x).toBeGreaterThanOrEqual(bounds.minX - 0.15);
+        expect(e.x).toBeLessThanOrEqual(bounds.maxX + 0.15);
+        expect(e.y).toBeGreaterThanOrEqual(bounds.minY - 0.15);
+        expect(e.y).toBeLessThanOrEqual(bounds.maxY + 0.15);
+      }
+      eng.dispose();
+    }
+
+    // 2. Full 250-orb 1x vs 8x bit-identical determinism on Gravity Chamber stacked with Black Hole + Gravity Flip + Rising Lava
+    const stackedChamber: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 250,
+      presetId: 'gravity-chamber',
+      appendages: { legged: true, miniWheel: false, wings: true },
+      rules: createDefaultRuleStack().map((r) => {
+        if (r.id === 'rising-lava') {
+          return { ...r, enabled: true, params: { baseSpeed: 3.2, onsetTime: 8 } };
+        }
+        if (r.id === 'blackHole') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 3,
+              pullRadius: 280,
+              pullStrength: 2.0,
+              coreRadius: 30,
+              mode: encodeBlackHoleMode('slingshot'),
+              drift: 1,
+            },
+          };
+        }
+        if (r.id === 'gravityFlip') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 5,
+              intervalSec: 12,
+              flipDurationSec: 3.5,
+              warningSec: 2,
+              flipStrength: 1.1,
+            },
+          };
+        }
+        return r;
+      }),
+    };
+
+    const a = await SimulationEngine.create(buildProceduralTrack, stackedChamber, new RuleRegistry());
+    const b = await SimulationEngine.create(buildProceduralTrack, stackedChamber, new RuleRegistry());
+    const hitsA: number[] = [];
+    const hitsB: number[] = [];
+    a.events.on('boostPadHit', (ev) => hitsA.push(ev.entityId * 4096 + ev.padId));
+    b.events.on('boostPadHit', (ev) => hitsB.push(ev.entityId * 4096 + ev.padId));
+
+    runAtSpeed(a, 540, 1);
+    runAtSpeed(b, 540, 8);
+
+    expect(hitsA.length).toBeGreaterThan(20);
+    expect(hitsB).toEqual(hitsA);
+    expect(fingerprint(b)).toEqual(fingerprint(a));
+
+    a.dispose();
+    b.dispose();
+  });
 });

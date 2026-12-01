@@ -12,6 +12,8 @@ import {
   RotateCcw,
   Sparkles,
   Upload,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { hashSeed } from '../engine/PRNG';
 import { studioController } from '../controller/StudioController';
@@ -127,6 +129,7 @@ export function TopBar() {
   const statusToast = useStudioStore((s) => s.statusToast);
   const leftPanelOpen = useStudioStore((s) => s.leftPanelOpen);
   const rightPanelOpen = useStudioStore((s) => s.rightPanelOpen);
+  const audioEnabled = useStudioStore((s) => s.audioEnabled);
   const toggleLeftPanel = useStudioStore((s) => s.toggleLeftPanel);
   const toggleRightPanel = useStudioStore((s) => s.toggleRightPanel);
   const setAspectRatio = useStudioStore((s) => s.setAspectRatio);
@@ -430,8 +433,31 @@ export function TopBar() {
           ) : null}
         </div>
 
-        {/* Right: Panel Collapse + REC CTA */}
+        {/* Right: Audio Monitor Toggle + Panel Collapse + REC CTA */}
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="audio-toggle-btn"
+            onClick={() => {
+              studioController.toggleAudioEnabled();
+            }}
+            title={
+              audioEnabled
+                ? 'Studio Audio ON (M) — MP4 export audio stays enabled'
+                : 'Studio Audio Muted (M) — MP4 export audio stays enabled'
+            }
+            aria-label={audioEnabled ? 'Mute studio audio' : 'Unmute studio audio'}
+            aria-pressed={!audioEnabled}
+            className={`flex h-7 items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors ${
+              audioEnabled
+                ? 'border-accent-cyan/40 bg-bg-card text-accent-cyan hover:bg-bg-elevated'
+                : 'border-accent-amber/45 bg-accent-amber/15 text-accent-amber hover:bg-accent-amber/25'
+            }`}
+          >
+            {audioEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            <span>{audioEnabled ? 'SFX' : 'MUTED'}</span>
+          </button>
+
           <div className="flex items-center rounded-md border border-border-subtle bg-bg-card p-0.5">
             <button
               type="button"

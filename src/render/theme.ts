@@ -42,6 +42,7 @@ export const OBSTACLE_COLORS = {
   spinner: 0xf97316,
   peg: 0x818cf8,
   piston: 0xf59e0b,
+  boostPad: 0x10b981,
 } as const;
 
 export interface AspectResolution {

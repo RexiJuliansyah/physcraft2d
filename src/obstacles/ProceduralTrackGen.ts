@@ -3,6 +3,7 @@ import type {
   Arena,
   ArenaBuildParams,
   ArenaFactory,
+  BoostPadObstacle,
   Bounds,
   KinematicObstacle,
   PistonMotionProfile,
@@ -118,6 +119,7 @@ interface TrackBuilder {
   readonly statics: StaticObstacleShape[];
   readonly spinners: SpinnerRuntime[];
   readonly pistons: PistonRuntime[];
+  readonly boostPads: BoostPadObstacle[];
   addBox(
     kind: StaticObstacleShape['kind'],
     cx: number,
@@ -153,6 +155,16 @@ interface TrackBuilder {
     crushesOrbs?: boolean;
     anvilY?: number;
   }): void;
+  addBoostPad(spec: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    dirX: number;
+    dirY: number;
+    boostSpeed?: number;
+    cooldownTicks?: number;
+  }): void;
 }
 
 function createBuilder(params: ArenaBuildParams): TrackBuilder {
@@ -163,6 +175,7 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
   const statics: StaticObstacleShape[] = [];
   const spinners: SpinnerRuntime[] = [];
   const pistons: PistonRuntime[] = [];
+  const boostPads: BoostPadObstacle[] = [];
   let nextId = 0;
 
   const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
@@ -337,6 +350,34 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
     });
   };
 
+  /**
+   * Registers a directional Boost Pad in world meters.
+   * Guardrail #1: strictly derives `angle = Math.atan2(dirY, dirX)` so oriented-box hit detection,
+   * 2.5D emitter plate, neon side rails, and scrolling `+X` chevrons remain 100% aligned.
+   */
+  const addBoostPad: TrackBuilder['addBoostPad'] = (spec) => {
+    const len = Math.hypot(spec.dirX, spec.dirY);
+    const dx = len > 1e-6 ? spec.dirX / len : 0;
+    const dy = len > 1e-6 ? spec.dirY / len : -1;
+    const angle = Math.atan2(dy, dx);
+    const boostSpeed = Math.max(14, Math.min(22, spec.boostSpeed ?? 18));
+    const cooldownTicks = Math.max(6, Math.round(spec.cooldownTicks ?? 18));
+
+    boostPads.push({
+      id: nextId++,
+      kind: 'boostPad',
+      x: spec.x,
+      y: spec.y,
+      width: Math.max(2.0, spec.width),
+      height: Math.max(1.0, spec.height),
+      angle,
+      dirX: dx,
+      dirY: dy,
+      boostSpeed,
+      cooldownTicks,
+    });
+  };
+
   return {
     W,
     s,
@@ -344,12 +385,14 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
     statics,
     spinners,
     pistons,
+    boostPads,
     addBox,
     addSegment,
     addPolygon,
     addPeg,
     addSpinner,
     addPiston,
+    addBoostPad,
   };
 }
 
@@ -566,6 +609,129 @@ function buildPinballDrop(b: TrackBuilder, startY: number): { endY: number; gate
   return { endY: y + 4, gateZoneY };
 }
 
+/**
+ * Preset 5: Gravity Chamber — open central zero-obstruction battle chamber engineered for
+ * cross-shaft Boost Pads, drifting Black Hole, Gravity Flip anti-gravity collisions, and
+ * lower lava-rescue thrusters.
+ * Guardrail #2: opposing pads are staggered vertically & aimed away from other pad footprints
+ * so orbs never enter infinite 180-degree ping-pong loops when Rising Lava is off.
+ */
+function buildGravityChamber(b: TrackBuilder, startY: number): { endY: number; gateZoneY: number } {
+  const { W, s } = b;
+  let y = startY;
+
+  // 1. Steep top entry funnel (zero flat corner ledges)
+  const topGap = 4.4 + s * 0.8;
+  b.addSegment('funnel', 0, y - 1.2, W / 2 - topGap, y + 6.5);
+  b.addSegment('funnel', W, y - 1.2, W / 2 + topGap, y + 6.5);
+  y += 6.5 + 3.8 + s * 0.7;
+
+  // 2. Upper staggered launch ramps feeding angled cross-shaft Boost Pads (aimed diagonally down)
+  b.addSegment('ramp', 0, y, W * 0.4, y + 4.0);
+  b.addBoostPad({
+    x: W * 0.42,
+    y: y + 2.7,
+    width: 5.4,
+    height: 1.65,
+    dirX: 0.88,
+    dirY: 0.47,
+    boostSpeed: 18.5,
+  });
+  b.addPeg(W * 0.78, y + 1.8, 0.82, P.pegRestitution);
+  y += 7.2 + s * 1.1;
+
+  b.addSegment('ramp', W, y, W * 0.6, y + 4.0);
+  b.addBoostPad({
+    x: W * 0.58,
+    y: y + 2.7,
+    width: 5.4,
+    height: 1.65,
+    dirX: -0.88,
+    dirY: 0.47,
+    boostSpeed: 18.5,
+  });
+  b.addPeg(W * 0.22, y + 1.8, 0.82, P.pegRestitution);
+  y += 7.4 + s * 0.9;
+
+  // 3. Wide central zero-obstruction battle chamber (ideal for Black Hole & Gravity Flip chaos)
+  // Framed by staggered high-bounce side rebound pegs + vertically staggered mid-chamber side kickers
+  const chamberTop = y;
+  const chamberH = 24.0 + s * 1.6;
+  const sidePegCount = 4;
+  for (let i = 0; i < sidePegCount; i++) {
+    const py = chamberTop + ((i + 0.5) / sidePegCount) * chamberH;
+    const inset = i % 2 === 0 ? 4.0 : 6.4;
+    b.addPeg(inset, py, 0.88, P.pegRestitution);
+    b.addPeg(W - inset, py + 1.4, 0.88, P.pegRestitution);
+  }
+
+  // Mid-chamber angled kick pads staggered by ~9m vertically (aimed into open central void — zero 180-deg loop)
+  b.addBoostPad({
+    x: 6.4,
+    y: chamberTop + chamberH * 0.3,
+    width: 5.2,
+    height: 1.65,
+    dirX: 0.86,
+    dirY: -0.51,
+    boostSpeed: 17.5,
+  });
+  b.addBoostPad({
+    x: W - 6.4,
+    y: chamberTop + chamberH * 0.7,
+    width: 5.2,
+    height: 1.65,
+    dirX: -0.86,
+    dirY: -0.51,
+    boostSpeed: 17.5,
+  });
+
+  y = chamberTop + chamberH + 2.0;
+
+  // 4. Mid-lower collector deflectors -> Sudden Death Gate zone -> splitter wedge & bumper pins
+  b.addSegment('funnel', 0, y, W * 0.28, y + 4.8);
+  b.addSegment('funnel', W, y, W * 0.72, y + 4.8);
+  y += 4.8;
+
+  const gateZoneY = y + 3.8;
+  y = gateZoneY + 4.8 + s * 0.6;
+
+  const splitX = W / 2 + 0.06;
+  b.addPolygon('splitter', [
+    { x: splitX, y },
+    { x: splitX + 5.4, y: y + 4.6 },
+    { x: splitX - 5.4, y: y + 4.6 },
+  ]);
+  b.addPeg(W * 0.24, y + 3.4, 0.85, P.pegRestitution);
+  b.addPeg(W * 0.76, y + 3.4, 0.85, P.pegRestitution);
+  y += 8.4 + s * 0.9;
+
+  // 5. Lower Lava-Rescue upward Boost Pads along left/right edges (staggered vertically, clear of walls)
+  b.addBoostPad({
+    x: 6.4,
+    y: y + 2.4,
+    width: 5.6,
+    height: 1.75,
+    dirX: 0.36,
+    dirY: -0.93,
+    boostSpeed: 21.0,
+  });
+  b.addBoostPad({
+    x: W - 6.4,
+    y: y + 4.2,
+    width: 5.6,
+    height: 1.75,
+    dirX: -0.36,
+    dirY: -0.93,
+    boostSpeed: 21.0,
+  });
+  // Center rebound pegs keep basin exits dynamic
+  b.addPeg(W * 0.38, y + 3.2, 0.8, P.pegRestitution);
+  b.addPeg(W * 0.62, y + 3.2, 0.8, P.pegRestitution);
+  y += 7.5;
+
+  return { endY: y, gateZoneY };
+}
+
 function createArenaPreStep(b: TrackBuilder): Arena['preStep'] {
   return (nextSimTime: number, onPistonSlam?: (piston: PistonObstacle) => void): void => {
     for (const sp of b.spinners) {
@@ -777,6 +943,7 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
     statics: b.statics,
     kinematics: b.spinners.map((sp) => sp.obstacle),
     pistons: b.pistons.map((ps) => ps.obstacle),
+    boostPads: b.boostPads,
     preStep: createArenaPreStep(b),
   };
 }
@@ -812,6 +979,9 @@ export const buildProceduralTrack: ArenaFactory = (params: ArenaBuildParams): Ar
       break;
     case 'pinball-drop':
       layout = buildPinballDrop(b, startY);
+      break;
+    case 'gravity-chamber':
+      layout = buildGravityChamber(b, startY);
       break;
     case 'abyssal-plunge':
     default:
@@ -850,6 +1020,7 @@ export const buildProceduralTrack: ArenaFactory = (params: ArenaBuildParams): Ar
     statics: b.statics,
     kinematics: b.spinners.map((sp) => sp.obstacle),
     pistons: b.pistons.map((ps) => ps.obstacle),
+    boostPads: b.boostPads,
     preStep: createArenaPreStep(b),
   };
 };

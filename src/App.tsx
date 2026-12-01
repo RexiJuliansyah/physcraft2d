@@ -64,6 +64,9 @@ export function App() {
       } else if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         studioController.reset();
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        studioController.toggleAudioEnabled();
       }
     };
 

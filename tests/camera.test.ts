@@ -88,6 +88,7 @@ function makeMockView(opts: {
     statics: [],
     kinematics: [],
     pistons: [],
+    boostPads: [],
     preStep() {},
   };
   const aliveCount = opts.entities.filter((e) => e.alive).length;
@@ -102,6 +103,7 @@ function makeMockView(opts: {
     entities: opts.entities,
     arena,
     pistons: arena.pistons,
+    boostPads: arena.boostPads,
     tick: Math.round((opts.simTime ?? 10) * 60),
     simTime: opts.simTime ?? 10,
     seed: 9421,

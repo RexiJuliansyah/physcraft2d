@@ -37,7 +37,14 @@ export const OBSTACLE_PRESETS: readonly ObstaclePresetInfo[] = [
     label: 'Hydraulic Crusher',
     available: true,
     description:
-      'Horizontal industrial conveyor gauntlet with 7 ceiling-mounted vertical hydraulic presses that slam onto steel floor anvils and crush orbs caught underneath.',
+      'Horizontal industrial conveyor gauntlet with 12 ceiling-mounted vertical hydraulic presses across 3 escalating sectors.',
+  },
+  {
+    id: 'gravity-chamber',
+    label: 'Gravity Chamber',
+    available: true,
+    description:
+      'Open central zero-obstruction battle chamber with angled cross-shaft Boost Pads, rebound bumpers, and upward lava-rescue thrusters.',
   },
 ];
 

@@ -25,6 +25,14 @@ export interface SimEventMap {
     effectiveGravityY: number;
   };
   pistonSlam: { pistonId: number; x: number; y: number; width: number };
+  boostPadHit: {
+    padId: number;
+    entityId: number;
+    x: number;
+    y: number;
+    dirX: number;
+    dirY: number;
+  };
   stageChanged: { stage: number; label: string; triggerSlowMo: boolean };
   winnerFound: { entityId: number; name: string; colorHex: number; simTime: number; seed: number };
 }

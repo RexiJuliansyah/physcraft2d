@@ -10,6 +10,7 @@ import {
 import { PIXELS_PER_METER } from '../engine/constants';
 import type {
   Arena,
+  BoostPadObstacle,
   PistonObstacle,
   SimulationView,
   StaticObstacleShape,
@@ -35,6 +36,15 @@ interface PegFlashNode {
 interface SpinnerVisual {
   readonly shadow: Container;
   readonly rotor: Container;
+}
+
+interface BoostPadVisual {
+  readonly padId: number;
+  readonly root: Container;
+  readonly widthPx: number;
+  readonly chevrons: readonly Graphics[];
+  readonly flashG: Graphics;
+  flashAlpha: number;
 }
 
 interface PistonVisual {
@@ -118,14 +128,17 @@ export class ObstacleLayer {
   private readonly staticG = new Graphics();
   private readonly additiveG = new Graphics();
   private readonly pegHaloContainer = new Container();
+  private readonly boostPadContainer = new Container();
   private readonly finishGateContainer = new Container();
   private readonly pistonContainer = new Container();
   private readonly spinnerContainer = new Container();
 
   private spinnerNodes: SpinnerVisual[] = [];
   private pistonNodes: PistonVisual[] = [];
+  private boostPadNodes: BoostPadVisual[] = [];
   private readonly pistonByCollider = new Map<number, PistonVisual>();
   private readonly pistonById = new Map<number, PistonVisual>();
+  private readonly boostPadById = new Map<number, BoostPadVisual>();
   private finishBeaconG: Graphics | null = null;
   private pegNodes: PegFlashNode[] = [];
   private haloTex: Texture | null = null;
@@ -139,6 +152,7 @@ export class ObstacleLayer {
       this.staticG,
       this.additiveG,
       this.pegHaloContainer,
+      this.boostPadContainer,
       this.finishGateContainer,
       this.pistonContainer,
       this.spinnerContainer,
@@ -182,6 +196,18 @@ export class ObstacleLayer {
       if (ps.anvilFlashG) ps.anvilFlashG.alpha = 0;
       if (ps.slamWarnG) ps.slamWarnG.alpha = 0;
     }
+    for (const bp of this.boostPadNodes) {
+      bp.flashAlpha = 0;
+      bp.flashG.alpha = 0;
+    }
+  }
+
+  /** Flashes a Boost Pad's additive flare overlay when an orb launches off it. */
+  triggerBoostPadFlash(padId: number): void {
+    const vis = this.boostPadById.get(padId);
+    if (!vis) return;
+    vis.flashAlpha = 1;
+    vis.flashG.alpha = 0.92;
   }
 
   /** Flashes the recessed steel floor anvil plate & press head when a vertical crusher slams bottom. */
@@ -259,7 +285,12 @@ export class ObstacleLayer {
     }
   }
 
-  sync(view: SimulationView, dtRenderSec = 1 / 60, alpha = 1): void {
+  sync(
+    view: SimulationView,
+    dtRenderSec = 1 / 60,
+    alpha = 1,
+    visualSimTime = view.simTime,
+  ): void {
     const ks = view.arena.kinematics;
     for (let i = 0; i < this.spinnerNodes.length; i++) {
       const sp = this.spinnerNodes[i];
@@ -303,13 +334,35 @@ export class ObstacleLayer {
       }
     }
 
+    // Deterministic Boost Pad scrolling chevrons driven purely from visualSimTime (zero allocations)
+    for (let i = 0; i < this.boostPadNodes.length; i++) {
+      const bp = this.boostPadNodes[i] as BoostPadVisual;
+      const travelSpan = Math.max(24, bp.widthPx - 28);
+      const halfSpan = travelSpan * 0.5;
+      const chevs = bp.chevrons;
+      const nChev = chevs.length;
+      for (let c = 0; c < nChev; c++) {
+        const ch = chevs[c] as Graphics;
+        const raw = (visualSimTime * 1.9 + c / nChev) % 1;
+        const u = raw < 0 ? raw + 1 : raw;
+        ch.x = -halfSpan + u * travelSpan;
+        ch.alpha = 0.22 + 0.78 * Math.sin(u * Math.PI);
+      }
+    }
+
     // Subtle deterministic pulse on FINISH GATE laser threshold (zero allocations)
     if (this.finishBeaconG) {
-      this.finishBeaconG.alpha = 0.55 + 0.25 * Math.sin(view.simTime * 5.2);
+      this.finishBeaconG.alpha = 0.55 + 0.25 * Math.sin(visualSimTime * 5.2);
     }
 
     const decay = dtRenderSec > 0 ? Math.min(0.25, Math.max(0.004, dtRenderSec) * 4.5) : 0;
     if (decay > 0) {
+      for (const bp of this.boostPadNodes) {
+        if (bp.flashAlpha > 0) {
+          bp.flashAlpha = Math.max(0, bp.flashAlpha - decay * 1.2);
+          bp.flashG.alpha = bp.flashAlpha * 0.92;
+        }
+      }
       for (const ps of this.pistonNodes) {
         if (ps.anvilFlashAlpha > 0) {
           ps.anvilFlashAlpha = Math.max(0, ps.anvilFlashAlpha - decay * 0.9);
@@ -361,6 +414,11 @@ export class ObstacleLayer {
       peg.halo.destroy();
     }
     this.pegNodes = [];
+    for (const bp of this.boostPadNodes) {
+      bp.root.destroy({ children: true });
+    }
+    this.boostPadNodes = [];
+    this.boostPadById.clear();
     const oldGate = this.finishGateContainer.removeChildren();
     for (const ch of oldGate) ch.destroy({ children: true });
     this.finishBeaconG = null;
@@ -401,6 +459,10 @@ export class ObstacleLayer {
 
     for (const p of arena.pistons) {
       this.buildPistonFlat(p, g);
+    }
+
+    for (const bp of arena.boostPads) {
+      this.buildBoostPadFlat(bp);
     }
 
     if (arena.finishLineX !== null) {
@@ -499,6 +561,11 @@ export class ObstacleLayer {
     // Kinetic Hydraulic Pistons (2.5D Industrial Sci-Fi)
     for (const p of arena.pistons) {
       this.buildPiston25D(p, sh, g);
+    }
+
+    // Directional Boost Pads (2.5D Industrial Sci-Fi)
+    for (const bp of arena.boostPads) {
+      this.buildBoostPad25D(bp);
     }
 
     if (arena.finishLineX !== null) {
@@ -962,6 +1029,172 @@ export class ObstacleLayer {
     this.pistonNodes.push(vis);
     this.pistonByCollider.set(p.colliderHandle, vis);
     this.pistonById.set(p.id, vis);
+  }
+
+  /** Pre-builds 2D Blueprint schematic Boost Pad: oriented dashed sensor box & 3 scrolling chevron arrows. */
+  private buildBoostPadFlat(pad: BoostPadObstacle): void {
+    const color = OBSTACLE_COLORS.boostPad;
+    const wPx = pad.width * PPM;
+    const hPx = pad.height * PPM;
+    const halfW = wPx * 0.5;
+    const halfH = hPx * 0.5;
+
+    const root = new Container();
+    root.position.set(pad.x * PPM, pad.y * PPM);
+    root.rotation = pad.angle; // Guardrail #1: strictly aligned with atan2(dirY, dirX)
+
+    const baseG = new Graphics();
+    baseG.roundRect(-halfW, -halfH, wPx, hPx, 6).fill({ color: THEME.bgCard, alpha: 0.55 });
+
+    // Dashed rectangular perimeter around sensor box
+    const dash = 12;
+    const gap = 8;
+    for (let x = -halfW; x < halfW; x += dash + gap) {
+      const x1 = Math.min(halfW, x + dash);
+      baseG
+        .moveTo(x, -halfH)
+        .lineTo(x1, -halfH)
+        .moveTo(x, halfH)
+        .lineTo(x1, halfH)
+        .stroke({ width: 2, color, alpha: 0.9 });
+    }
+    for (let y = -halfH; y < halfH; y += dash + gap) {
+      const y1 = Math.min(halfH, y + dash);
+      baseG
+        .moveTo(-halfW, y)
+        .lineTo(-halfW, y1)
+        .moveTo(halfW, y)
+        .lineTo(halfW, y1)
+        .stroke({ width: 2, color, alpha: 0.9 });
+    }
+
+    // 3 pre-allocated scrolling directional chevrons along +X
+    const chevrons: Graphics[] = [];
+    const chevH = Math.min(18, halfH * 0.55);
+    const chevW = Math.min(14, chevH * 0.85);
+    for (let i = 0; i < 3; i++) {
+      const ch = new Graphics();
+      ch.moveTo(-chevW * 0.5, -chevH)
+        .lineTo(chevW * 0.5, 0)
+        .lineTo(-chevW * 0.5, chevH)
+        .stroke({ width: 2.6, color: THEME.cyan, alpha: 0.95 });
+      chevrons.push(ch);
+    }
+
+    const flashG = new Graphics();
+    flashG
+      .roundRect(-halfW - 2, -halfH - 2, wPx + 4, hPx + 4, 7)
+      .fill({ color: THEME.cyan, alpha: 0.35 })
+      .stroke({ width: 3, color: 0x6ee7b7, alpha: 0.98 });
+    flashG.blendMode = 'add';
+    flashG.alpha = 0;
+
+    root.addChild(baseG, ...chevrons, flashG);
+    this.boostPadContainer.addChild(root);
+
+    const vis: BoostPadVisual = {
+      padId: pad.id,
+      root,
+      widthPx: wPx,
+      chevrons,
+      flashG,
+      flashAlpha: 0,
+    };
+    this.boostPadNodes.push(vis);
+    this.boostPadById.set(pad.id, vis);
+  }
+
+  /** Pre-builds 2.5D Industrial Sci-Fi Boost Pad: beveled metallic emitter, glowing rails & 3 scrolling neon chevrons. */
+  private buildBoostPad25D(pad: BoostPadObstacle): void {
+    const color = OBSTACLE_COLORS.boostPad;
+    const wPx = pad.width * PPM;
+    const hPx = pad.height * PPM;
+    const halfW = wPx * 0.5;
+    const halfH = hPx * 0.5;
+
+    const root = new Container();
+    root.position.set(pad.x * PPM, pad.y * PPM);
+    root.rotation = pad.angle; // Guardrail #1: strictly aligned with atan2(dirY, dirX)
+
+    const baseG = new Graphics();
+    // Subtle drop shadow + beveled outer housing
+    baseG
+      .roundRect(-halfW + 4, -halfH + 6, wPx, hPx, 7)
+      .fill({ color: THEME.shadowColor, alpha: 0.55 });
+    baseG
+      .roundRect(-halfW, -halfH, wPx, hPx, 7)
+      .fill({ color: 0x0b1322, alpha: 0.94 })
+      .stroke({ width: 2.2, color: THEME.bulkheadBevel, alpha: 0.92 });
+    // Recessed inner emitter trough
+    baseG
+      .roundRect(-halfW + 6, -halfH + 8, wPx - 12, hPx - 16, 4)
+      .fill({ color: 0x06141b, alpha: 0.95 })
+      .stroke({ width: 1.2, color: color, alpha: 0.45 });
+
+    // Glowing cyan/emerald neon side rails along top & bottom edges
+    baseG
+      .roundRect(-halfW + 4, -halfH + 2, wPx - 8, 4.5, 2)
+      .fill({ color, alpha: 0.92 })
+      .roundRect(-halfW + 4, halfH - 6.5, wPx - 8, 4.5, 2)
+      .fill({ color, alpha: 0.92 });
+    // Specular core highlight inside rails + corner mounting rivets
+    baseG
+      .moveTo(-halfW + 8, -halfH + 4)
+      .lineTo(halfW - 8, -halfH + 4)
+      .moveTo(-halfW + 8, halfH - 4)
+      .lineTo(halfW - 8, halfH - 4)
+      .stroke({ width: 1.4, color: THEME.specularEdge, alpha: 0.85 });
+    for (const rx of [-halfW + 10, halfW - 10]) {
+      for (const ry of [-halfH + 12, halfH - 12]) {
+        baseG.circle(rx, ry, 2).fill({ color: 0x94a3b8, alpha: 0.85 });
+      }
+    }
+
+    // 3 pre-allocated scrolling neon chevron graphics (animated via .x/.alpha in sync() from visualSimTime)
+    const chevrons: Graphics[] = [];
+    const chevH = Math.min(20, halfH * 0.58);
+    const chevW = Math.min(16, chevH * 0.85);
+    for (let i = 0; i < 3; i++) {
+      const ch = new Graphics();
+      // Soft outer glow + bright cyan/emerald chevron core pointing along +X
+      ch.moveTo(-chevW * 0.5, -chevH)
+        .lineTo(chevW * 0.5, 0)
+        .lineTo(-chevW * 0.5, chevH)
+        .stroke({ width: 7, color, alpha: 0.32 })
+        .moveTo(-chevW * 0.5, -chevH)
+        .lineTo(chevW * 0.5, 0)
+        .lineTo(-chevW * 0.5, chevH)
+        .stroke({ width: 3.2, color: THEME.cyan, alpha: 0.98 })
+        .moveTo(-chevW * 0.4, -chevH * 0.72)
+        .lineTo(chevW * 0.36, 0)
+        .lineTo(-chevW * 0.4, chevH * 0.72)
+        .stroke({ width: 1.4, color: 0xffffff, alpha: 0.85 });
+      ch.blendMode = 'add';
+      chevrons.push(ch);
+    }
+
+    // Additive flare overlay triggered on boostPadHit
+    const flashG = new Graphics();
+    flashG
+      .roundRect(-halfW - 4, -halfH - 4, wPx + 8, hPx + 8, 9)
+      .fill({ color: THEME.cyan, alpha: 0.42 })
+      .stroke({ width: 4, color: 0xa7f3d0, alpha: 0.98 });
+    flashG.blendMode = 'add';
+    flashG.alpha = 0;
+
+    root.addChild(baseG, ...chevrons, flashG);
+    this.boostPadContainer.addChild(root);
+
+    const vis: BoostPadVisual = {
+      padId: pad.id,
+      root,
+      widthPx: wPx,
+      chevrons,
+      flashG,
+      flashAlpha: 0,
+    };
+    this.boostPadNodes.push(vis);
+    this.boostPadById.set(pad.id, vis);
   }
 
   /** Pre-builds the glowing horizontal FINISH GATE threshold at `arena.finishLineX`. */

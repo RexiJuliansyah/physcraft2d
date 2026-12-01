@@ -280,6 +280,57 @@ export class SparkPool {
     }
   }
 
+  /**
+   * Emits a directional cyan/emerald thruster spark burst along `(dirX, dirY)` when an orb
+   * triggers a Boost Pad. Reuses the pre-allocated 120-slot pool (zero allocations).
+   */
+  emitBoostBurst(
+    worldX: number,
+    worldY: number,
+    dirX: number,
+    dirY: number,
+    tickSalt: number,
+  ): void {
+    if (this.pool.length === 0) return;
+    const px = worldX * PPM;
+    const py = worldY * PPM;
+    const baseAngle = Math.atan2(dirY, dirX);
+    const burstCount = 7;
+    const baseHash = hashUint32(
+      Math.imul(tickSalt + 53, 2654435761) ^
+        Math.imul(Math.round(px), 374761393) ^
+        Math.imul(Math.round(py), 668265263),
+    );
+
+    for (let i = 0; i < burstCount; i++) {
+      const slot = this.pool[this.nextSlot] as SparkSlot;
+      this.nextSlot = (this.nextSlot + 1) % SPARK_POOL_SIZE;
+
+      const h1 = hashUint32(baseHash + i * 7919) / 4294967296;
+      const h2 = hashUint32(baseHash + i * 15485863 + 23) / 4294967296;
+      const h3 = hashUint32(baseHash + i * 32452843 + 47) / 4294967296;
+
+      const angle = baseAngle + (h1 - 0.5) * 0.52;
+      const spd = 220 + h2 * 280;
+
+      slot.active = true;
+      slot.x = px + (h3 - 0.5) * 18;
+      slot.y = py + (h1 - 0.5) * 18;
+      slot.vx = Math.cos(angle) * spd;
+      slot.vy = Math.sin(angle) * spd;
+      slot.age = 0;
+      slot.life = 0.18 + h3 * 0.16;
+      slot.baseScale = 0.68 + h2 * 0.65;
+
+      slot.sprite.tint = i === 0 ? 0xffffff : i % 2 === 0 ? THEME.cyan : 0x34d399;
+      slot.sprite.position.set(slot.x, slot.y);
+      slot.sprite.rotation = Math.atan2(slot.vy, slot.vx);
+      slot.sprite.scale.set(slot.baseScale * 1.15, slot.baseScale * 0.85);
+      slot.sprite.alpha = 1;
+      slot.sprite.visible = true;
+    }
+  }
+
   sync(dtRenderSec = FIXED_DT): void {
     const dt = Math.min(0.05, Math.max(0.004, dtRenderSec));
     for (const s of this.pool) {
