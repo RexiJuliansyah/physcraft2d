@@ -13,6 +13,7 @@ import {
   moveStageObject,
   resizeStageObject,
   rotateStageObject,
+  snapValue,
   type StageObjectKind,
   type StageSelectionRef,
 } from '../editor/stageEditorOps';
@@ -87,6 +88,7 @@ export function StageEditorOverlay() {
 
   const setSelectedRef = useStageEditorStore((s) => s.setSelectedRef);
   const setEditorCamera = useStageEditorStore((s) => s.setEditorCamera);
+  const setCursorWorldPos = useStageEditorStore((s) => s.setCursorWorldPos);
   const applyEdit = useStageEditorStore((s) => s.applyEdit);
   const beginGesture = useStageEditorStore((s) => s.beginGesture);
   const updateDraftTransient = useStageEditorStore((s) => s.updateDraftTransient);
@@ -96,6 +98,7 @@ export function StageEditorOverlay() {
   const overlayRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<ActiveDragMode | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
+  const [hoveredRef, setHoveredRef] = useState<StageSelectionRef | null>(null);
   const [viewportMetrics, setViewportMetrics] = useState<{
     readonly width: number;
     readonly height: number;
@@ -283,9 +286,8 @@ export function StageEditorOverlay() {
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
-    if (!drag) return;
 
-    if (drag.type === 'pan') {
+    if (drag?.type === 'pan') {
       const dxCss = e.clientX - drag.startClientX;
       const dyCss = e.clientY - drag.startClientY;
       const cssPerWorldPx = Math.max(1e-4, tf.scale / PIXELS_PER_METER);
@@ -298,6 +300,23 @@ export function StageEditorOverlay() {
     }
 
     const pt = clientToWorld(e.clientX, e.clientY);
+    const displayX = snapStepM > 0 ? snapValue(pt.x, snapStepM) : Math.round(pt.x * 10) / 10;
+    const displayY = snapStepM > 0 ? snapValue(pt.y, snapStepM) : Math.round(pt.y * 10) / 10;
+    setCursorWorldPos({ x: displayX, y: displayY });
+
+    if (!drag) {
+      const tolM = Math.max(0.4, 10 / Math.max(1, tf.scale));
+      const hit = hitTestStageObjects(draft, pt.x, pt.y, tolM);
+      setHoveredRef((prev) => {
+        if (prev === null && hit === null) return prev;
+        if (prev !== null && hit !== null && prev.kind === hit.kind && prev.id === hit.id) {
+          return prev;
+        }
+        return hit;
+      });
+      return;
+    }
+
     const currentDraft = useStageEditorStore.getState().draftBlueprint;
 
     if (drag.type === 'move') {
@@ -356,6 +375,11 @@ export function StageEditorOverlay() {
     }
   };
 
+  const handlePointerLeave = () => {
+    setHoveredRef(null);
+    setCursorWorldPos(null);
+  };
+
   const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
     e.preventDefault();
     const pt = clientToWorld(e.clientX, e.clientY);
@@ -405,6 +429,20 @@ export function StageEditorOverlay() {
   const selDeg = selGeom ? (selGeom.angle * 180) / Math.PI : 0;
   const rotHandleDistPx = selGeom ? selW * 0.5 + 26 : 30;
 
+  const isHoverSameAsSelected =
+    hoveredRef !== null &&
+    selectedRef !== null &&
+    hoveredRef.kind === selectedRef.kind &&
+    hoveredRef.id === selectedRef.id;
+  const hoverGeom =
+    hoveredRef && !isHoverSameAsSelected && !isCanvasDragging
+      ? getStageObjectGeometry(draft, hoveredRef)
+      : null;
+  const hoverCenter = hoverGeom ? worldToCss(hoverGeom.x, hoverGeom.y) : null;
+  const hoverW = hoverGeom ? Math.max(12, hoverGeom.width * tf.scale) : 0;
+  const hoverH = hoverGeom ? Math.max(12, hoverGeom.height * tf.scale) : 0;
+  const hoverDeg = hoverGeom ? (hoverGeom.angle * 180) / Math.PI : 0;
+
   return (
     <div
       ref={overlayRef}
@@ -413,11 +451,16 @@ export function StageEditorOverlay() {
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      onPointerLeave={handlePointerLeave}
       onWheel={handleWheel}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
       className={`absolute inset-0 z-20 overflow-hidden select-none ${
-        spacePressed ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
+        spacePressed
+          ? 'cursor-grab active:cursor-grabbing'
+          : hoveredRef
+            ? 'cursor-pointer'
+            : 'cursor-default'
       }`}
     >
       <svg
@@ -575,7 +618,44 @@ export function StageEditorOverlay() {
           );
         })}
 
-        {/* 3. Selected Object Vector Guide + Transform Gizmo */}
+        {/* 3. Subtle Cyan Hover Highlight (before click) */}
+        {hoverGeom && hoverCenter ? (
+          <g
+            data-testid="stage-hover-outline"
+            transform={`translate(${hoverCenter.x}, ${hoverCenter.y}) rotate(${hoverDeg})`}
+            className="pointer-events-none"
+          >
+            {hoverGeom.isCircular ? (
+              <circle
+                cx={0}
+                cy={0}
+                r={hoverW * 0.5 + 2}
+                fill="#22d3ee"
+                fillOpacity={0.06}
+                stroke="#22d3ee"
+                strokeOpacity={0.55}
+                strokeWidth={1.5}
+                strokeDasharray="4 3"
+              />
+            ) : (
+              <rect
+                x={-hoverW * 0.5 - 2}
+                y={-hoverH * 0.5 - 2}
+                width={hoverW + 4}
+                height={hoverH + 4}
+                rx={3}
+                fill="#22d3ee"
+                fillOpacity={0.06}
+                stroke="#22d3ee"
+                strokeOpacity={0.55}
+                strokeWidth={1.5}
+                strokeDasharray="4 3"
+              />
+            )}
+          </g>
+        ) : null}
+
+        {/* 4. Selected Object Vector Guide + Transform Gizmo */}
         {selGeom && selCenter && selectedRef ? (
           <g>
             {/* Directional Stroke / Patrol Rail / Airflow / Closing Wall Advance Vector */}

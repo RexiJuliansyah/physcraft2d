@@ -102,6 +102,7 @@ export function TimelineBar() {
   const studioMode = useStageEditorStore((s) => s.studioMode);
   const draftBlueprint = useStageEditorStore((s) => s.draftBlueprint);
   const editorZoom = useStageEditorStore((s) => s.editorZoom);
+  const cursorWorldPos = useStageEditorStore((s) => s.cursorWorldPos);
   const applyEdit = useStageEditorStore((s) => s.applyEdit);
 
   const runState = useStudioStore((s) => s.telemetry.runState);
@@ -401,9 +402,20 @@ export function TimelineBar() {
               </button>
             </div>
 
-            <div className="font-mono text-[11px] text-text-muted tabular-nums">
-              Arena: {Number(draftBlueprint.width.toFixed(1))}m ×{' '}
-              {Number(draftBlueprint.height.toFixed(1))}m ({draftBlueprint.orientation})
+            <div className="flex items-center gap-3 font-mono text-[11px] text-text-muted tabular-nums">
+              <span data-testid="editor-cursor-readout">
+                Cursor:{' '}
+                <span className="text-cyan-300/90">
+                  {cursorWorldPos
+                    ? `${cursorWorldPos.x.toFixed(1)}m, ${cursorWorldPos.y.toFixed(1)}m`
+                    : '--, --'}
+                </span>
+              </span>
+              <span className="text-border-active">•</span>
+              <span>
+                Arena: {Number(draftBlueprint.width.toFixed(1))}m ×{' '}
+                {Number(draftBlueprint.height.toFixed(1))}m ({draftBlueprint.orientation})
+              </span>
             </div>
           </div>
         </div>

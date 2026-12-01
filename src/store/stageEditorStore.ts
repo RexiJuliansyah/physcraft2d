@@ -5,13 +5,49 @@ import {
   type EditorSnapStep,
   type StageSelectionRef,
 } from '../editor/stageEditorOps';
-import { cloneStageBlueprint, type StageBlueprint } from '../obstacles/StageBlueprint';
+import {
+  cloneStageBlueprint,
+  deserializeStageBlueprint,
+  serializeStageBlueprint,
+  type StageBlueprint,
+} from '../obstacles/StageBlueprint';
 
 export type StudioMode = 'simulate' | 'editor';
 
+export const STAGE_EDITOR_DRAFT_STORAGE_KEY = 'physcraft.stageEditor.draft.v1';
 export const EDITOR_HISTORY_CAP = 50;
 export const EDITOR_ZOOM_MIN = 0.25;
 export const EDITOR_ZOOM_MAX = 3.0;
+
+export interface EditorCursorPos {
+  readonly x: number;
+  readonly y: number;
+}
+
+function loadPersistedDraftBlueprint(): StageBlueprint {
+  if (typeof window === 'undefined') {
+    return createStarterStageBlueprint('horizontal');
+  }
+  try {
+    const raw = window.localStorage.getItem(STAGE_EDITOR_DRAFT_STORAGE_KEY);
+    if (raw) {
+      const parsed = deserializeStageBlueprint(raw);
+      if (parsed.ok) return parsed.blueprint;
+    }
+  } catch {
+    // Ignore storage access errors (private browsing / restricted storage)
+  }
+  return createStarterStageBlueprint('horizontal');
+}
+
+function savePersistedDraftBlueprint(bp: StageBlueprint): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(STAGE_EDITOR_DRAFT_STORAGE_KEY, serializeStageBlueprint(bp));
+  } catch {
+    // Ignore quota or private-mode errors
+  }
+}
 
 function blueprintsEqual(a: StageBlueprint, b: StageBlueprint): boolean {
   if (a === b) return true;
@@ -37,6 +73,8 @@ export interface StageEditorState {
   isCanvasDragging: boolean;
   /** Snapshot captured on `beginGesture()` for atomic single-entry Undo commits. */
   gestureBaseline: StageBlueprint | null;
+  /** Live pointer world coordinates in meters while hovering the Stage Editor canvas (zero PixiJS churn). */
+  cursorWorldPos: EditorCursorPos | null;
 
   // ---- Actions ----
   setStudioMode: (mode: StudioMode) => void;
@@ -46,6 +84,7 @@ export interface StageEditorState {
   setGridEnabled: (enabled: boolean) => void;
   setEditorCamera: (panX: number, panY: number, zoom: number) => void;
   setJsonModalOpen: (open: boolean) => void;
+  setCursorWorldPos: (pos: EditorCursorPos | null) => void;
 
   /** Starts an atomic gesture (slider drag or canvas pointer drag); captures baseline once. */
   beginGesture: (isCanvasDrag?: boolean) => void;
@@ -61,7 +100,7 @@ export interface StageEditorState {
   redo: () => void;
 }
 
-const initialDraft = createStarterStageBlueprint('horizontal');
+const initialDraft = loadPersistedDraftBlueprint();
 
 export const useStageEditorStore = create<StageEditorState>((set) => ({
   studioMode: 'simulate',
@@ -77,12 +116,14 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
   jsonModalOpen: false,
   isCanvasDragging: false,
   gestureBaseline: null,
+  cursorWorldPos: null,
 
   setStudioMode: (studioMode) => {
     set((s) => ({
       studioMode,
       isCanvasDragging: false,
       gestureBaseline: null,
+      cursorWorldPos: studioMode === 'editor' ? s.cursorWorldPos : null,
       jsonModalOpen: studioMode === 'editor' ? s.jsonModalOpen : false,
     }));
   },
@@ -116,6 +157,18 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
 
   setJsonModalOpen: (jsonModalOpen) => {
     set({ jsonModalOpen });
+  },
+
+  setCursorWorldPos: (pos) => {
+    set((s) => {
+      if (pos === null) {
+        return s.cursorWorldPos === null ? s : { cursorWorldPos: null };
+      }
+      if (s.cursorWorldPos && s.cursorWorldPos.x === pos.x && s.cursorWorldPos.y === pos.y) {
+        return s;
+      }
+      return { cursorWorldPos: pos };
+    });
   },
 
   beginGesture: (isCanvasDrag = false) => {
@@ -229,3 +282,33 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
     });
   },
 }));
+
+// Auto-persist draftBlueprint to localStorage (debounced 400ms + flush on beforeunload)
+if (typeof window !== 'undefined') {
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingDraft: StageBlueprint | null = null;
+
+  useStageEditorStore.subscribe((curr, prev) => {
+    if (curr.draftBlueprint === prev.draftBlueprint) return;
+    pendingDraft = curr.draftBlueprint;
+    if (persistTimer !== null) clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (pendingDraft) {
+        savePersistedDraftBlueprint(pendingDraft);
+        pendingDraft = null;
+      }
+    }, 400);
+  });
+
+  window.addEventListener('beforeunload', () => {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (pendingDraft) {
+      savePersistedDraftBlueprint(pendingDraft);
+      pendingDraft = null;
+    }
+  });
+}

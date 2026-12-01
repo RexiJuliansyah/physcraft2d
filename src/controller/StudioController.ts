@@ -895,8 +895,8 @@ class StudioControllerImpl {
     const canvasH = this.renderer?.height ?? 1080;
     const arenaPxW = Math.max(1, bp.width * PIXELS_PER_METER);
     const arenaPxH = Math.max(1, bp.height * PIXELS_PER_METER);
-    const padX = Math.max(110, canvasW * 0.08);
-    const padY = Math.max(96, canvasH * 0.09);
+    const padX = Math.max(72, canvasW * 0.08);
+    const padY = Math.max(72, canvasH * 0.08);
     const fitZoom = Math.min(
       (canvasW - padX * 2) / arenaPxW,
       (canvasH - padY * 2) / arenaPxH,
