@@ -29,10 +29,22 @@ export type RuleId =
   | 'blackHole'
   | 'gravityFlip'
   | 'laserSweeper'
-  | 'sawblades';
+  | 'sawblades'
+  | 'windZones';
 export type SawbladeState = 'inactive' | 'deploying' | 'active';
 export type SawbladeOrientationCode = 0 | 1 | 2;
 export type SawbladeOrientationSetting = 'auto' | 'horizontal' | 'vertical';
+export type WindDirectionCode = 0 | 1 | 2 | 3 | 4;
+export type WindDirectionSetting = 'auto' | 'up' | 'left' | 'right' | 'down';
+
+export interface WindZonesRuleParams {
+  count: number; // 1–6
+  onsetTime: number; // 0–120 s
+  strength: number; // 8–34 m/s²
+  direction: WindDirectionCode; // 0 = auto, 1 = up, 2 = left, 3 = right, 4 = down
+  pulseSec: number; // 0 = steady continuous, > 0 = cyclic gusting period (0–12 s)
+  jetSpan: number; // 0.25–0.75 fraction of arena cross-span
+}
 
 export interface SawbladesRuleParams {
   count: number; // 1–6
@@ -298,6 +310,7 @@ export interface HazardRenderState {
   readonly gravityFlip: GravityFlipViewState | null;
   readonly laserSweeper: LaserSweeperViewState | null;
   readonly sawblades?: readonly SawbladeObstacle[];
+  readonly windZones?: readonly WindZoneObstacle[];
 }
 
 export type RunState = 'running' | 'paused' | 'winner' | 'exporting';
@@ -364,6 +377,7 @@ export interface RuleHazardInfo {
   readonly gravityFlip?: GravityFlipViewState | null;
   readonly laserSweeper?: LaserSweeperViewState | null;
   readonly sawblades?: readonly SawbladeObstacle[];
+  readonly windZones?: readonly WindZoneObstacle[];
 }
 
 export interface RulePlugin {
@@ -394,7 +408,8 @@ export type ObstacleKind =
   | 'peg'
   | 'piston'
   | 'boostPad'
-  | 'sawblade';
+  | 'sawblade'
+  | 'windZone';
 
 export interface Bounds {
   minX: number;
@@ -406,7 +421,7 @@ export interface Bounds {
 /** Static obstacle polygon in world meters (closed, convex). */
 export interface StaticObstacleShape {
   readonly id: number;
-  readonly kind: Exclude<ObstacleKind, 'spinner' | 'piston' | 'boostPad' | 'sawblade'>;
+  readonly kind: Exclude<ObstacleKind, 'spinner' | 'piston' | 'boostPad' | 'sawblade' | 'windZone'>;
   readonly points: readonly Vec2[];
 }
 
@@ -504,6 +519,40 @@ export interface SawbladeObstacle {
   state: SawbladeState;
 }
 
+/**
+ * Stage-Editor-ready multi-instance directional Wind / Air Jet Zone (world meters).
+ * Fully JSON-serializable; `angle === Math.atan2(dirY, dirX)` strictly so hitbox,
+ * turbine nozzle housing, and aerodynamic wind streaks stay 100% aligned.
+ */
+export interface WindZoneObstacle {
+  readonly id: number;
+  readonly kind: 'windZone';
+  /** Zone center X/Y in world meters. */
+  readonly x: number;
+  readonly y: number;
+  /** Jet length along flow axis `(dirX, dirY)` in world meters. */
+  readonly width: number;
+  /** Jet breadth perpendicular to flow axis in world meters. */
+  readonly height: number;
+  /** Normalized unit flow direction vector. */
+  readonly dirX: number;
+  readonly dirY: number;
+  /** Exact orientation angle `Math.atan2(dirY, dirX)` in radians. */
+  readonly angle: number;
+  /** Wind acceleration in world m/s² (bounded 6–38 m/s²). */
+  readonly accel: number;
+  /** Cyclic gust period in seconds (`0` = steady continuous airflow). */
+  readonly pulseIntervalSec: number;
+  /** Active duty cycle fraction (`0.25`–`1.0`; `1.0` when steady). */
+  readonly dutyCycle: number;
+  /** Deterministic cycle phase offset in seconds. */
+  readonly phaseOffset: number;
+  /** Guardrail #1: true once deployed (`simTime >= onsetTime`); keeps turbine mounted during pulse troughs. */
+  deployed: boolean;
+  /** Current deterministic gust strength (`0..1`). */
+  intensity: number;
+}
+
 export interface Arena {
   readonly presetId: ObstaclePresetId;
   readonly label: string;
@@ -524,6 +573,7 @@ export interface Arena {
   readonly pistons: readonly PistonObstacle[];
   readonly boostPads: readonly BoostPadObstacle[];
   readonly sawblades: readonly SawbladeObstacle[];
+  readonly windZones: readonly WindZoneObstacle[];
   /** Drive kinematic bodies toward their pose at `nextSimTime` (called before world.step). */
   preStep(nextSimTime: number, onPistonSlam?: (piston: PistonObstacle) => void): void;
 }
@@ -547,6 +597,7 @@ export interface SimulationView {
   readonly pistons: readonly PistonObstacle[];
   readonly boostPads: readonly BoostPadObstacle[];
   readonly sawblades: readonly SawbladeObstacle[];
+  readonly windZones: readonly WindZoneObstacle[];
   readonly tick: number;
   readonly simTime: number;
   readonly seed: number;

@@ -11,6 +11,7 @@ import {
   encodeLaserSweeperMode,
   encodeLavaDirectionSetting,
   encodeSawbladeOrientation,
+  encodeWindDirection,
 } from '../src/engine/constants';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
 import {
@@ -18,6 +19,7 @@ import {
   evaluateLaserSweeperCycle,
 } from '../src/rules/LaserSweeperRule';
 import { evaluateSawbladeState, stepSawbladePose } from '../src/rules/SawbladesRule';
+import { evaluateWindZoneIntensity } from '../src/rules/WindZonesRule';
 import { RuleRegistry } from '../src/rules/RulePlugin';
 import type { RuleId, SawbladeObstacle, SimConfig } from '../src/engine/types';
 
@@ -117,6 +119,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         pistons: [],
         boostPads: [],
         sawblades: [],
+        windZones: [],
         preStep() {},
       };
     };
@@ -202,6 +205,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         pistons: [],
         boostPads: [],
         sawblades: [],
+        windZones: [],
         preStep() {},
       };
     };
@@ -297,6 +301,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         pistons: [],
         boostPads: [],
         sawblades: [],
+        windZones: [],
         preStep() {},
       };
     };
@@ -389,6 +394,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         pistons: [],
         boostPads: [],
         sawblades: [],
+        windZones: [],
         preStep() {},
       };
     };
@@ -488,6 +494,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         pistons: [],
         boostPads: [],
         sawblades: [],
+        windZones: [],
         preStep() {},
       };
     };
@@ -903,6 +910,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         pistons: [],
         boostPads: [],
         sawblades: [],
+        windZones: [],
         preStep() {},
       };
     };
@@ -1284,6 +1292,200 @@ describe('Modular Rule Stack (AC-2)', () => {
           }
         }
         testEng.dispose();
+      }
+    }
+  });
+
+  it('WindZonesRule handles steady & pulsing intensity (mounted OFF troughs), onsetTime === 0, oriented-box deflection & velocity sync, <=30 m/s clamp, wall/gantry/spawn clearance, and non-lethal rule status', async () => {
+    // 1. Pure intensity evaluator: pre-onset hidden, onsetTime === 0 smooth ramp, pulsing OFF trough stays deployed
+    const steadyZone = { pulseIntervalSec: 0, dutyCycle: 1, phaseOffset: 0 };
+    expect(evaluateWindZoneIntensity(steadyZone, 1.5, 2.0)).toEqual({ deployed: false, intensity: 0 });
+    expect(evaluateWindZoneIntensity(steadyZone, 2.175, 2.0).deployed).toBe(true);
+    expect(evaluateWindZoneIntensity(steadyZone, 2.175, 2.0).intensity).toBeCloseTo(0.5, 4);
+    expect(evaluateWindZoneIntensity(steadyZone, 3.0, 2.0)).toEqual({ deployed: true, intensity: 1 });
+
+    // Guardrail #4: onsetTime === 0 ramps smoothly from t = 0
+    expect(evaluateWindZoneIntensity(steadyZone, 0, 0)).toEqual({ deployed: true, intensity: 0 });
+    expect(evaluateWindZoneIntensity(steadyZone, 0.175, 0).deployed).toBe(true);
+    expect(evaluateWindZoneIntensity(steadyZone, 0.175, 0).intensity).toBeCloseTo(0.5, 4);
+    expect(evaluateWindZoneIntensity(steadyZone, 0.6, 0)).toEqual({ deployed: true, intensity: 1 });
+
+    // Guardrail #1: pulsing OFF trough (cyc >= period * dutyCycle = 2.4s) stays deployed === true with intensity === 0
+    const pulsingZone = { pulseIntervalSec: 4.0, dutyCycle: 0.6, phaseOffset: 0 };
+    const pulseOn = evaluateWindZoneIntensity(pulsingZone, 2.8, 2.0);
+    expect(pulseOn.deployed).toBe(true);
+    expect(pulseOn.intensity).toBeGreaterThan(0.5);
+    const pulseOff = evaluateWindZoneIntensity(pulsingZone, 5.2, 2.0); // elapsed = 3.2s >= 2.4s (OFF trough)
+    expect(pulseOff).toEqual({ deployed: true, intensity: 0 });
+
+    // 2. Non-lethal utility rule: hasEliminationRule() stays false when only windZones is enabled
+    const windOnlyCfg = makeConfig(
+      ['windZones'],
+      { count: 16, presetId: 'gravity-chamber', appendages: { legged: false, miniWheel: false, wings: false } },
+      { windZones: { count: 3, onsetTime: 0, strength: 24, pulseSec: 0, jetSpan: 0.5, direction: 0 } },
+    );
+    const windReg = new RuleRegistry();
+    const windOnlyEng = await SimulationEngine.create(buildProceduralTrack, windOnlyCfg, windReg);
+    expect(windReg.hasEliminationRule()).toBe(false);
+    expect(windOnlyEng.windZones).toHaveLength(3);
+
+    // Live count shrink immediately updates engine.windZones
+    windOnlyEng.syncRules(
+      windOnlyCfg.rules.map((r) =>
+        r.id === 'windZones' ? { ...r, params: { ...r.params, count: 1 } } : r,
+      ),
+    );
+    expect(windOnlyEng.windZones).toHaveLength(1);
+    windOnlyEng.dispose();
+
+    // 3. Guardrail #2: Oriented-box deflection, immediate e.vx/e.vy/e.speed sync, <= 30 m/s clamp & 30-tick cooldown
+    const testWindArena = ({ world, rapier }: Parameters<typeof buildProceduralTrack>[0]) => {
+      const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, 13), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, -1), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(-1, 6), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(25, 6), fixed);
+      return {
+        presetId: 'abyssal-plunge' as const,
+        label: 'Wind Test Box',
+        orientation: 'vertical' as const,
+        conveyorSpeed: 0,
+        finishLineX: null,
+        bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
+        spawn: { minX: 6, minY: 4, maxX: 18, maxY: 8 },
+        gateZoneY: 6,
+        statics: [],
+        kinematics: [],
+        pistons: [],
+        boostPads: [],
+        sawblades: [],
+        windZones: [
+          {
+            id: 1,
+            kind: 'windZone' as const,
+            x: 12,
+            y: 6,
+            width: 16,
+            height: 8,
+            dirX: 1,
+            dirY: 0,
+            angle: 0,
+            accel: 35,
+            pulseIntervalSec: 0,
+            dutyCycle: 1,
+            phaseOffset: 0,
+            deployed: true,
+            intensity: 1,
+          },
+        ],
+        preStep() {},
+      };
+    };
+
+    const gustCfg = makeConfig([], {
+      count: 16,
+      gravity: 0,
+      appendages: { legged: false, miniWheel: false, wings: false },
+    });
+    const gustEng = await SimulationEngine.create(testWindArena, gustCfg, new RuleRegistry());
+    const gustHits = new Map<number, number[]>();
+    gustEng.events.on('windGustHit', (ev) => {
+      const arr = gustHits.get(ev.entityId) ?? [];
+      arr.push(gustEng.tick);
+      gustHits.set(ev.entityId, arr);
+    });
+
+    // Step 120 ticks (2s): orbs accelerate along +X, stay <= 30 m/s, zero NaN, e.speed matches hypot(vx, vy)
+    gustEng.stepFixedBatch(120);
+    expect(gustHits.size).toBeGreaterThan(0);
+    let movedRightCount = 0;
+    for (const e of gustEng.entities) {
+      expect(Number.isFinite(e.x)).toBe(true);
+      expect(Number.isFinite(e.y)).toBe(true);
+      expect(Number.isFinite(e.vx)).toBe(true);
+      expect(Number.isFinite(e.vy)).toBe(true);
+      expect(e.speed).toBeCloseTo(Math.hypot(e.vx, e.vy), 4);
+      expect(e.speed).toBeLessThanOrEqual(30.01);
+      if (e.x > 16) movedRightCount += 1;
+    }
+    expect(movedRightCount).toBeGreaterThan(8);
+    // Verify 30-tick per-(entity, zone) cooldown
+    for (const ticks of gustHits.values()) {
+      for (let i = 1; i < ticks.length; i++) {
+        expect((ticks[i] as number) - (ticks[i - 1] as number)).toBeGreaterThanOrEqual(30);
+      }
+    }
+    gustEng.dispose();
+
+    // 4. Guardrail #4: Wall, gantry & spawn clearance across all 5 directions, count 1–6 & jetSpan 0.25–0.75
+    const dirs = ['auto', 'up', 'left', 'right', 'down'] as const;
+    for (const presetId of ['abyssal-plunge', 'gravity-chamber', 'hydraulic-crusher'] as const) {
+      for (const dir of dirs) {
+        for (const [count, jetSpan] of [
+          [1, 0.25],
+          [6, 0.75],
+        ] as const) {
+          const cfg = makeConfig(
+            ['windZones'],
+            {
+              count: 12,
+              seed: 404,
+              presetId,
+              appendages: { legged: false, miniWheel: false, wings: false },
+            },
+            {
+              windZones: {
+                count,
+                onsetTime: 0,
+                strength: 24,
+                pulseSec: 3.0,
+                jetSpan,
+                direction: encodeWindDirection(dir),
+              },
+            },
+          );
+          const eng = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+          eng.stepFixed();
+          expect(eng.windZones).toHaveLength(count);
+
+          const b = eng.arena.bounds;
+          const sp = eng.arena.spawn;
+          for (const z of eng.windZones) {
+            expect(Math.hypot(z.dirX, z.dirY)).toBeCloseTo(1, 5);
+            expect(z.deployed).toBe(true);
+            // Verify explicit direction matches requested unit vector
+            if (dir === 'up') {
+              expect(z.dirX).toBe(0);
+              expect(z.dirY).toBe(-1);
+            } else if (dir === 'down') {
+              expect(z.dirX).toBe(0);
+              expect(z.dirY).toBe(1);
+            } else if (dir === 'left') {
+              expect(z.dirX).toBe(-1);
+              expect(z.dirY).toBe(0);
+            } else if (dir === 'right') {
+              expect(z.dirX).toBe(1);
+              expect(z.dirY).toBe(0);
+            }
+
+            // World AABB half-extents of the oriented box (WIND_WALL_MARGIN_M = 0.35m)
+            const halfX = Math.abs(z.dirX) * z.width * 0.5 + Math.abs(z.dirY) * z.height * 0.5;
+            const halfY = Math.abs(z.dirY) * z.width * 0.5 + Math.abs(z.dirX) * z.height * 0.5;
+            expect(z.x - halfX).toBeGreaterThanOrEqual(b.minX + 0.35 - 1e-3);
+            expect(z.x + halfX).toBeLessThanOrEqual(b.maxX - 0.35 + 1e-3);
+            expect(z.y - halfY).toBeGreaterThanOrEqual(b.minY + 0.35 - 1e-3);
+            expect(z.y + halfY).toBeLessThanOrEqual(b.maxY - 0.35 + 1e-3);
+
+            // Strictly clear of arena.spawn AABB
+            const overlapsSpawn =
+              z.x + halfX > sp.minX + 1e-3 &&
+              z.x - halfX < sp.maxX - 1e-3 &&
+              z.y + halfY > sp.minY + 1e-3 &&
+              z.y - halfY < sp.maxY - 1e-3;
+            expect(overlapsSpawn).toBe(false);
+          }
+          eng.dispose();
+        }
       }
     }
   });

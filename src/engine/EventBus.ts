@@ -48,6 +48,14 @@ export interface SimEventMap {
     colorHex: number;
   };
   sawbladeDeploy: { readonly count: number };
+  windGustHit: {
+    readonly zoneId: number;
+    readonly entityId: number;
+    readonly x: number;
+    readonly y: number;
+    readonly dirX: number;
+    readonly dirY: number;
+  };
   stageChanged: { stage: number; label: string; triggerSlowMo: boolean };
   winnerFound: { entityId: number; name: string; colorHex: number; simTime: number; seed: number };
 }

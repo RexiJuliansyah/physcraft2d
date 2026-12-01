@@ -382,6 +382,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         pistonCount: 0,
         sawbladeCount: 0,
         sawbladeMeta: [],
+        windZoneCount: 0,
+        windZoneMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
@@ -389,6 +391,7 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         pistonPositions: new Float32Array(0),
         sawbladeState: new Uint8Array(0),
         sawbladePos: new Float32Array(0),
+        windZoneIntensity: new Uint8Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array([
           0, 0, 0, 0, 0, 0,
@@ -816,6 +819,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         pistonCount: 0,
         sawbladeCount: 0,
         sawbladeMeta: [],
+        windZoneCount: 0,
+        windZoneMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
@@ -823,6 +828,7 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         pistonPositions: new Float32Array(0),
         sawbladeState: new Uint8Array(0),
         sawbladePos: new Float32Array(0),
+        windZoneIntensity: new Uint8Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array(2 * 6),
         blackHoleMode: new Uint8Array([0, 0]),
@@ -860,6 +866,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         pistonCount: 0,
         sawbladeCount: 0,
         sawbladeMeta: [],
+        windZoneCount: 0,
+        windZoneMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
@@ -867,6 +875,7 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         pistonPositions: new Float32Array(0),
         sawbladeState: new Uint8Array(0),
         sawbladePos: new Float32Array(0),
+        windZoneIntensity: new Uint8Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array(2 * 6),
         blackHoleMode: new Uint8Array([0, 0]),
@@ -1011,6 +1020,205 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
       expect(midSaw?.prevAngle).toBe(midSaw?.angle);
       // Monotonic angle increased by ~2.8 rad over 0.2s (14 rad/s) with zero wrap glitch
       expect(Math.abs(a1 - a0)).toBeGreaterThan(2.0);
+    } finally {
+      engOn.dispose();
+    }
+  });
+
+  it('incurs 0 extra bytes when windZones disabled, counts windZoneIntensity bytes when enabled, interpolates active intensity, and snaps cleanly across 0 <-> >=1 + pulsing OFF trough (code === 1)', async () => {
+    // 1. Disabled windZones -> 0 bytes allocated & skipped in collectChunkTransferables
+    const disabledCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 101,
+      count: 10,
+      appendages: { legged: false, miniWheel: false, wings: false },
+    };
+    const engOff = await SimulationEngine.create(buildProceduralTrack, disabledCfg, new RuleRegistry());
+    try {
+      const builderOff = new ScrubChunkBuilder(
+        engOff.entities.length,
+        engOff.arena.kinematics.length,
+        4,
+        0,
+        0,
+        0,
+      );
+      builderOff.captureFrame(engOff);
+      const chunkOff = builderOff.flush();
+      expect(chunkOff).not.toBeNull();
+      if (!chunkOff) return;
+      expect(chunkOff.windZoneCount).toBe(0);
+      expect(chunkOff.windZoneIntensity.byteLength).toBe(0);
+      const transfersOff = collectChunkTransferables(chunkOff);
+      expect(transfersOff).not.toContain(chunkOff.windZoneIntensity.buffer);
+    } finally {
+      engOff.dispose();
+    }
+
+    // 2. Enabled pulsing windZones -> prebake captures windZoneMeta, accounts byteLength, and preserves
+    //    deployed === false (pre-onset), deployed === true && intensity === 0 (pulsing OFF trough), and smooth interpolation.
+    const enabledCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 16,
+      presetId: 'gravity-chamber',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) =>
+        r.id === 'windZones'
+          ? {
+              ...r,
+              enabled: true,
+              params: {
+                count: 3,
+                onsetTime: 1,
+                strength: 24,
+                pulseSec: 2.0,
+                jetSpan: 0.5,
+                direction: 0,
+              },
+            }
+          : { ...r, enabled: false },
+      ),
+    };
+
+    const msgs: PrebakeWorkerResponse[] = [];
+    await runPrebakeJob(
+      { type: 'start', jobId: 88, simConfig: enabledCfg, maxTicks: 240, sampleStrideTicks: 12 },
+      (m) => msgs.push(m),
+    );
+    const initMsg = msgs.find((m) => m.type === 'init');
+    expect(initMsg?.type).toBe('init');
+    if (initMsg?.type !== 'init') return;
+    expect(initMsg.windZoneCount).toBe(3);
+    expect(initMsg.windZoneMeta).toHaveLength(3);
+
+    const cache = new ScrubCache({
+      seed: initMsg.seed,
+      entityCount: initMsg.entityCount,
+      kinematicCount: initMsg.kinematicCount,
+      pistonCount: initMsg.pistonCount,
+      sawbladeCount: initMsg.sawbladeCount,
+      sawbladeMeta: initMsg.sawbladeMeta,
+      windZoneCount: initMsg.windZoneCount,
+      windZoneMeta: initMsg.windZoneMeta,
+      survivalRanking: initMsg.survivalRanking,
+    });
+    let windByteTotal = 0;
+    for (const m of msgs) {
+      if (m.type === 'chunk') {
+        windByteTotal += m.chunk.windZoneIntensity.byteLength;
+        const xfers = collectChunkTransferables(m.chunk);
+        expect(xfers).toContain(m.chunk.windZoneIntensity.buffer);
+        cache.appendChunk(m.chunk);
+      }
+    }
+    expect(windByteTotal).toBeGreaterThan(0);
+    expect(cache.estimatedBytes).toBeGreaterThanOrEqual(windByteTotal);
+
+    const engOn = await SimulationEngine.create(buildProceduralTrack, enabledCfg, new RuleRegistry());
+    try {
+      const scratch = cache.createScratch(
+        engOn.arena,
+        extractEntityMeta(engOn.entities),
+        engOn.cloneTimelineEvents(),
+      );
+
+      // Before onset (t = 0.4s) -> deployed: false, intensity: 0
+      const pre = cache.materializeSimulationView(0.4, scratch);
+      expect(pre?.windZones).toHaveLength(3);
+      expect(pre?.windZones[0]?.deployed).toBe(false);
+      expect(pre?.windZones[0]?.intensity).toBe(0);
+
+      // Active ramp / ON phase (t = 1.4s & 1.6s) -> deployed: true, positive intensity
+      const activeView = cache.materializeSimulationView(1.5, scratch);
+      expect(activeView?.windZones[0]?.deployed).toBe(true);
+      expect(activeView?.windZones[0]?.intensity ?? 0).toBeGreaterThan(0.5);
+
+      // Guardrail #1: synthetic 3-frame check: 0 (hidden) -> 1 (deployed idle) -> 255 (full)
+      const synth = new ScrubCache({
+        seed: 3,
+        entityCount: 0,
+        kinematicCount: 0,
+        windZoneCount: 1,
+        windZoneMeta: [
+          {
+            id: 1,
+            x: 10,
+            y: 20,
+            width: 8,
+            height: 2,
+            dirX: 1,
+            dirY: 0,
+            angle: 0,
+            accel: 22,
+            pulseIntervalSec: 3,
+            dutyCycle: 0.6,
+            phaseOffset: 0,
+          },
+        ],
+        survivalRanking: false,
+      });
+      synth.appendChunk({
+        frameCount: 3,
+        entityCount: 0,
+        kinematicCount: 0,
+        pistonCount: 0,
+        sawbladeCount: 0,
+        sawbladeMeta: [],
+        windZoneCount: 1,
+        windZoneMeta: [
+          {
+            id: 1,
+            x: 10,
+            y: 20,
+            width: 8,
+            height: 2,
+            dirX: 1,
+            dirY: 0,
+            angle: 0,
+            accel: 22,
+            pulseIntervalSec: 3,
+            dutyCycle: 0.6,
+            phaseOffset: 0,
+          },
+        ],
+        ticks: new Int32Array([0, 60, 120]),
+        simTimes: new Float32Array([0, 1, 2]),
+        entityData: new Float32Array(0),
+        spinnerAngles: new Float32Array(0),
+        pistonPositions: new Float32Array(0),
+        sawbladeState: new Uint8Array(0),
+        sawbladePos: new Float32Array(0),
+        windZoneIntensity: new Uint8Array([0, 1, 255]),
+        gateData: new Float32Array(3 * 10),
+        blackHoleData: new Float32Array(3 * 6),
+        blackHoleMode: new Uint8Array([0, 0, 0]),
+        gravityFlipPhase: new Uint8Array([0, 0, 0]),
+        gravityFlipData: new Float32Array(3 * 4),
+        laserPhase: new Uint8Array([0, 0, 0]),
+        laserMeta: new Uint8Array([0, 0, 0]),
+        laserData: new Float32Array(3 * 10),
+        lavaY: new Float32Array([Number.NaN, Number.NaN, Number.NaN]),
+        lavaDirection: new Uint8Array([0, 0, 0]),
+        lavaStage: new Uint8Array([0, 0, 0]),
+        aliveCounts: new Uint16Array([0, 0, 0]),
+        infectedCounts: new Uint16Array([0, 0, 0]),
+        top3Ids: new Int32Array([-1, -1, -1, -1, -1, -1, -1, -1, -1]),
+        bannerIndices: new Int16Array([-1, -1, -1]),
+        bannerTable: [],
+      });
+      const sScratch = synth.createScratch(engOn.arena, [], []);
+      // Across 0 -> 1 boundary: t=0.4 snaps to hidden (0), t=0.6 snaps to deployed idle (1)
+      const at04 = synth.materializeSimulationView(0.4, sScratch);
+      expect(at04?.windZones[0]?.deployed).toBe(false);
+      expect(at04?.windZones[0]?.intensity).toBe(0);
+      const at06 = synth.materializeSimulationView(0.6, sScratch);
+      expect(at06?.windZones[0]?.deployed).toBe(true);
+      expect(at06?.windZones[0]?.intensity).toBe(0);
+      // Across 1 (idle 0.0) -> 255 (full 1.0): t=1.5 smoothly interpolates intensity = 0.5 with deployed = true
+      const at15 = synth.materializeSimulationView(1.5, sScratch);
+      expect(at15?.windZones[0]?.deployed).toBe(true);
+      expect(at15?.windZones[0]?.intensity).toBeCloseTo(0.5, 4);
     } finally {
       engOn.dispose();
     }

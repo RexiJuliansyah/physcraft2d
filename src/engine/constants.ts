@@ -32,6 +32,9 @@ import type {
   SawbladesRuleParams,
   SimConfig,
   WatermarkPosition,
+  WindDirectionCode,
+  WindDirectionSetting,
+  WindZonesRuleParams,
 } from './types';
 
 /** Locked fixed physics timestep. NEVER mutate during slow-mo or fast-forward. */
@@ -43,6 +46,8 @@ export const PIXELS_PER_METER = 40;
 export const MAX_ENTITIES = 500;
 /** Hard pool ceiling for unified stage-placed + rule-spawned Circular Sawblades. */
 export const MAX_SAWBLADES = 16;
+/** Hard pool ceiling for unified stage-placed + rule-spawned Wind / Air Jet Zones. */
+export const MAX_WIND_ZONES = 12;
 
 /** Maximum ticks allowed in a single fast-forward call (safety cap: 5 simulated minutes). */
 export const MAX_FAST_FORWARD_TICKS = 60 * 300;
@@ -517,6 +522,96 @@ export function decodeSawbladesParams(
   return { count, onsetTime, radiusPx, patrolSpeed, railSpan, orientation };
 }
 
+/** Bounds for Rule Plugin #9: Wind / Air Jets (`windZones`). */
+export const WIND_ZONES_LIMITS = {
+  count: { min: 1, max: 6, step: 1 },
+  onsetTime: { min: 0, max: 120, step: 1 },
+  strength: { min: 8, max: 34, step: 1 },
+  direction: { min: 0, max: 4, step: 1 },
+  pulseSec: { min: 0, max: 12, step: 0.5 },
+  jetSpan: { min: 0.25, max: 0.75, step: 0.05 },
+} as const;
+
+export const DEFAULT_WIND_ZONES_PARAMS: Readonly<WindZonesRuleParams> = {
+  count: 3,
+  onsetTime: 2,
+  strength: 20,
+  direction: 0,
+  pulseSec: 0,
+  jetSpan: 0.45,
+};
+
+export function encodeWindDirection(setting: WindDirectionSetting): WindDirectionCode {
+  switch (setting) {
+    case 'up':
+      return 1;
+    case 'left':
+      return 2;
+    case 'right':
+      return 3;
+    case 'down':
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+export function decodeWindDirection(raw: number | undefined): WindDirectionSetting {
+  if (raw === undefined || !Number.isFinite(raw)) return 'auto';
+  const code = Math.round(raw);
+  if (code === 1) return 'up';
+  if (code === 2) return 'left';
+  if (code === 3) return 'right';
+  if (code === 4) return 'down';
+  return 'auto';
+}
+
+export function decodeWindDirectionCode(raw: number | undefined): WindDirectionCode {
+  if (raw === undefined || !Number.isFinite(raw)) return 0;
+  const code = Math.round(raw);
+  if (code === 1) return 1;
+  if (code === 2) return 2;
+  if (code === 3) return 3;
+  if (code === 4) return 4;
+  return 0;
+}
+
+export function decodeWindZonesParams(
+  params: Readonly<Record<string, number>> | undefined,
+): WindZonesRuleParams {
+  const L = WIND_ZONES_LIMITS;
+  const readNum = (key: string, fallback: number): number => {
+    const v = params?.[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  };
+  const count = Math.round(
+    clamp(readNum('count', DEFAULT_WIND_ZONES_PARAMS.count), L.count.min, L.count.max),
+  );
+  const onsetTime = clamp(
+    readNum('onsetTime', DEFAULT_WIND_ZONES_PARAMS.onsetTime),
+    L.onsetTime.min,
+    L.onsetTime.max,
+  );
+  const strength = clamp(
+    readNum('strength', DEFAULT_WIND_ZONES_PARAMS.strength),
+    L.strength.min,
+    L.strength.max,
+  );
+  const direction = decodeWindDirectionCode(params?.['direction']);
+  const pulseSec =
+    Math.round(
+      clamp(readNum('pulseSec', DEFAULT_WIND_ZONES_PARAMS.pulseSec), L.pulseSec.min, L.pulseSec.max) *
+        100,
+    ) / 100;
+  const jetSpan =
+    Math.round(
+      clamp(readNum('jetSpan', DEFAULT_WIND_ZONES_PARAMS.jetSpan), L.jetSpan.min, L.jetSpan.max) *
+        100,
+    ) / 100;
+
+  return { count, onsetTime, strength, direction, pulseSec, jetSpan };
+}
+
 export const RULE_CATALOG: readonly RuleMetadata[] = [
   {
     id: 'rising-lava',
@@ -624,6 +719,20 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'patrolSpeed', label: 'Patrol Speed', min: 0, max: 4.0, step: 0.2, defaultValue: 1.6, unit: 'rad/s' },
       { key: 'railSpan', label: 'Rail Span', min: 0.0, max: 0.8, step: 0.05, defaultValue: 0.45, unit: '' },
       { key: 'orientation', label: 'Rail', min: 0, max: 2, step: 1, defaultValue: 0, unit: '' },
+    ],
+  },
+  {
+    id: 'windZones',
+    label: 'Wind / Air Jets',
+    accentHex: '#38BDF8',
+    defaultEnabled: false,
+    params: [
+      { key: 'count', label: 'Count', min: 1, max: 6, step: 1, defaultValue: 3, unit: '' },
+      { key: 'onsetTime', label: 'Onset', min: 0, max: 120, step: 1, defaultValue: 2, unit: 's' },
+      { key: 'strength', label: 'Strength', min: 8, max: 34, step: 1, defaultValue: 20, unit: 'm/s²' },
+      { key: 'direction', label: 'Dir', min: 0, max: 4, step: 1, defaultValue: 0, unit: '' },
+      { key: 'pulseSec', label: 'Pulse', min: 0, max: 12, step: 0.5, defaultValue: 0, unit: 's' },
+      { key: 'jetSpan', label: 'Span', min: 0.25, max: 0.75, step: 0.05, defaultValue: 0.45, unit: '' },
     ],
   },
 ];
@@ -772,6 +881,14 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
       params['patrolSpeed'] = decoded.patrolSpeed;
       params['railSpan'] = decoded.railSpan;
       params['orientation'] = decoded.orientation;
+    } else if (entry.id === 'windZones') {
+      const decoded = decodeWindZonesParams(params);
+      params['count'] = decoded.count;
+      params['onsetTime'] = decoded.onsetTime;
+      params['strength'] = decoded.strength;
+      params['direction'] = decoded.direction;
+      params['pulseSec'] = decoded.pulseSec;
+      params['jetSpan'] = decoded.jetSpan;
     }
   }
   return { id: entry.id, enabled: entry.enabled, params };

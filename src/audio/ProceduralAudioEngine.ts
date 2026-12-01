@@ -12,6 +12,7 @@ const MAX_CONCURRENT_COLLISION_VOICES = 12;
 const MAX_CONCURRENT_BOOST_VOICES = 4;
 const MAX_CONCURRENT_LASER_VOICES = 4;
 const MAX_CONCURRENT_SAW_VOICES = 4;
+const MAX_CONCURRENT_WIND_VOICES = 3;
 const PITCH_BAND_COOLDOWN_MS = 25;
 const MIN_COLLISION_IMPULSE = 1.6;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_MS = 45;
@@ -25,6 +26,7 @@ const LASER_ELIM_COOLDOWN_MS = 45;
 const LASER_DEFLECT_COOLDOWN_MS = 40;
 const SAW_DEPLOY_COOLDOWN_MS = 120;
 const SAW_SLICE_COOLDOWN_MS = 45;
+const WIND_GUST_COOLDOWN_MS = 75;
 
 /**
  * Live Web Audio API procedural sound engine.
@@ -49,6 +51,7 @@ export class ProceduralAudioEngine {
   private activeBoostVoices = 0;
   private activeLaserVoices = 0;
   private activeSawVoices = 0;
+  private activeWindVoices = 0;
   private readonly bandLastPlayedMs = new Float64Array(8);
   private lastElimSoundMs = 0;
   private lastBlackHoleSlingshotMs = 0;
@@ -62,6 +65,7 @@ export class ProceduralAudioEngine {
   private lastLaserDeflectMs = 0;
   private lastSawDeployMs = 0;
   private lastSawSliceMs = 0;
+  private lastWindGustMs = 0;
   private disposed = false;
 
   private readonly onVisibilityChange = (): void => {
@@ -482,6 +486,40 @@ export class ProceduralAudioEngine {
       this.ctx.currentTime,
       this.noiseBuffer ?? undefined,
     );
+  }
+
+  /** 75ms cooldown + 3-voice concurrency cap cleanly decremented in `onended`. */
+  playWindGust(): void {
+    if (
+      this.disposed ||
+      !this.enabled ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      this.config.collisionPop <= 0
+    ) {
+      return;
+    }
+    if (this.activeWindVoices >= MAX_CONCURRENT_WIND_VOICES) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastWindGustMs < WIND_GUST_COOLDOWN_MS) return;
+    this.lastWindGustMs = nowMs;
+    const osc = synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'windGust' },
+      this.config,
+      this.ctx.currentTime,
+      this.noiseBuffer ?? undefined,
+    );
+    if (osc) {
+      this.activeWindVoices += 1;
+      osc.onended = () => {
+        this.activeWindVoices = Math.max(0, this.activeWindVoices - 1);
+      };
+    }
   }
 
   playStageChanged(stage: number): void {

@@ -741,4 +741,63 @@ describe('Config JSON Portability & Schema Validation', () => {
       expect(legacy.bundle.simConfig.rules.some((r) => r.id === 'sawblades')).toBe(false);
     }
   });
+
+  it('supports windZones rule round-trip, clamps bounds, coerces string direction, and preserves legacy v1 JSON', () => {
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 55,
+        rules: [
+          {
+            id: 'windZones',
+            enabled: true,
+            params: {
+              count: 99, // clamps to 6
+              onsetTime: -5, // clamps to 0
+              strength: 99, // clamps to 34
+              pulseSec: 25, // clamps to 12
+              jetSpan: 1.5, // clamps to 0.75
+              direction: 'left', // coerces to 2
+            },
+          },
+        ],
+      },
+    });
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const wz = parsed.bundle.simConfig.rules.find((r) => r.id === 'windZones');
+      expect(wz).toBeDefined();
+      expect(wz?.enabled).toBe(true);
+      expect(wz?.params).toEqual({
+        count: 6,
+        onsetTime: 0,
+        strength: 34,
+        pulseSec: 12,
+        jetSpan: 0.75,
+        direction: 2,
+      });
+
+      const reparsed = parseStudioConfigJson(serializeStudioConfig(parsed.bundle));
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.bundle.simConfig.rules).toEqual(parsed.bundle.simConfig.rules);
+      }
+    }
+
+    // Legacy v1 JSON without windZones parses cleanly
+    const legacy = parseStudioConfigJson(
+      JSON.stringify({
+        version: STUDIO_CONFIG_VERSION,
+        simConfig: {
+          seed: 9421,
+          rules: [{ id: 'rising-lava', enabled: true, params: { baseSpeed: 2.8, onsetTime: 25 } }],
+        },
+      }),
+    );
+    expect(legacy.ok).toBe(true);
+    if (legacy.ok) {
+      expect(legacy.bundle.simConfig.rules.some((r) => r.id === 'windZones')).toBe(false);
+    }
+  });
 });

@@ -322,6 +322,17 @@ export class PixiRenderer {
     this.triggerShake(0.14, 'collision');
   }
 
+  /** Deterministic ice-blue/white aerodynamic puff when an orb catches a Wind / Air Jet gust. */
+  notifyWindGustHit(
+    worldX: number,
+    worldY: number,
+    dirX: number,
+    dirY: number,
+    tickSalt: number,
+  ): void {
+    this.sparks.emitWindPuff(worldX, worldY, dirX, dirY, tickSalt);
+  }
+
   /** Peak-clamped screen-space trauma trigger (0..1) applied only to `worldContainer`. */
   triggerShake(targetTrauma: number, category: ShakeCategory = 'milestone'): void {
     this.shake.trigger(targetTrauma, category);

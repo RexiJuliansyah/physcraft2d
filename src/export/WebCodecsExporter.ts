@@ -157,6 +157,13 @@ export interface ExportRenderTarget {
     colorHex: number,
     tickSalt: number,
   ): void;
+  notifyWindGustHit?(
+    worldX: number,
+    worldY: number,
+    dirX: number,
+    dirY: number,
+    tickSalt: number,
+  ): void;
   triggerShake(intensity: number, category?: ShakeCategory): void;
   renderFrame(alpha: number, dtRenderSec?: number, advanceCamera?: boolean): void;
 }
@@ -426,6 +433,12 @@ export async function runWebCodecsExport(
     exportEngine.events.on('sawbladeDeploy', () => {
       if (hasAudio) {
         cueRecorder.recordSawDeploy(currentOutputTimeSec);
+      }
+    }),
+    exportEngine.events.on('windGustHit', (ev) => {
+      renderer.notifyWindGustHit?.(ev.x, ev.y, ev.dirX, ev.dirY, exportEngine.tick);
+      if (hasAudio) {
+        cueRecorder.recordWindGust(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('eliminated', (ev) => {

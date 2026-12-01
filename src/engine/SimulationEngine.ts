@@ -9,6 +9,7 @@ import {
   FIXED_DT,
   MAX_FAST_FORWARD_TICKS,
   MAX_SAWBLADES,
+  MAX_WIND_ZONES,
   PIXELS_PER_METER,
   clamp,
   sanitizeConfig,
@@ -32,6 +33,7 @@ import type {
   SimConfig,
   SimulationView,
   TimelineEvent,
+  WindZoneObstacle,
   WinnerRecord,
 } from './types';
 
@@ -39,10 +41,12 @@ type EventQueue = InstanceType<typeof RAPIER.EventQueue>;
 
 /** Consecutive low-speed ticks (1.5s) before applying deterministic anti-stall nudge above basin. */
 const IDLE_NUDGE_THRESHOLD_TICKS = 90;
-/** Hard maximum entity speed (m/s) enforced on Boost Pad launches to prevent wall tunneling. */
+/** Hard maximum entity speed (m/s) enforced on Boost Pad & Wind Zone forces to prevent wall tunneling. */
 const MAX_BOOST_SPEED_MPS = 30.0;
 /** Fraction of velocity perpendicular to the boost pad launch axis retained on launch. */
 const BOOST_PERP_RETENTION = 0.35;
+/** Per-(entityId, zoneId) windGustHit event cooldown in fixed 60 Hz ticks (0.5s). */
+const WIND_GUST_HIT_COOLDOWN_TICKS = 30;
 
 export interface RuleRunner {
   load(config: RuleStackConfig): void;
@@ -99,8 +103,12 @@ export class SimulationEngine implements SimulationView {
   private readonly pendingRadius = new Map<number, number>();
   /** Per-(entityId, padId) deterministic cooldown map keyed by `entityId * 4096 + padId`. */
   private readonly boostPadCooldowns = new Map<number, number>();
+  /** Per-(entityId, zoneId) deterministic windGustHit cooldown map keyed by `entityId * 4096 + zoneId`. */
+  private readonly windGustCooldowns = new Map<number, number>();
   /** Guardrail #2: reusable zero-allocation unified buffer of stage + rule sawblades (cap 16). */
   private readonly mergedSawblades: SawbladeObstacle[] = [];
+  /** Reusable zero-allocation unified buffer of stage + rule wind zones (cap 12). */
+  private readonly mergedWindZones: WindZoneObstacle[] = [];
 
   private constructor(
     private readonly arenaFactory: ArenaFactory,
@@ -139,6 +147,9 @@ export class SimulationEngine implements SimulationView {
   }
   get sawblades(): readonly SawbladeObstacle[] {
     return this.mergedSawblades;
+  }
+  get windZones(): readonly WindZoneObstacle[] {
+    return this.mergedWindZones;
   }
   get tick(): number {
     return this.tickCount;
@@ -210,6 +221,7 @@ export class SimulationEngine implements SimulationView {
     this.pendingRemovals.clear();
     this.pendingRadius.clear();
     this.boostPadCooldowns.clear();
+    this.windGustCooldowns.clear();
 
     const radiusM = this.cfg.baseRadiusPx / PIXELS_PER_METER;
     // Fixed PRNG consumption order: 1) arena, 2) entities + appendages, 3) rule initialization.
@@ -243,6 +255,7 @@ export class SimulationEngine implements SimulationView {
       this.rules.onInit(this.buildRuleContext(world, arena));
     }
     this.refreshMergedSawblades();
+    this.refreshMergedWindZones();
   }
 
   dispose(): void {
@@ -295,6 +308,7 @@ export class SimulationEngine implements SimulationView {
       this.cfg.rules.find((r) => r.id === 'rising-lava')?.enabled ?? false;
     this.entityManager.setSurvivalRanking(risingLavaEnabled);
     this.refreshMergedSawblades();
+    this.refreshMergedWindZones();
   }
 
   // ---------------------------------------------------------------------------
@@ -347,6 +361,7 @@ export class SimulationEngine implements SimulationView {
     this.flushDeferredWorldMutations(world);
 
     this.refreshMergedSawblades();
+    this.refreshMergedWindZones();
     this.entityManager.syncCurrent(
       world,
       this.hazards,
@@ -357,6 +372,7 @@ export class SimulationEngine implements SimulationView {
     // Guardrail #2: post-step geometric pinch crush safety pass
     this.detectCrushedOrbs(arena);
     this.applyBoostPads(world, arena);
+    this.applyWindZones(world);
     this.detectSawbladeSlices();
     this.rules?.onPostStep(ctx);
     this.flushDeferredWorldMutations(world);
@@ -497,6 +513,116 @@ export class SimulationEngine implements SimulationView {
     if (ruleSaws) {
       for (let i = 0; i < ruleSaws.length && buf.length < MAX_SAWBLADES; i++) {
         buf.push(ruleSaws[i] as SawbladeObstacle);
+      }
+    }
+  }
+
+  /**
+   * Refreshes the single pre-allocated unified `mergedWindZones` buffer
+   * (`arena.windZones` + rule-spawned wind zones, capped at `MAX_WIND_ZONES = 12`, zero allocations).
+   */
+  private refreshMergedWindZones(): void {
+    const buf = this.mergedWindZones;
+    buf.length = 0;
+    const arenaZones = this.currentArena?.windZones;
+    if (arenaZones) {
+      for (let i = 0; i < arenaZones.length && buf.length < MAX_WIND_ZONES; i++) {
+        buf.push(arenaZones[i] as WindZoneObstacle);
+      }
+    }
+    const ruleZones = this.hazards.windZones;
+    if (ruleZones) {
+      for (let i = 0; i < ruleZones.length && buf.length < MAX_WIND_ZONES; i++) {
+        buf.push(ruleZones[i] as WindZoneObstacle);
+      }
+    }
+  }
+
+  /**
+   * Deterministic post-step oriented-box Wind / Air Jet force pass (Guardrail #2).
+   * Iterates alive entities in ascending `id` order against active wind zones (`intensity > 0.02`),
+   * applies nozzle-to-tail falloff (`1.0 -> 0.6`), wakes Rapier bodies, clamps total speed `<= 30 m/s`,
+   * immediately refreshes `e.vx / e.vy / e.speed`, and emits rate-limited `'windGustHit'`.
+   */
+  private applyWindZones(world: RapierWorld): void {
+    const zones = this.mergedWindZones;
+    if (zones.length === 0) return;
+
+    const tick = this.tickCount;
+    const entities = this.entityManager.all;
+
+    for (let ei = 0; ei < entities.length; ei++) {
+      const e = entities[ei] as EntityRecord;
+      if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+
+      const rPad = e.radius * 0.5;
+      let body: ReturnType<RapierWorld['getRigidBody']> | null = null;
+      let vx = e.vx;
+      let vy = e.vy;
+      let modified = false;
+
+      for (let zi = 0; zi < zones.length; zi++) {
+        const z = zones[zi] as WindZoneObstacle;
+        if (!z.deployed || z.intensity <= 0.02) continue;
+
+        const halfW = z.width * 0.5;
+        const halfH = z.height * 0.5;
+        const dx = e.x - z.x;
+        const dy = e.y - z.y;
+        // Exact local projection (Guardrail #2): lx along (dirX, dirY), ly perpendicular
+        const lx = dx * z.dirX + dy * z.dirY;
+        const ly = -dx * z.dirY + dy * z.dirX;
+        if (Math.abs(lx) > halfW + rPad || Math.abs(ly) > halfH + rPad) continue;
+
+        if (!body) {
+          body = world.getRigidBody(e.bodyHandle);
+          if (!body) break;
+          const v = body.linvel();
+          vx = Number.isFinite(v.x) ? v.x : 0;
+          vy = Number.isFinite(v.y) ? v.y : 0;
+        }
+
+        // Nozzle (lx = -halfW) -> 1.0 tapering smoothly to far tail (lx = +halfW) -> 0.6
+        const u = clamp((lx + halfW) / Math.max(1e-4, z.width), 0, 1);
+        const falloff = 1.0 - 0.4 * u;
+        const dv = z.accel * z.intensity * falloff * FIXED_DT;
+        vx += z.dirX * dv;
+        vy += z.dirY * dv;
+        modified = true;
+
+        const cdKey = e.id * 4096 + z.id;
+        const nextAllowed = this.windGustCooldowns.get(cdKey);
+        if (nextAllowed === undefined || tick >= nextAllowed) {
+          this.windGustCooldowns.set(cdKey, tick + WIND_GUST_HIT_COOLDOWN_TICKS);
+          this.events.emit('windGustHit', {
+            zoneId: z.id,
+            entityId: e.id,
+            x: e.x,
+            y: e.y,
+            dirX: z.dirX,
+            dirY: z.dirY,
+          });
+        }
+      }
+
+      if (modified && body) {
+        let spd = Math.hypot(vx, vy);
+        if (!Number.isFinite(spd)) {
+          vx = 0;
+          vy = 0;
+          spd = 0;
+        } else if (spd > MAX_BOOST_SPEED_MPS) {
+          const s = MAX_BOOST_SPEED_MPS / spd;
+          vx *= s;
+          vy *= s;
+          spd = MAX_BOOST_SPEED_MPS;
+        }
+        body.setLinvel({ x: vx, y: vy }, true);
+        // Guardrail #2: refresh cached entity velocity immediately on same tick
+        e.vx = vx;
+        e.vy = vy;
+        e.speed = spd;
+        if (spd >= 0.4) e.idleTicks = 0;
       }
     }
   }

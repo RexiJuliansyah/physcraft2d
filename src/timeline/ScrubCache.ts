@@ -10,6 +10,7 @@
 import {
   FIXED_DT,
   MAX_SAWBLADES,
+  MAX_WIND_ZONES,
   clamp,
   decodeBlackHoleMode,
   encodeBlackHoleMode,
@@ -34,6 +35,7 @@ import type {
   SimulationView,
   SuddenDeathGateRenderState,
   TimelineEvent,
+  WindZoneObstacle,
   WinnerRecord,
 } from '../engine/types';
 
@@ -70,6 +72,25 @@ function decodeSawbladeStateCode(code: number | undefined): SawbladeState {
   if (code === 1) return 'deploying';
   if (code === 2) return 'active';
   return 'inactive';
+}
+
+/**
+ * Guardrail #1: 1-byte Wind Zone encoding (`0` = hidden/pre-onset, `1` = deployed idle,
+ * `2..255` = deployed active with `intensity = (v - 1) / 254`).
+ */
+function encodeWindZoneByte(z: Pick<WindZoneObstacle, 'deployed' | 'intensity'> | undefined): number {
+  if (!z || !z.deployed) return 0;
+  if (z.intensity <= 1e-4) return 1;
+  return 1 + Math.max(1, Math.min(254, Math.round(clamp(z.intensity, 0, 1) * 254)));
+}
+
+function decodeWindZoneByte(code: number | undefined): {
+  readonly deployed: boolean;
+  readonly intensity: number;
+} {
+  if (!code || code <= 0) return { deployed: false, intensity: 0 };
+  if (code === 1) return { deployed: true, intensity: 0 };
+  return { deployed: true, intensity: clamp((code - 1) / 254, 0, 1) };
 }
 
 function encodeGravityFlipPhaseCode(gf: GravityFlipViewState | null): number {
@@ -147,6 +168,22 @@ export interface ScrubSawbladeMeta {
   readonly spinRadPerSec: number;
 }
 
+/** Static per-wind-zone geometry metadata (stored once per cache/chunk). */
+export interface ScrubWindZoneMeta {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly dirX: number;
+  readonly dirY: number;
+  readonly angle: number;
+  readonly accel: number;
+  readonly pulseIntervalSec: number;
+  readonly dutyCycle: number;
+  readonly phaseOffset: number;
+}
+
 /** Zero-copy transferable frame chunk produced by the pre-bake worker. */
 export interface ScrubCacheChunk {
   readonly frameCount: number;
@@ -155,6 +192,8 @@ export interface ScrubCacheChunk {
   readonly pistonCount: number;
   readonly sawbladeCount: number;
   readonly sawbladeMeta: readonly ScrubSawbladeMeta[];
+  readonly windZoneCount: number;
+  readonly windZoneMeta: readonly ScrubWindZoneMeta[];
   readonly ticks: Int32Array;
   readonly simTimes: Float32Array;
   readonly entityData: Float32Array;
@@ -162,6 +201,7 @@ export interface ScrubCacheChunk {
   readonly pistonPositions: Float32Array;
   readonly sawbladeState: Uint8Array;
   readonly sawbladePos: Float32Array;
+  readonly windZoneIntensity: Uint8Array;
   readonly gateData: Float32Array;
   readonly blackHoleData: Float32Array;
   readonly blackHoleMode: Uint8Array;
@@ -187,6 +227,8 @@ export interface ScrubCacheInit {
   readonly pistonCount?: number;
   readonly sawbladeCount?: number;
   readonly sawbladeMeta?: readonly ScrubSawbladeMeta[];
+  readonly windZoneCount?: number;
+  readonly windZoneMeta?: readonly ScrubWindZoneMeta[];
   readonly survivalRanking: boolean;
 }
 
@@ -196,6 +238,7 @@ export interface ScrubViewScratch {
   readonly kinematics: KinematicObstacle[];
   readonly pistons: PistonObstacle[];
   readonly sawblades: SawbladeObstacle[];
+  readonly windZones: WindZoneObstacle[];
   readonly arena: Arena;
   readonly ranking: number[];
   readonly seenTop: Uint8Array;
@@ -261,6 +304,31 @@ export function extractSawbladeMeta(
   return meta;
 }
 
+export function extractWindZoneMeta(
+  windZones: readonly WindZoneObstacle[],
+): ScrubWindZoneMeta[] {
+  const n = Math.min(MAX_WIND_ZONES, windZones.length);
+  const meta: ScrubWindZoneMeta[] = new Array<ScrubWindZoneMeta>(n);
+  for (let i = 0; i < n; i++) {
+    const z = windZones[i] as WindZoneObstacle;
+    meta[i] = {
+      id: z.id,
+      x: z.x,
+      y: z.y,
+      width: z.width,
+      height: z.height,
+      dirX: z.dirX,
+      dirY: z.dirY,
+      angle: z.angle,
+      accel: z.accel,
+      pulseIntervalSec: z.pulseIntervalSec,
+      dutyCycle: z.dutyCycle,
+      phaseOffset: z.phaseOffset,
+    };
+  }
+  return meta;
+}
+
 /** Returns underlying ArrayBuffers of a chunk for zero-copy `postMessage(..., transfer)`. */
 export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[] {
   const buffers: ArrayBuffer[] = [
@@ -297,6 +365,10 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
   if (chunk.sawbladePos.byteLength > 0) {
     buffers.push(chunk.sawbladePos.buffer as ArrayBuffer);
   }
+  // Guardrail #5: skip zero-byte windZoneIntensity buffer when windZoneCount === 0
+  if (chunk.windZoneIntensity.byteLength > 0) {
+    buffers.push(chunk.windZoneIntensity.buffer as ArrayBuffer);
+  }
   return buffers;
 }
 
@@ -309,10 +381,12 @@ export class ScrubChunkBuilder {
   private readonly kinematicCount: number;
   private readonly pistonCount: number;
   private readonly sawbladeCount: number;
+  private readonly windZoneCount: number;
   private readonly capacity: number;
   private count = 0;
 
   private sawbladeMeta: ScrubSawbladeMeta[] = [];
+  private windZoneMeta: ScrubWindZoneMeta[] = [];
   private ticks: Int32Array;
   private simTimes: Float32Array;
   private entityData: Float32Array;
@@ -320,6 +394,7 @@ export class ScrubChunkBuilder {
   private pistonPositions: Float32Array;
   private sawbladeState: Uint8Array;
   private sawbladePos: Float32Array;
+  private windZoneIntensity: Uint8Array;
   private gateData: Float32Array;
   private blackHoleData: Float32Array;
   private blackHoleMode: Uint8Array;
@@ -344,11 +419,13 @@ export class ScrubChunkBuilder {
     capacity = SCRUB_CHUNK_FRAMES,
     pistonCount = 0,
     sawbladeCount = 0,
+    windZoneCount = 0,
   ) {
     this.entityCount = Math.max(0, entityCount);
     this.kinematicCount = Math.max(0, kinematicCount);
     this.pistonCount = Math.max(0, pistonCount);
     this.sawbladeCount = clamp(Math.round(sawbladeCount), 0, MAX_SAWBLADES);
+    this.windZoneCount = clamp(Math.round(windZoneCount), 0, MAX_WIND_ZONES);
     this.capacity = Math.max(1, capacity);
 
     this.ticks = new Int32Array(this.capacity);
@@ -360,6 +437,7 @@ export class ScrubChunkBuilder {
     this.sawbladePos = new Float32Array(
       this.capacity * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE,
     );
+    this.windZoneIntensity = new Uint8Array(this.capacity * this.windZoneCount);
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
@@ -453,6 +531,18 @@ export class ScrubChunkBuilder {
           this.sawbladePos[off + 1] = 0;
           this.sawbladePos[off + 2] = 0;
         }
+      }
+    }
+
+    if (this.windZoneCount > 0) {
+      const zones = view.windZones;
+      const nWind = Math.min(this.windZoneCount, zones.length);
+      if (this.windZoneMeta.length === 0 && nWind > 0) {
+        this.windZoneMeta = extractWindZoneMeta(zones).slice(0, this.windZoneCount);
+      }
+      const wBase = f * this.windZoneCount;
+      for (let i = 0; i < this.windZoneCount; i++) {
+        this.windZoneIntensity[wBase + i] = encodeWindZoneByte(i < nWind ? zones[i] : undefined);
       }
     }
 
@@ -588,6 +678,8 @@ export class ScrubChunkBuilder {
       pistonCount: this.pistonCount,
       sawbladeCount: this.sawbladeCount,
       sawbladeMeta: this.sawbladeCount > 0 ? this.sawbladeMeta.slice() : [],
+      windZoneCount: this.windZoneCount,
+      windZoneMeta: this.windZoneCount > 0 ? this.windZoneMeta.slice() : [],
       ticks: exact ? this.ticks : this.ticks.slice(0, n),
       simTimes: exact ? this.simTimes : this.simTimes.slice(0, n),
       entityData: exact
@@ -605,6 +697,9 @@ export class ScrubChunkBuilder {
       sawbladePos: exact
         ? this.sawbladePos
         : this.sawbladePos.slice(0, n * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE),
+      windZoneIntensity: exact
+        ? this.windZoneIntensity
+        : this.windZoneIntensity.slice(0, n * this.windZoneCount),
       gateData: exact ? this.gateData : this.gateData.slice(0, n * SCRUB_GATE_STRIDE),
       blackHoleData: exact
         ? this.blackHoleData
@@ -638,6 +733,7 @@ export class ScrubChunkBuilder {
     this.sawbladePos = new Float32Array(
       this.capacity * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE,
     );
+    this.windZoneIntensity = new Uint8Array(this.capacity * this.windZoneCount);
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
@@ -679,9 +775,11 @@ export class ScrubCache {
   readonly kinematicCount: number;
   readonly pistonCount: number;
   readonly sawbladeCount: number;
+  readonly windZoneCount: number;
   readonly survivalRanking: boolean;
 
   private sawbladeMeta: ScrubSawbladeMeta[];
+  private windZoneMeta: ScrubWindZoneMeta[];
   private readonly chunks: ScrubCacheChunk[] = [];
   private readonly chunkStartIndex: number[] = [];
   private totalFrames = 0;
@@ -698,6 +796,8 @@ export class ScrubCache {
     this.pistonCount = Math.max(0, init.pistonCount ?? 0);
     this.sawbladeCount = clamp(Math.round(init.sawbladeCount ?? 0), 0, MAX_SAWBLADES);
     this.sawbladeMeta = init.sawbladeMeta ? init.sawbladeMeta.slice(0, this.sawbladeCount) : [];
+    this.windZoneCount = clamp(Math.round(init.windZoneCount ?? 0), 0, MAX_WIND_ZONES);
+    this.windZoneMeta = init.windZoneMeta ? init.windZoneMeta.slice(0, this.windZoneCount) : [];
     this.survivalRanking = init.survivalRanking;
   }
 
@@ -739,6 +839,9 @@ export class ScrubCache {
     if (this.sawbladeMeta.length === 0 && chunk.sawbladeMeta.length > 0) {
       this.sawbladeMeta = chunk.sawbladeMeta.slice(0, Math.max(this.sawbladeCount, chunk.sawbladeCount));
     }
+    if (this.windZoneMeta.length === 0 && chunk.windZoneMeta.length > 0) {
+      this.windZoneMeta = chunk.windZoneMeta.slice(0, Math.max(this.windZoneCount, chunk.windZoneCount));
+    }
 
     this.totalBytes +=
       chunk.ticks.byteLength +
@@ -748,6 +851,7 @@ export class ScrubCache {
       chunk.pistonPositions.byteLength +
       chunk.sawbladeState.byteLength +
       chunk.sawbladePos.byteLength +
+      chunk.windZoneIntensity.byteLength +
       chunk.gateData.byteLength +
       chunk.blackHoleData.byteLength +
       chunk.blackHoleMode.byteLength +
@@ -850,6 +954,24 @@ export class ScrubCache {
       state: 'inactive',
     }));
 
+    const windZones: WindZoneObstacle[] = this.windZoneMeta.map((m) => ({
+      id: m.id,
+      kind: 'windZone',
+      x: m.x,
+      y: m.y,
+      width: m.width,
+      height: m.height,
+      dirX: m.dirX,
+      dirY: m.dirY,
+      angle: m.angle,
+      accel: m.accel,
+      pulseIntervalSec: m.pulseIntervalSec,
+      dutyCycle: m.dutyCycle,
+      phaseOffset: m.phaseOffset,
+      deployed: false,
+      intensity: 0,
+    }));
+
     const clonedArena: Arena = {
       presetId: arena.presetId,
       label: arena.label,
@@ -864,6 +986,7 @@ export class ScrubCache {
       pistons,
       boostPads: arena.boostPads,
       sawblades: arena.sawblades,
+      windZones: arena.windZones,
       preStep: () => {
         // Read-only visual preview arena
       },
@@ -879,6 +1002,7 @@ export class ScrubCache {
       pistons,
       boostPads: arena.boostPads,
       sawblades,
+      windZones,
       tick: 0,
       simTime: 0,
       seed: this.seed,
@@ -909,6 +1033,7 @@ export class ScrubCache {
       kinematics,
       pistons,
       sawblades,
+      windZones,
       arena: clonedArena,
       ranking,
       seenTop,
@@ -1155,6 +1280,58 @@ export class ScrubCache {
         saw.y = sy;
         saw.angle = sAngle;
         saw.state = decodeSawbladeStateCode(stateCode);
+      }
+    }
+
+    // 2.6. Wind Zones (Guardrail #1: 1-byte encoding with smooth interpolation across deployed frames
+    //      and clean snap across 0 <-> >=1 onset boundary so physical turbine nozzles never pop)
+    const activeWindCount = Math.min(c0.chunk.windZoneCount, c1.chunk.windZoneCount);
+    if (activeWindCount > 0) {
+      while (
+        scratch.windZones.length < activeWindCount &&
+        scratch.windZones.length < this.windZoneMeta.length
+      ) {
+        const m = this.windZoneMeta[scratch.windZones.length] as ScrubWindZoneMeta;
+        scratch.windZones.push({
+          id: m.id,
+          kind: 'windZone',
+          x: m.x,
+          y: m.y,
+          width: m.width,
+          height: m.height,
+          dirX: m.dirX,
+          dirY: m.dirY,
+          angle: m.angle,
+          accel: m.accel,
+          pulseIntervalSec: m.pulseIntervalSec,
+          dutyCycle: m.dutyCycle,
+          phaseOffset: m.phaseOffset,
+          deployed: false,
+          intensity: 0,
+        });
+      }
+
+      const nWind = Math.min(activeWindCount, scratch.windZones.length);
+      const w0Base = c0.localIdx * c0.chunk.windZoneCount;
+      const w1Base = c1.localIdx * c1.chunk.windZoneCount;
+      const wArr0 = c0.chunk.windZoneIntensity;
+      const wArr1 = c1.chunk.windZoneIntensity;
+
+      for (let i = 0; i < nWind; i++) {
+        const zone = scratch.windZones[i] as WindZoneObstacle;
+        const code0 = wArr0[w0Base + i] ?? 0;
+        const code1 = wArr1[w1Base + i] ?? 0;
+
+        if (code0 >= 1 && code1 >= 1 && idx0 !== idx1) {
+          const d0 = decodeWindZoneByte(code0);
+          const d1 = decodeWindZoneByte(code1);
+          zone.deployed = true;
+          zone.intensity = clamp(d0.intensity + (d1.intensity - d0.intensity) * u, 0, 1);
+        } else {
+          const disc = decodeWindZoneByte(useRightDiscrete ? code1 : code0);
+          zone.deployed = disc.deployed;
+          zone.intensity = disc.intensity;
+        }
       }
     }
 

@@ -1,5 +1,6 @@
 import { COLLISION_MASK } from '../engine/CollisionGroups';
 import { stepSawbladePose } from '../rules/SawbladesRule';
+import { stepWindZoneState } from '../rules/WindZonesRule';
 import type {
   Arena,
   ArenaBuildParams,
@@ -12,6 +13,7 @@ import type {
   SawbladeObstacle,
   StaticObstacleShape,
   Vec2,
+  WindZoneObstacle,
 } from '../engine/types';
 import { OBSTACLE_PRESETS, TRACK_CONSTANTS as P } from './ObstaclePresets';
 
@@ -123,6 +125,7 @@ interface TrackBuilder {
   readonly pistons: PistonRuntime[];
   readonly boostPads: BoostPadObstacle[];
   readonly sawblades: SawbladeObstacle[];
+  readonly windZones: WindZoneObstacle[];
   addBox(
     kind: StaticObstacleShape['kind'],
     cx: number,
@@ -180,6 +183,7 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
   const pistons: PistonRuntime[] = [];
   const boostPads: BoostPadObstacle[] = [];
   const sawblades: SawbladeObstacle[] = [];
+  const windZones: WindZoneObstacle[] = [];
   let nextId = 0;
 
   const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
@@ -391,6 +395,7 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
     pistons,
     boostPads,
     sawblades,
+    windZones,
     addBox,
     addSegment,
     addPolygon,
@@ -780,6 +785,10 @@ function createArenaPreStep(b: TrackBuilder): Arena['preStep'] {
       const saw = b.sawblades[si] as SawbladeObstacle;
       stepSawbladePose(saw, nextSimTime, false);
     }
+    for (let wi = 0; wi < b.windZones.length; wi++) {
+      const zone = b.windZones[wi] as WindZoneObstacle;
+      stepWindZoneState(zone, nextSimTime, 0);
+    }
   };
 }
 
@@ -954,6 +963,7 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
     pistons: b.pistons.map((ps) => ps.obstacle),
     boostPads: b.boostPads,
     sawblades: b.sawblades,
+    windZones: b.windZones,
     preStep: createArenaPreStep(b),
   };
 }
@@ -1032,6 +1042,7 @@ export const buildProceduralTrack: ArenaFactory = (params: ArenaBuildParams): Ar
     pistons: b.pistons.map((ps) => ps.obstacle),
     boostPads: b.boostPads,
     sawblades: b.sawblades,
+    windZones: b.windZones,
     preStep: createArenaPreStep(b),
   };
 };

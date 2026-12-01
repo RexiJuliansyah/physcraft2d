@@ -779,4 +779,51 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
       b.dispose();
     }
   });
+
+  it('replays Wind / Air Jet Zones (steady & pulsing) bit-identically at 1x vs 8x on both vertical (gravity-chamber) and horizontal (hydraulic-crusher) arenas', async () => {
+    for (const presetId of ['gravity-chamber', 'hydraulic-crusher'] as const) {
+      for (const pulseSec of [0, 3.0] as const) {
+        const cfg: SimConfig = {
+          ...DEFAULT_SIM_CONFIG,
+          seed: 7742,
+          count: 60,
+          presetId,
+          appendages: { legged: false, miniWheel: false, wings: false },
+          rules: createDefaultRuleStack().map((r) =>
+            r.id === 'windZones'
+              ? {
+                  ...r,
+                  enabled: true,
+                  params: {
+                    count: 4,
+                    onsetTime: 1,
+                    strength: 24,
+                    pulseSec,
+                    jetSpan: 0.5,
+                    direction: 0,
+                  },
+                }
+              : { ...r, enabled: false },
+          ),
+        };
+
+        const a = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+        const b = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+        const gustsA: number[] = [];
+        const gustsB: number[] = [];
+        a.events.on('windGustHit', (ev) => gustsA.push(a.tick * 10000 + ev.entityId * 16 + ev.zoneId));
+        b.events.on('windGustHit', (ev) => gustsB.push(b.tick * 10000 + ev.entityId * 16 + ev.zoneId));
+
+        runAtSpeed(a, 420, 1);
+        runAtSpeed(b, 420, 8);
+        expect(a.windZones).toHaveLength(4);
+        expect(gustsA.length).toBeGreaterThan(0);
+        expect(gustsB).toEqual(gustsA);
+        expect(b.windZones).toEqual(a.windZones);
+        expect(fingerprint(b)).toEqual(fingerprint(a));
+        a.dispose();
+        b.dispose();
+      }
+    }
+  });
 });

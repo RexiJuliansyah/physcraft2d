@@ -11,13 +11,14 @@ import {
   type Renderer,
   type Texture,
 } from 'pixi.js';
-import { FIXED_DT, MAX_SAWBLADES, PIXELS_PER_METER } from '../engine/constants';
+import { FIXED_DT, MAX_SAWBLADES, MAX_WIND_ZONES, PIXELS_PER_METER } from '../engine/constants';
 import type {
   Arena,
   LavaDirection,
   SawbladeObstacle,
   SimulationView,
   VisualThemeId,
+  WindZoneObstacle,
 } from '../engine/types';
 import { THEME } from './theme';
 
@@ -28,6 +29,9 @@ const BH_DUST_POOL_SIZE = 20;
 const BH_UNIT_RADIUS = 100;
 const SAW_REF_RADIUS = 40;
 const SAW_TOOTH_COUNT = 14;
+const WIND_STREAKS_PER_ZONE = 8;
+const WIND_BP_ARROWS_PER_ZONE = 4;
+const WIND_NOZZLE_THICKNESS_PX = 24;
 const GF_STREAK_POOL_SIZE = 28;
 const GF_BP_ARROW_POOL_SIZE = 16;
 const GF_RAIL_WIDTH_PX = 52;
@@ -120,6 +124,36 @@ interface SawbladeVisualSlot {
   readonly bpBladeRoot: Container;
   readonly bpDeployRing: Graphics;
   readonly bpBladeDisc: Graphics;
+}
+
+interface WindStreakSlot {
+  readonly sprite: Sprite;
+  readonly laneYNorm: number; // -0.5..+0.5 perpendicular offset fraction
+  readonly phase: number; // 0..1 deterministic phase
+  readonly speedMul: number;
+  readonly scaleX: number;
+}
+
+interface WindZoneVisualSlot {
+  // 2.5D Sci-Fi nodes
+  readonly sciFiRoot: Container;
+  readonly corridorSprite: Sprite;
+  readonly nozzleGroup: Container;
+  readonly nozzleBar: Sprite;
+  readonly nozzleCapTop: Graphics;
+  readonly nozzleCapBot: Graphics;
+  readonly nozzleFan: Graphics;
+  readonly nozzleGlow: Sprite;
+  readonly streaks: readonly WindStreakSlot[];
+  // 2D Blueprint nodes
+  readonly bpRoot: Container;
+  readonly bpTopEdge: TilingSprite;
+  readonly bpBotEdge: TilingSprite;
+  readonly bpTailEdge: TilingSprite;
+  readonly bpNozzleGroup: Container;
+  readonly bpNozzleBar: Sprite;
+  readonly bpFan: Graphics;
+  readonly bpArrows: readonly Sprite[];
 }
 
 const LAVA_VERTEX_GLSL = `
@@ -289,6 +323,13 @@ export class HazardLayer {
   private readonly sawSlots: SawbladeVisualSlot[] = [];
   private sawRailTex: Texture | null = null;
 
+  // Pre-allocated Wind / Air Jet Zone container inside `underGlowContainer` (behind CreatureLayer)
+  private readonly windZoneContainer = new Container();
+  private readonly windSlots: WindZoneVisualSlot[] = [];
+  private windCorridorTex: Texture | null = null;
+  private windStreakTex: Texture | null = null;
+  private windNozzleBarTex: Texture | null = null;
+
   // Pre-allocated Industrial Laser Sweeper slots (max 2 emitters, zero per-frame redraws/allocations)
   private readonly laserSlots: LaserBeamVisualSlot[] = [];
   private laserBeamTex: Texture | null = null;
@@ -360,7 +401,12 @@ export class HazardLayer {
       this.bhBpCoreStrokeG,
     );
     this.blackHoleContainer.addChild(this.bhSciFiContainer, this.bhBlueprintContainer);
-    this.underGlowContainer.addChild(this.gravityFluxContainer, this.blackHoleContainer);
+    this.windZoneContainer.visible = false;
+    this.underGlowContainer.addChild(
+      this.gravityFluxContainer,
+      this.windZoneContainer,
+      this.blackHoleContainer,
+    );
 
     this.bpLavaContainer.visible = false;
     this.sawbladeContainer.visible = false;
@@ -521,6 +567,9 @@ export class HazardLayer {
 
     // 9. Pre-build fixed 16-slot Circular Sawblade pool at canonical 40px ref radius (Guardrail #1)
     this.initSawbladeAssets(renderer);
+
+    // 10. Pre-build fixed 12-slot Wind / Air Jet Zone pool behind CreatureLayer (Guardrails #1 & #3)
+    this.initWindZoneAssets(renderer);
   }
 
   /**
@@ -1073,6 +1122,227 @@ export class HazardLayer {
     }
   }
 
+  /**
+   * Guardrails #1 & #3: Pre-allocates `MAX_WIND_ZONES = 12` turbine air-jet assemblies once
+   * inside `underGlowContainer` (zero per-frame `.clear()`, fixed upstream nozzle thickness,
+   * aspect-correct fan emblem, and 8 pure `visualSimTime`-driven wind streaks per zone).
+   */
+  private initWindZoneAssets(renderer: Renderer): void {
+    // 10a. Pre-bake soft directional airflow corridor texture (64x64: bright near nozzle x=0 -> fades to tail x=64)
+    const corrG = new Graphics();
+    const cols = 16;
+    const rows = 16;
+    const cw = 64 / cols;
+    const ch = 64 / rows;
+    for (let cx = 0; cx < cols; cx++) {
+      const tx = (cx + 0.5) / cols; // 0 at nozzle -> 1 at far tail
+      const alongAlpha = (1 - tx * 0.72) * (1 - tx * 0.35);
+      for (let cy = 0; cy < rows; cy++) {
+        const ty = Math.abs((cy + 0.5) / rows - 0.5) * 2; // 0 at center -> 1 at edge
+        const edgeFade = Math.max(0, 1 - ty * ty);
+        const alpha = alongAlpha * edgeFade * 0.24;
+        if (alpha > 0.004) {
+          corrG
+            .rect(cx * cw, cy * ch, cw + 0.5, ch + 0.5)
+            .fill({ color: 0x38bdf8, alpha });
+        }
+      }
+    }
+    // Crisp glowing side boundary rails along top & bottom edges of corridor
+    corrG
+      .rect(0, 1, 64, 1.5)
+      .fill({ color: 0x7dd3fc, alpha: 0.28 })
+      .rect(0, 61.5, 64, 1.5)
+      .fill({ color: 0x7dd3fc, alpha: 0.28 });
+    this.windCorridorTex = renderer.generateTexture({
+      target: corrG,
+      frame: new Rectangle(0, 0, 64, 64),
+      antialias: false,
+      resolution: 1,
+    });
+    corrG.destroy();
+
+    // 10b. Pre-bake sleek horizontal aerodynamic wind streak chevron texture (56x12)
+    const stG = new Graphics()
+      .roundRect(-26, -2.2, 46, 4.4, 2.2)
+      .fill({ color: 0x38bdf8, alpha: 0.36 })
+      .roundRect(-20, -1.1, 38, 2.2, 1.1)
+      .fill({ color: 0xe0f2fe, alpha: 0.92 })
+      .moveTo(14, -4.2)
+      .lineTo(24, 0)
+      .lineTo(14, 4.2)
+      .stroke({ width: 1.8, color: 0xe0f2fe, alpha: 0.88 });
+    this.windStreakTex = renderer.generateTexture({
+      target: stG,
+      frame: new Rectangle(-28, -6, 56, 12),
+      antialias: true,
+      resolution: 1,
+    });
+    stG.destroy();
+
+    // 10c. Pre-bake fixed-thickness armored ducted turbine nozzle bar (24x16, stretched along Y only)
+    const nozG = new Graphics()
+      .rect(0, 0, WIND_NOZZLE_THICKNESS_PX, 16)
+      .fill({ color: THEME.bulkheadPlate, alpha: 0.98 })
+      .rect(0, 0, 4, 16)
+      .fill({ color: THEME.bulkheadBevel, alpha: 0.95 })
+      .rect(5, 0, 11, 16)
+      .fill({ color: 0x0b1220, alpha: 0.98 })
+      .rect(18, 0, 4, 16)
+      .fill({ color: THEME.bulkheadPanel, alpha: 0.98 })
+      // Glowing cyan intake lip along downstream nozzle mouth
+      .rect(21.5, 0, 2.5, 16)
+      .fill({ color: 0x38bdf8, alpha: 0.96 });
+    this.windNozzleBarTex = renderer.generateTexture({
+      target: nozG,
+      frame: new Rectangle(0, 0, WIND_NOZZLE_THICKNESS_PX, 16),
+      antialias: false,
+      resolution: 1,
+    });
+    nozG.destroy();
+
+    const dashTex = this.laserDashTex ?? this.windNozzleBarTex;
+    const coreTex = this.laserCoreTex ?? this.windNozzleBarTex;
+    const arrowTex = this.gfArrowTex ?? this.windStreakTex;
+
+    const makeFanEmblem = (isBlueprint: boolean): Graphics => {
+      const g = new Graphics();
+      const fanR = 16;
+      g.circle(0, 0, fanR)
+        .fill({ color: isBlueprint ? 0x0d1117 : 0x091322, alpha: 0.95 })
+        .stroke({ width: 2, color: 0x38bdf8, alpha: 0.95 });
+      for (let b = 0; b < 6; b++) {
+        const a = (b * Math.PI) / 3;
+        g.moveTo(0, 0)
+          .lineTo(Math.cos(a) * (fanR - 3), Math.sin(a) * (fanR - 3))
+          .stroke({ width: isBlueprint ? 1.8 : 2.6, color: isBlueprint ? 0x38bdf8 : 0xbae6fd, alpha: 0.92 });
+      }
+      g.circle(0, 0, 4).fill({ color: 0xe0f2fe, alpha: 1 });
+      return g;
+    };
+
+    const makeNozzleCap = (): Graphics =>
+      new Graphics()
+        .roundRect(-14, -6, 28, 12, 3)
+        .fill({ color: THEME.bulkheadPanel, alpha: 1 })
+        .stroke({ width: 1.6, color: THEME.bulkheadBevel, alpha: 0.95 })
+        .circle(-5, 0, 1.8)
+        .circle(5, 0, 1.8)
+        .fill({ color: 0x7dd3fc, alpha: 0.85 });
+
+    for (let i = 0; i < MAX_WIND_ZONES; i++) {
+      // ---- 2.5D Sci-Fi Assembly ----
+      const sciFiRoot = new Container();
+      sciFiRoot.visible = false;
+
+      const corridorSprite = new Sprite(this.windCorridorTex);
+      corridorSprite.anchor.set(0.5);
+      corridorSprite.blendMode = 'add';
+
+      const streaks: WindStreakSlot[] = [];
+      const streakGroup = new Container();
+      for (let s = 0; s < WIND_STREAKS_PER_ZONE; s++) {
+        const sprite = new Sprite(this.windStreakTex);
+        sprite.anchor.set(0.5);
+        sprite.blendMode = 'add';
+        sprite.visible = false;
+        streakGroup.addChild(sprite);
+        // Evenly distributed lanes across [-0.42 .. +0.42] with staggered deterministic phases
+        const laneYNorm = ((s + 0.5) / WIND_STREAKS_PER_ZONE - 0.5) * 0.84;
+        const phase = ((s * 0.37 + i * 0.19) % 1 + 1) % 1;
+        const speedMul = 0.88 + (s % 3) * 0.14;
+        const scaleX = 0.85 + (s % 2) * 0.32;
+        streaks.push({ sprite, laneYNorm, phase, speedMul, scaleX });
+      }
+
+      const nozzleGroup = new Container();
+      const nozzleBar = new Sprite(this.windNozzleBarTex);
+      nozzleBar.anchor.set(0.5);
+      const nozzleCapTop = makeNozzleCap();
+      const nozzleCapBot = makeNozzleCap();
+      const nozzleFan = makeFanEmblem(false);
+      const nozzleGlow = new Sprite(this.laserBeamTex ?? coreTex);
+      nozzleGlow.anchor.set(0.5);
+      nozzleGlow.rotation = Math.PI * 0.5;
+      nozzleGlow.blendMode = 'add';
+      nozzleGlow.tint = 0x38bdf8;
+      nozzleGlow.position.set(WIND_NOZZLE_THICKNESS_PX * 0.5 + 4, 0);
+      nozzleGroup.addChild(nozzleGlow, nozzleBar, nozzleCapTop, nozzleCapBot, nozzleFan);
+
+      sciFiRoot.addChild(corridorSprite, streakGroup, nozzleGroup);
+
+      // ---- 2D Blueprint Assembly ----
+      const bpRoot = new Container();
+      bpRoot.visible = false;
+
+      const bpTopEdge = new TilingSprite({
+        texture: dashTex,
+        width: 100,
+        height: 3,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      bpTopEdge.tint = 0x38bdf8;
+      const bpBotEdge = new TilingSprite({
+        texture: dashTex,
+        width: 100,
+        height: 3,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      bpBotEdge.tint = 0x38bdf8;
+      const bpTailEdge = new TilingSprite({
+        texture: dashTex,
+        width: 100,
+        height: 3,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      bpTailEdge.rotation = Math.PI * 0.5;
+      bpTailEdge.tint = 0x38bdf8;
+
+      const bpArrows: Sprite[] = [];
+      for (let a = 0; a < WIND_BP_ARROWS_PER_ZONE; a++) {
+        const sp = new Sprite(arrowTex);
+        sp.anchor.set(0.5);
+        sp.rotation = Math.PI * 0.5; // chevron points along +X flow axis
+        sp.tint = 0x38bdf8;
+        sp.visible = false;
+        bpRoot.addChild(sp);
+        bpArrows.push(sp);
+      }
+
+      const bpNozzleGroup = new Container();
+      const bpNozzleBar = new Sprite(coreTex);
+      bpNozzleBar.anchor.set(0.5);
+      bpNozzleBar.width = 14;
+      bpNozzleBar.tint = 0x38bdf8;
+      bpNozzleBar.alpha = 0.88;
+      const bpFan = makeFanEmblem(true);
+      bpNozzleGroup.addChild(bpNozzleBar, bpFan);
+
+      bpRoot.addChild(bpTopEdge, bpBotEdge, bpTailEdge, bpNozzleGroup);
+
+      this.windZoneContainer.addChild(sciFiRoot, bpRoot);
+      this.windSlots.push({
+        sciFiRoot,
+        corridorSprite,
+        nozzleGroup,
+        nozzleBar,
+        nozzleCapTop,
+        nozzleCapBot,
+        nozzleFan,
+        nozzleGlow,
+        streaks,
+        bpRoot,
+        bpTopEdge,
+        bpBotEdge,
+        bpTailEdge,
+        bpNozzleGroup,
+        bpNozzleBar,
+        bpFan,
+        bpArrows,
+      });
+    }
+  }
+
   private initBlackHoleAssets(renderer: Renderer): void {
     const R = BH_UNIT_RADIUS;
 
@@ -1205,6 +1475,12 @@ export class HazardLayer {
     if (this.lavaMesh) this.lavaMesh.visible = false;
     if (this.underGlowSprite) this.underGlowSprite.visible = false;
     this.gravityFluxContainer.visible = false;
+    this.windZoneContainer.visible = false;
+    for (let i = 0; i < this.windSlots.length; i++) {
+      const slot = this.windSlots[i] as WindZoneVisualSlot;
+      slot.sciFiRoot.visible = false;
+      slot.bpRoot.visible = false;
+    }
     this.blackHoleContainer.visible = false;
     this.sawbladeContainer.visible = false;
     for (let i = 0; i < this.sawSlots.length; i++) {
@@ -1308,6 +1584,9 @@ export class HazardLayer {
 
     // -1. Gravity Flip anti-gravity flux & warning rails (Guardrail #4 & #5: zero per-frame redraws, instant hide on normal/scrub)
     this.syncGravityFlip(h.gravityFlip, visualSimTime, is25d);
+
+    // -0.5. Wind / Air Jet Zones (behind CreatureLayer; Guardrails #1 & #3: mounted nozzle during pulse troughs, pure visualSimTime)
+    this.syncWindZones(view.windZones, visualSimTime, is25d);
 
     // 0. Black Hole Gravity Well (Guardrail #4: transform/tint/alpha only; Guardrail #5: instant hide on toggle-off)
     const bh = h.blackHole;
@@ -1660,6 +1939,18 @@ export class HazardLayer {
       this.sawRailTex.destroy(true);
       this.sawRailTex = null;
     }
+    if (this.windCorridorTex) {
+      this.windCorridorTex.destroy(true);
+      this.windCorridorTex = null;
+    }
+    if (this.windStreakTex) {
+      this.windStreakTex.destroy(true);
+      this.windStreakTex = null;
+    }
+    if (this.windNozzleBarTex) {
+      this.windNozzleBarTex.destroy(true);
+      this.windNozzleBarTex = null;
+    }
     if (this.particleTex) {
       this.particleTex.destroy(true);
       this.particleTex = null;
@@ -1822,6 +2113,148 @@ export class HazardLayer {
         }
       }
     }
+  }
+
+  private syncWindZones(
+    windZones: readonly WindZoneObstacle[],
+    visualSimTime: number,
+    is25d: boolean,
+  ): void {
+    const count = Math.min(this.windSlots.length, windZones.length);
+    if (count === 0) {
+      this.windZoneContainer.visible = false;
+      return;
+    }
+
+    let anyVisible = false;
+
+    for (let i = 0; i < this.windSlots.length; i++) {
+      const slot = this.windSlots[i] as WindZoneVisualSlot;
+      const z = i < count ? windZones[i] : undefined;
+
+      // Guardrail #1: hide completely only when absent or not yet deployed (`deployed === false`)
+      if (!z || !z.deployed) {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = false;
+        continue;
+      }
+
+      anyVisible = true;
+      const cxPx = z.x * PPM;
+      const cyPx = z.y * PPM;
+      const widthPx = Math.max(36, z.width * PPM);
+      const heightPx = Math.max(28, z.height * PPM);
+      const halfWPx = widthPx * 0.5;
+      const halfHPx = heightPx * 0.5;
+      const intensity = z.intensity;
+      const isBlowing = intensity > 0.01;
+      const fanScale = Math.min(1.0, Math.max(0.45, heightPx / 88));
+      const baseFlowSpeedPx = 310 + z.accel * 10;
+
+      if (is25d) {
+        slot.bpRoot.visible = false;
+        slot.sciFiRoot.visible = true;
+        slot.sciFiRoot.position.set(cxPx, cyPx);
+        slot.sciFiRoot.rotation = z.angle;
+
+        // Guardrail #3: fixed upstream X-thickness nozzle, independent caps & aspect-correct fan
+        slot.nozzleGroup.position.set(-halfWPx, 0);
+        slot.nozzleGroup.alpha = isBlowing ? 0.72 + 0.28 * intensity : 0.48;
+        slot.nozzleBar.width = WIND_NOZZLE_THICKNESS_PX;
+        slot.nozzleBar.height = heightPx;
+        slot.nozzleCapTop.position.set(0, -halfHPx);
+        slot.nozzleCapBot.position.set(0, halfHPx);
+        slot.nozzleFan.scale.set(fanScale);
+        // Pure visualSimTime rotation (zero stateful delta accumulators)
+        slot.nozzleFan.rotation = isBlowing ? visualSimTime * 12.0 : visualSimTime * 1.4;
+        slot.nozzleFan.alpha = isBlowing ? 0.96 : 0.45;
+
+        if (isBlowing) {
+          slot.nozzleGlow.visible = true;
+          slot.nozzleGlow.width = heightPx * 0.94;
+          slot.nozzleGlow.height = 24;
+          slot.nozzleGlow.alpha = (0.35 + 0.45 * intensity) * (0.9 + 0.1 * Math.sin(visualSimTime * 18));
+
+          slot.corridorSprite.visible = true;
+          slot.corridorSprite.width = widthPx;
+          slot.corridorSprite.height = heightPx;
+          slot.corridorSprite.alpha = (0.45 + 0.55 * intensity) * (0.94 + 0.06 * Math.sin(visualSimTime * 9 + i));
+
+          const flowLen = Math.max(24, widthPx - 24);
+          for (let s = 0; s < slot.streaks.length; s++) {
+            const st = slot.streaks[s] as WindStreakSlot;
+            const raw = (st.phase + (visualSimTime * baseFlowSpeedPx * st.speedMul) / flowLen) % 1;
+            const cycle = raw < 0 ? raw + 1 : raw;
+            const fade = Math.sin(cycle * Math.PI);
+            st.sprite.visible = true;
+            st.sprite.position.set(-halfWPx + 14 + cycle * flowLen, st.laneYNorm * heightPx);
+            st.sprite.scale.set(st.scaleX * (0.7 + 0.4 * intensity), 0.75 + 0.25 * intensity);
+            st.sprite.alpha = fade * (0.35 + 0.62 * intensity);
+          }
+        } else {
+          slot.nozzleGlow.visible = false;
+          slot.corridorSprite.visible = false;
+          for (let s = 0; s < slot.streaks.length; s++) {
+            const st = slot.streaks[s] as WindStreakSlot;
+            st.sprite.visible = false;
+          }
+        }
+      } else {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = true;
+        slot.bpRoot.position.set(cxPx, cyPx);
+        slot.bpRoot.rotation = z.angle;
+
+        slot.bpNozzleGroup.position.set(-halfWPx, 0);
+        slot.bpNozzleGroup.alpha = isBlowing ? 0.95 : 0.45;
+        slot.bpNozzleBar.height = heightPx;
+        slot.bpFan.scale.set(fanScale);
+        slot.bpFan.rotation = isBlowing ? visualSimTime * 10.0 : visualSimTime * 1.2;
+
+        if (isBlowing) {
+          slot.bpTopEdge.visible = true;
+          slot.bpTopEdge.position.set(0, -halfHPx);
+          slot.bpTopEdge.width = widthPx;
+          slot.bpTopEdge.tilePosition.x = visualSimTime * 110;
+          slot.bpTopEdge.alpha = 0.4 + 0.52 * intensity;
+
+          slot.bpBotEdge.visible = true;
+          slot.bpBotEdge.position.set(0, halfHPx);
+          slot.bpBotEdge.width = widthPx;
+          slot.bpBotEdge.tilePosition.x = visualSimTime * 110;
+          slot.bpBotEdge.alpha = 0.4 + 0.52 * intensity;
+
+          slot.bpTailEdge.visible = true;
+          slot.bpTailEdge.position.set(halfWPx, 0);
+          slot.bpTailEdge.width = heightPx;
+          slot.bpTailEdge.alpha = 0.25 + 0.45 * intensity;
+
+          const arrowSpan = Math.max(24, widthPx - 36);
+          const arrowScale = Math.min(0.85, Math.max(0.42, heightPx / 120));
+          for (let a = 0; a < slot.bpArrows.length; a++) {
+            const sp = slot.bpArrows[a] as Sprite;
+            const raw = (a / slot.bpArrows.length + (visualSimTime * 220) / arrowSpan) % 1;
+            const cycle = raw < 0 ? raw + 1 : raw;
+            const fade = Math.sin(cycle * Math.PI);
+            const laneY = ((a % 2 === 0 ? -0.22 : 0.22) * heightPx);
+            sp.visible = true;
+            sp.position.set(-halfWPx + 20 + cycle * arrowSpan, laneY);
+            sp.scale.set(arrowScale);
+            sp.alpha = fade * (0.35 + 0.6 * intensity);
+          }
+        } else {
+          slot.bpTopEdge.visible = false;
+          slot.bpBotEdge.visible = false;
+          slot.bpTailEdge.visible = false;
+          for (let a = 0; a < slot.bpArrows.length; a++) {
+            const sp = slot.bpArrows[a] as Sprite;
+            sp.visible = false;
+          }
+        }
+      }
+    }
+
+    this.windZoneContainer.visible = anyVisible;
   }
 
   private syncSawblades(

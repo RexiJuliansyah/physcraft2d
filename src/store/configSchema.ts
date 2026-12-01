@@ -11,6 +11,7 @@ import {
   encodeLaserMountSetting,
   encodeLavaDirectionSetting,
   encodeSawbladeOrientation,
+  encodeWindDirection,
   sanitizeAudioConfig,
   sanitizeBgImageConfig,
   sanitizeBrandingConfig,
@@ -201,6 +202,10 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
         } else if (id === 'sawblades' && k === 'orientation' && typeof v === 'string') {
           if (v === 'auto' || v === 'horizontal' || v === 'vertical') {
             params[k] = encodeSawbladeOrientation(v);
+          }
+        } else if (id === 'windZones' && k === 'direction' && typeof v === 'string') {
+          if (v === 'auto' || v === 'up' || v === 'left' || v === 'right' || v === 'down') {
+            params[k] = encodeWindDirection(v);
           }
         }
       }

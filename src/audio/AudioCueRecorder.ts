@@ -33,6 +33,9 @@ const SAW_DEPLOY_COOLDOWN_SEC = 0.12;
 const SAW_SLICE_COOLDOWN_SEC = 0.045;
 const SAW_VOICE_DURATION_SEC = 0.12;
 const MAX_CONCURRENT_SAW_VOICES = 4;
+const WIND_GUST_COOLDOWN_SEC = 0.075;
+const WIND_VOICE_DURATION_SEC = 0.16;
+const MAX_CONCURRENT_WIND_VOICES = 3;
 
 /**
  * Records exact output-video-timeline audio cues during offline WebCodecs export.
@@ -47,6 +50,7 @@ export class AudioCueRecorder {
   private readonly activeBoostVoiceEnds: number[] = [];
   private readonly activeLaserVoiceEnds: number[] = [];
   private readonly activeSawVoiceEnds: number[] = [];
+  private readonly activeWindVoiceEnds: number[] = [];
   private lastElimTimeSec = -1;
   private lastBlackHoleSlingshotTimeSec = -1;
   private lastBlackHoleElimTimeSec = -1;
@@ -59,6 +63,7 @@ export class AudioCueRecorder {
   private lastLaserDeflectTimeSec = -1;
   private lastSawDeployTimeSec = -1;
   private lastSawSliceTimeSec = -1;
+  private lastWindGustTimeSec = -1;
   private lastRumbleSampleSec = -1;
 
   constructor() {
@@ -73,6 +78,7 @@ export class AudioCueRecorder {
     this.activeBoostVoiceEnds.length = 0;
     this.activeLaserVoiceEnds.length = 0;
     this.activeSawVoiceEnds.length = 0;
+    this.activeWindVoiceEnds.length = 0;
     this.lastElimTimeSec = -1;
     this.lastBlackHoleSlingshotTimeSec = -1;
     this.lastBlackHoleElimTimeSec = -1;
@@ -85,6 +91,7 @@ export class AudioCueRecorder {
     this.lastLaserDeflectTimeSec = -1;
     this.lastSawDeployTimeSec = -1;
     this.lastSawSliceTimeSec = -1;
+    this.lastWindGustTimeSec = -1;
     this.lastRumbleSampleSec = -1;
   }
 
@@ -355,6 +362,30 @@ export class AudioCueRecorder {
     this.recordedCues.push({
       timeSec: outputTimeSec,
       cue: { type: 'sawDeploy' },
+    });
+    return true;
+  }
+
+  recordWindGust(outputTimeSec: number): boolean {
+    if (
+      this.lastWindGustTimeSec >= 0 &&
+      outputTimeSec - this.lastWindGustTimeSec < WIND_GUST_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    for (let i = this.activeWindVoiceEnds.length - 1; i >= 0; i--) {
+      if ((this.activeWindVoiceEnds[i] ?? 0) <= outputTimeSec) {
+        this.activeWindVoiceEnds.splice(i, 1);
+      }
+    }
+    if (this.activeWindVoiceEnds.length >= MAX_CONCURRENT_WIND_VOICES) {
+      return false;
+    }
+    this.lastWindGustTimeSec = outputTimeSec;
+    this.activeWindVoiceEnds.push(outputTimeSec + WIND_VOICE_DURATION_SEC);
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'windGust' },
     });
     return true;
   }

@@ -112,6 +112,8 @@ export class TimelinePrebaker {
             pistonCount: msg.pistonCount,
             sawbladeCount: msg.sawbladeCount,
             sawbladeMeta: msg.sawbladeMeta,
+            windZoneCount: msg.windZoneCount,
+            windZoneMeta: msg.windZoneMeta,
             survivalRanking: msg.survivalRanking,
           });
           break;

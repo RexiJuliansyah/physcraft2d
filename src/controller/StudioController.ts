@@ -1251,6 +1251,13 @@ class StudioControllerImpl {
         if (speed === 'MAX') return;
         audio.playSawDeploy();
       }),
+      engine.events.on('windGustHit', (ev) => {
+        if (this.suppressRealtimeFx || this.exportAbort !== null) return;
+        const speed = useStudioStore.getState().speed;
+        if (speed === 'MAX') return;
+        renderer.notifyWindGustHit(ev.x, ev.y, ev.dirX, ev.dirY, engine.tick);
+        audio.playWindGust();
+      }),
       engine.events.on('eliminated', (ev) => {
         if (this.exportAbort !== null) return;
         const allowVisual = !this.suppressRealtimeFx;

@@ -18,12 +18,15 @@ import {
   decodeLavaDirectionSetting,
   decodeSawbladeOrientation,
   decodeSawbladesParams,
+  decodeWindDirection,
+  decodeWindZonesParams,
   encodeBlackHoleMode,
   encodeGravityShiftDir,
   encodeLaserMountSetting,
   encodeLaserSweeperMode,
   encodeLavaDirectionSetting,
   encodeSawbladeOrientation,
+  encodeWindDirection,
   type RuleMetadata,
 } from '../engine/constants';
 import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
@@ -37,6 +40,7 @@ import type {
   RuleConfigEntry,
   RuleId,
   SawbladeOrientationSetting,
+  WindDirectionSetting,
 } from '../engine/types';
 
 const LAVA_DIR_OPTIONS: readonly { readonly id: LavaDirectionSetting; readonly label: string }[] = [
@@ -86,6 +90,18 @@ const SAWBLADE_RAIL_OPTIONS: readonly {
   { id: 'vertical', label: 'V', full: 'Vertical' },
 ];
 
+const WIND_DIR_OPTIONS: readonly {
+  readonly id: WindDirectionSetting;
+  readonly label: string;
+  readonly full: string;
+}[] = [
+  { id: 'auto', label: 'Auto', full: 'Auto' },
+  { id: 'up', label: 'U', full: 'Up' },
+  { id: 'left', label: 'L', full: 'Left' },
+  { id: 'right', label: 'R', full: 'Right' },
+  { id: 'down', label: 'D', full: 'Down' },
+];
+
 function formatRuleSummary(entry: RuleConfigEntry): string {
   switch (entry.id) {
     case 'rising-lava': {
@@ -122,6 +138,13 @@ function formatRuleSummary(entry: RuleConfigEntry): string {
       const orientOpt = SAWBLADE_RAIL_OPTIONS.find((o) => o.id === orient);
       const speedLabel = sb.patrolSpeed <= 0.01 ? 'Static' : `${sb.patrolSpeed.toFixed(1)} rad/s`;
       return `${sb.count}× • @${Math.round(sb.onsetTime)}s • ${Math.round(sb.radiusPx)}px • ${speedLabel} • ${orientOpt?.label ?? 'Auto'}`;
+    }
+    case 'windZones': {
+      const wz = decodeWindZonesParams(entry.params);
+      const dir = decodeWindDirection(wz.direction);
+      const dirOpt = WIND_DIR_OPTIONS.find((d) => d.id === dir);
+      const pulseLabel = wz.pulseSec <= 0.01 ? 'Steady' : `Pulse ${wz.pulseSec.toFixed(1)}s`;
+      return `${wz.count}× • @${Math.round(wz.onsetTime)}s • ${Math.round(wz.strength)} m/s² • ${pulseLabel} • ${dirOpt?.full ?? 'Auto'}`;
     }
   }
 }
@@ -678,6 +701,84 @@ function RuleRow({
                           : p.step < 1
                             ? `${val.toFixed(1)}${p.unit ? ` ${p.unit}` : ''}`
                             : `${Math.round(val)}${p.unit}`;
+                    return (
+                      <SliderControl
+                        key={p.key}
+                        label={p.label}
+                        value={val}
+                        min={p.min}
+                        max={p.max}
+                        step={p.step}
+                        displayValue={formatted}
+                        onChange={(next) => {
+                          onUpdateParam(p.key, next);
+                        }}
+                        live={!p.structural}
+                      />
+                    );
+                  })}
+                </>
+              );
+            })()
+          ) : entry.id === 'windZones' ? (
+            (() => {
+              const wz = decodeWindZonesParams(entry.params);
+              const dir = decodeWindDirection(wz.direction);
+              const sliderParams = meta.params.filter((p) => p.key !== 'direction');
+              return (
+                <>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Dir</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Wind Jet Direction"
+                      className="grid grid-cols-5 gap-0.5 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      {WIND_DIR_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-label={`Wind Direction ${opt.full}`}
+                          aria-pressed={dir === opt.id}
+                          onClick={() => {
+                            onUpdateParam('direction', encodeWindDirection(opt.id));
+                          }}
+                          className={`rounded px-1 py-1 text-[10px] font-medium transition-colors ${
+                            dir === opt.id
+                              ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/60'
+                              : 'text-text-secondary hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {sliderParams.map((p) => {
+                    const val = entry.params[p.key] ?? p.defaultValue;
+                    const formatted =
+                      p.key === 'jetSpan'
+                        ? `${Math.round(val * 100)}%`
+                        : p.key === 'pulseSec'
+                          ? val <= 0.01
+                            ? 'Steady'
+                            : `${val.toFixed(1)}s`
+                          : p.unit === 'm/s²'
+                            ? `${Math.round(val)} ${p.unit}`
+                            : p.step < 1
+                              ? `${val.toFixed(1)}${p.unit ? ` ${p.unit}` : ''}`
+                              : `${Math.round(val)}${p.unit}`;
                     return (
                       <SliderControl
                         key={p.key}

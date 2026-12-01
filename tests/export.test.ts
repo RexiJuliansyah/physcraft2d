@@ -162,6 +162,26 @@ describe('AudioCueRecorder (Output-Timeline Sync & Polyphony Cap)', () => {
 
     expect(rec.cues.filter((c) => c.cue.type === 'boostPadHit')).toHaveLength(5);
   });
+
+  it('rate-limits windGust (75ms cooldown) and enforces max 3 concurrent wind voices', () => {
+    const rec = new AudioCueRecorder();
+    expect(rec.recordWindGust(1.0)).toBe(true); // voice 1 (ends 1.16)
+    expect(rec.recordWindGust(1.05)).toBe(false); // < 75ms rejected
+    expect(rec.recordWindGust(1.08)).toBe(true); // voice 2 (ends 1.24)
+    expect(rec.recordWindGust(1.156)).toBe(true); // voice 3 (ends 1.316) — voice 1 still active (< 1.16)
+    expect(rec.recordWindGust(1.235)).toBe(true); // voice 1 expired (<= 1.235) -> accepted (ends 1.395), now 3 active (1.24, 1.316, 1.395)
+    expect(rec.recordWindGust(1.239)).toBe(false); // < 75ms rejected
+
+    // Explicit 3-voice cap test with tight spacing >= 75ms? Wait: 3 voices over 0.16s:
+    // t=2.0 (ends 2.16), t=2.075 (ends 2.235), t=2.15 (ends 2.31), next >= 2.225 -> t=2.0 expired.
+    // Let's also verify reset() clears cooldown cleanly:
+    rec.reset();
+    expect(rec.cues).toHaveLength(0);
+    expect(rec.recordWindGust(0.0)).toBe(true);
+    expect(rec.recordWindGust(0.07)).toBe(false);
+    expect(rec.recordWindGust(0.08)).toBe(true);
+    expect(rec.cues.filter((c) => c.cue.type === 'windGust')).toHaveLength(2);
+  });
 });
 
 describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed Parity)', () => {

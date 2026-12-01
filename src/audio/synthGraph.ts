@@ -17,6 +17,7 @@ export type AudioCue =
   | { readonly type: 'laserDeflect' }
   | { readonly type: 'sawDeploy' }
   | { readonly type: 'sawSlice' }
+  | { readonly type: 'windGust' }
   | { readonly type: 'stageChanged'; readonly stage: number }
   | { readonly type: 'winnerFound' };
 
@@ -708,6 +709,58 @@ export function synthesizeCue(
         src.start(startTime);
         src.stop(startTime + 0.1);
       }
+      return osc;
+    }
+
+    case 'windGust': {
+      if (popLevel <= 0.001) return null;
+
+      // 1. Subtle airy resonant turbine undertone (190 Hz -> 520 Hz -> 260 Hz over 0.16s)
+      const osc = ctx.createOscillator();
+      const oscBp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(190, startTime);
+      osc.frequency.exponentialRampToValueAtTime(520, startTime + 0.065);
+      osc.frequency.exponentialRampToValueAtTime(260, startTime + 0.155);
+
+      oscBp.type = 'bandpass';
+      oscBp.Q.setValueAtTime(2.0, startTime);
+      oscBp.frequency.setValueAtTime(420, startTime);
+      oscBp.frequency.exponentialRampToValueAtTime(980, startTime + 0.08);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.1, startTime + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.155);
+
+      osc.connect(oscBp);
+      oscBp.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.16);
+
+      // 2. Crisp bandpass-swept pneumatic air-jet whoosh (500 Hz -> 1900 Hz)
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.Q.setValueAtTime(2.4, startTime);
+        bp.frequency.setValueAtTime(500, startTime);
+        bp.frequency.exponentialRampToValueAtTime(1900, startTime + 0.13);
+
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(popLevel * 0.19, startTime + 0.02);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.155);
+
+        src.connect(bp);
+        bp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.16);
+      }
+
       return osc;
     }
 

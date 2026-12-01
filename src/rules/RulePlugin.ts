@@ -6,6 +6,7 @@ import { BlackHoleRule } from './BlackHoleRule';
 import { GravityFlipRule } from './GravityFlipRule';
 import { LaserSweeperRule } from './LaserSweeperRule';
 import { SawbladesRule } from './SawbladesRule';
+import { WindZonesRule } from './WindZonesRule';
 import { decodeBlackHoleMode, decodeLaserSweeperMode } from '../engine/constants';
 import type {
   BlackHoleViewState,
@@ -21,6 +22,7 @@ import type {
   RuleStackConfig,
   SawbladeObstacle,
   SuddenDeathGateRenderState,
+  WindZoneObstacle,
 } from '../engine/types';
 
 export function createRulePlugin(entry: RuleConfigEntry): RulePlugin {
@@ -41,6 +43,8 @@ export function createRulePlugin(entry: RuleConfigEntry): RulePlugin {
       return new LaserSweeperRule(entry.enabled, entry.params);
     case 'sawblades':
       return new SawbladesRule(entry.enabled, entry.params);
+    case 'windZones':
+      return new WindZonesRule(entry.enabled, entry.params);
   }
 }
 
@@ -137,6 +141,7 @@ export class RuleRegistry {
     let gravityFlip: GravityFlipViewState | null = null;
     let laserSweeper: LaserSweeperViewState | null = null;
     let sawblades: readonly SawbladeObstacle[] | undefined;
+    let windZones: readonly WindZoneObstacle[] | undefined;
 
     for (const p of this.plugins) {
       const info = p.getHazardLevel?.();
@@ -158,6 +163,8 @@ export class RuleRegistry {
         laserSweeper = info.laserSweeper ?? null;
       } else if (p.id === 'sawblades') {
         sawblades = info.sawblades;
+      } else if (p.id === 'windZones') {
+        windZones = info.windZones;
       }
     }
 
@@ -173,6 +180,7 @@ export class RuleRegistry {
       gravityFlip,
       laserSweeper,
       ...(sawblades && sawblades.length > 0 ? { sawblades } : {}),
+      ...(windZones && windZones.length > 0 ? { windZones } : {}),
     };
   }
 }
