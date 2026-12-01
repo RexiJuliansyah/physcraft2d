@@ -1,6 +1,11 @@
 import { Application, Container } from 'pixi.js';
 import type { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
-import { DEFAULT_BRANDING_CONFIG, FIXED_DT, sanitizeBrandingConfig } from '../engine/constants';
+import {
+  DEFAULT_BRANDING_CONFIG,
+  FIXED_DT,
+  PIXELS_PER_METER,
+  sanitizeBrandingConfig,
+} from '../engine/constants';
 import type {
   AspectRatio,
   BgImageConfig,
@@ -30,6 +35,34 @@ export interface RenderFx {
   killFeedOverlay: boolean;
   neonMotionTrails: boolean;
   screenShake: boolean;
+}
+
+export interface EditorCameraState {
+  readonly enabled: boolean;
+  readonly panX: number; // world pixels centered in canvas
+  readonly panY: number; // world pixels centered in canvas
+  readonly zoom: number; // internal canvas px per world px
+}
+
+/**
+ * Guardrail #1: CSS-pixel world-meter → canvas-box projection transform matching
+ * `canvas.clientWidth × canvas.clientHeight` 1:1 across 16:9, 9:16, resize & high-DPI.
+ */
+export interface WorldToScreenTransform {
+  /** CSS pixels per world meter. */
+  readonly scale: number;
+  /** CSS pixel X position of world origin `(0m, 0m)` inside the `<canvas>` box. */
+  readonly offsetX: number;
+  /** CSS pixel Y position of world origin `(0m, 0m)` inside the `<canvas>` box. */
+  readonly offsetY: number;
+  /** Current `<canvas>` CSS width in pixels. */
+  readonly width: number;
+  /** Current `<canvas>` CSS height in pixels. */
+  readonly height: number;
+  /** Internal backing PixiJS canvas width. */
+  readonly canvasWidth: number;
+  /** Internal backing PixiJS canvas height. */
+  readonly canvasHeight: number;
 }
 
 /**
@@ -73,6 +106,9 @@ export class PixiRenderer {
     screenShake: true,
   };
   private branding: BrandingConfig = { ...DEFAULT_BRANDING_CONFIG };
+  private editorCamera: EditorCameraState | null = null;
+  private editorPreviewView: SimulationView | null = null;
+  private editorModeActive = false;
 
   // Peak-clamped, cooldown-gated micro screen shake (applied ONLY to worldContainer, never hudContainer)
   private readonly shake = new ScreenShakeController();
@@ -154,8 +190,9 @@ export class PixiRenderer {
     return this.app.renderer.height;
   }
 
-  /** Bind a fresh simulation run (after engine reset). */
+  /** Bind a fresh simulation run (after engine reset). Always restores HUD & creatures cleanly. */
   setScene(scene: SimulationView, camera: AutoDirectorCamera): void {
+    this.exitEditorScene();
     this.scene = scene;
     this.camera = camera;
     this.shake.reset();
@@ -173,6 +210,116 @@ export class PixiRenderer {
     this.applyCamera();
   }
 
+  /**
+   * Mounts a zero-WASM tick-0 `SimulationView` for Stage Editor preview.
+   * Reuses the exact `2.5D Sci-Fi` / `2D Blueprint` layers while hiding simulation HUD & orbs.
+   */
+  setEditorScene(previewView: SimulationView): void {
+    if (!this.initialized || this.disposed) return;
+    this.editorModeActive = true;
+    this.editorPreviewView = previewView;
+    this.hudContainer.visible = false;
+    this.creatures.container.visible = false;
+    this.trails.container.visible = false;
+    this.sparks.container.visible = false;
+    this.shake.reset();
+
+    this.backdrop.build(previewView.arena);
+    this.obstacles.build(previewView.arena);
+    this.obstacles.resetFlashes();
+    this.hazards.reset();
+    this.hazards.setArena(previewView.arena);
+
+    this.renderEditorFrame(previewView);
+  }
+
+  /** Updates the explicit Editor Camera override and re-renders if editor mode is active. */
+  setEditorCamera(state: EditorCameraState | null): void {
+    this.editorCamera = state && state.enabled ? { ...state } : null;
+    if (!this.initialized || this.disposed) return;
+    this.applyCamera();
+    if (this.editorCamera) {
+      this.backdrop.sync({ x: this.editorCamera.panX, y: this.editorCamera.panY });
+    } else if (this.camera) {
+      this.backdrop.sync(this.camera);
+    }
+    if (this.editorModeActive && this.editorPreviewView) {
+      this.renderEditorFrame(this.editorPreviewView);
+    }
+  }
+
+  /** Synchronous static frame draw for Stage Editor preview (zero physics/HUD churn). */
+  renderEditorFrame(previewView: SimulationView): void {
+    if (!this.initialized || this.disposed) return;
+    this.editorPreviewView = previewView;
+    this.applyCamera();
+    if (this.editorCamera?.enabled) {
+      this.backdrop.sync({ x: this.editorCamera.panX, y: this.editorCamera.panY });
+    }
+    this.backdrop.updateConveyor(0);
+    this.obstacles.sync(previewView, 0, 1, 0);
+    this.hazards.sync(previewView, 1, 0);
+    this.app.renderer.render(this.app.stage);
+  }
+
+  /** Exits Stage Editor mode cleanly, restoring HUD, creatures, trails, and sparks. */
+  exitEditorScene(): void {
+    this.editorModeActive = false;
+    this.editorPreviewView = null;
+    this.editorCamera = null;
+    this.hudContainer.visible = true;
+    this.creatures.container.visible = true;
+    this.trails.container.visible = true;
+    this.sparks.container.visible = true;
+  }
+
+  /**
+   * Guardrail #1: Returns exact CSS-pixel world-meter -> `<canvas>` transform so
+   * `StageEditorOverlay` aligns sub-pixel 1:1 across 16:9, 9:16, resize, and high-DPI.
+   */
+  getWorldToScreenTransform(): WorldToScreenTransform {
+    const canvasWidth = this.initialized && !this.disposed ? this.width : 1920;
+    const canvasHeight = this.initialized && !this.disposed ? this.height : 1080;
+    const cssW =
+      this.initialized && !this.disposed && this.app.canvas.clientWidth > 0
+        ? this.app.canvas.clientWidth
+        : canvasWidth;
+    const cssH =
+      this.initialized && !this.disposed && this.app.canvas.clientHeight > 0
+        ? this.app.canvas.clientHeight
+        : canvasHeight;
+    const cssRatioX = cssW / Math.max(1, canvasWidth);
+    const cssRatioY = cssH / Math.max(1, canvasHeight);
+
+    if (this.editorCamera?.enabled) {
+      const z = this.editorCamera.zoom;
+      return {
+        scale: PIXELS_PER_METER * z * cssRatioX,
+        offsetX: (canvasWidth * 0.5 - this.editorCamera.panX * z) * cssRatioX,
+        offsetY: (canvasHeight * 0.5 - this.editorCamera.panY * z) * cssRatioY,
+        width: cssW,
+        height: cssH,
+        canvasWidth,
+        canvasHeight,
+      };
+    }
+
+    const cam = this.camera;
+    const zoom = cam?.zoom ?? 1;
+    const cx = cam?.x ?? 0;
+    const cy = cam?.y ?? 0;
+    const optY = cam ? cam.getOpticalCenterY(canvasWidth, canvasHeight) : canvasHeight * 0.5;
+    return {
+      scale: PIXELS_PER_METER * zoom * cssRatioX,
+      offsetX: (canvasWidth * 0.5 - cx * zoom) * cssRatioX,
+      offsetY: (optY - cy * zoom) * cssRatioY,
+      width: cssW,
+      height: cssH,
+      canvasWidth,
+      canvasHeight,
+    };
+  }
+
   setAspect(aspect: AspectRatio): void {
     if (!this.initialized || this.disposed || aspect === this.aspect) return;
     this.aspect = aspect;
@@ -180,7 +327,9 @@ export class PixiRenderer {
     this.app.renderer.resize(res.width, res.height, 1);
     this.backdrop.resizeViewport(res.width, res.height);
     this.hud.resize(res.width, res.height);
-    if (this.scene && this.camera) {
+    if (this.editorModeActive && this.editorPreviewView) {
+      this.renderEditorFrame(this.editorPreviewView);
+    } else if (this.scene && this.camera) {
       this.camera.fit(this.scene, res.width, res.height, true);
       this.backdrop.sync(this.camera);
       this.applyCamera();
@@ -262,6 +411,9 @@ export class PixiRenderer {
     this.trails.setEnabled(fx.neonMotionTrails);
     this.shake.setEnabled(fx.screenShake);
     this.syncThemeDataset();
+    if (this.editorModeActive && this.editorPreviewView) {
+      this.renderEditorFrame(this.editorPreviewView);
+    }
   }
 
   /** Deterministic metallic impact sparks + bumper/piston hit-flash on high-impulse collisions. */
@@ -477,6 +629,15 @@ export class PixiRenderer {
   }
 
   private applyCamera(): void {
+    if (this.editorCamera?.enabled) {
+      const { panX, panY, zoom } = this.editorCamera;
+      this.worldContainer.scale.set(zoom);
+      this.worldContainer.position.set(
+        this.width * 0.5 - panX * zoom,
+        this.height * 0.5 - panY * zoom,
+      );
+      return;
+    }
     const cam = this.camera;
     if (!cam) return;
     const opticalCenterY = cam.getOpticalCenterY(this.width, this.height);

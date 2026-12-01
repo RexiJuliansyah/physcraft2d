@@ -7,7 +7,6 @@ import {
   Texture,
   TilingSprite,
 } from 'pixi.js';
-import type { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
 import {
   DEFAULT_BG_IMAGE_CONFIG,
   PIXELS_PER_METER,
@@ -200,7 +199,7 @@ export class BackdropLayer {
     this.updateConveyor(0);
   }
 
-  sync(camera: AutoDirectorCamera): void {
+  sync(camera: { readonly x: number; readonly y: number }): void {
     this.lastCameraX = camera.x;
     this.lastCameraY = camera.y;
     this.applyCameraOffsets(camera.x, camera.y);

@@ -2,22 +2,33 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Circle,
+  Code2,
   Cpu,
   Crosshair,
   Dices,
   Download,
   FilePlus2,
+  Grid,
+  Magnet,
   PanelLeft,
   PanelRight,
+  Play,
+  Redo2,
   RotateCcw,
   Sparkles,
+  Undo2,
   Upload,
   Volume2,
   VolumeX,
+  Wrench,
 } from 'lucide-react';
 import { hashSeed } from '../engine/PRNG';
 import { studioController } from '../controller/StudioController';
+import { listStageObjects, resizeArenaBounds } from '../editor/stageEditorOps';
+import type { ObstaclePresetId } from '../engine/types';
 import { EXPORT_PROFILES, isWebCodecsAvailable } from '../export/ExportProfiles';
+import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
+import { useStageEditorStore } from '../store/stageEditorStore';
 import { useStudioStore } from '../store/studioStore';
 
 function formatSimTime(sec: number): string {
@@ -134,6 +145,23 @@ export function TopBar() {
   const toggleRightPanel = useStudioStore((s) => s.toggleRightPanel);
   const setAspectRatio = useStudioStore((s) => s.setAspectRatio);
   const setAutoSaveLocal = useStudioStore((s) => s.setAutoSaveLocal);
+  const hasCustomStage = useStudioStore((s) => Boolean(s.simConfig.customStage));
+
+  const studioMode = useStageEditorStore((s) => s.studioMode);
+  const draftBlueprint = useStageEditorStore((s) => s.draftBlueprint);
+  const snapStepM = useStageEditorStore((s) => s.snapStepM);
+  const gridEnabled = useStageEditorStore((s) => s.gridEnabled);
+  const undoCount = useStageEditorStore((s) => s.undoStack.length);
+  const redoCount = useStageEditorStore((s) => s.redoStack.length);
+  const cycleSnapStep = useStageEditorStore((s) => s.cycleSnapStep);
+  const setGridEnabled = useStageEditorStore((s) => s.setGridEnabled);
+  const setJsonModalOpen = useStageEditorStore((s) => s.setJsonModalOpen);
+  const applyEdit = useStageEditorStore((s) => s.applyEdit);
+  const undo = useStageEditorStore((s) => s.undo);
+  const redo = useStageEditorStore((s) => s.redo);
+
+  const isEditor = studioMode === 'editor';
+  const stageObjectCount = isEditor ? listStageObjects(draftBlueprint).length : 0;
 
   const webCodecsReady = isWebCodecsAvailable();
   const activeProfile = EXPORT_PROFILES[exportProfileId];
@@ -190,10 +218,10 @@ export function TopBar() {
       />
 
       {/* Row 1: Studio Header (42px) */}
-      <div className="flex h-[42px] items-center justify-between border-b border-border-subtle px-3">
-        <div className="flex items-center gap-4">
+      <div className="flex h-[42px] items-center justify-between gap-2 border-b border-border-subtle px-3">
+        <div className="flex min-w-0 items-center gap-3">
           {/* Brand */}
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
             <span className="flex h-5 w-5 items-center justify-center rounded-full bg-accent-cyan/20 ring-1 ring-accent-cyan/60">
               <Sparkles className="h-3 w-3 text-accent-cyan" />
             </span>
@@ -206,7 +234,7 @@ export function TopBar() {
           </div>
 
           {/* Menu Links */}
-          <nav className="relative flex items-center gap-1 text-xs text-text-secondary">
+          <nav className="relative flex shrink-0 items-center gap-1 text-xs whitespace-nowrap text-text-secondary">
             {/* File Menu (Unlocked in M3) */}
             <div
               className="relative"
@@ -422,7 +450,8 @@ export function TopBar() {
           {statusToast ? (
             <span
               data-testid="status-toast"
-              className={`rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+              title={statusToast.text}
+              className={`max-w-[210px] truncate rounded-md border px-2 py-0.5 font-mono text-[11px] whitespace-nowrap ${
                 statusToast.kind === 'ok'
                   ? 'border-accent-cyan/40 bg-accent-cyan/10 text-cyan-300'
                   : 'border-accent-crimson/45 bg-accent-crimson/15 text-accent-crimson'
@@ -433,8 +462,64 @@ export function TopBar() {
           ) : null}
         </div>
 
-        {/* Right: Audio Monitor Toggle + Panel Collapse + REC CTA */}
-        <div className="flex items-center gap-2">
+        {/* Center: Sleek Segmented Mode Toggle [ SIMULATE | STAGE EDITOR ] */}
+        <div
+          role="group"
+          aria-label="Studio workspace mode"
+          className="flex shrink-0 items-center overflow-hidden rounded-md border border-border-subtle bg-bg-card p-0.5 whitespace-nowrap"
+        >
+          <button
+            type="button"
+            data-testid="mode-simulate-btn"
+            aria-pressed={!isEditor}
+            disabled={isExporting || isHuntingSeeds}
+            onClick={() => {
+              studioController.setStudioMode('simulate');
+            }}
+            className={`flex h-6 items-center gap-1.5 rounded px-2.5 font-display text-[11px] font-semibold tracking-wider whitespace-nowrap uppercase transition-colors disabled:opacity-45 ${
+              !isEditor
+                ? 'bg-accent-cyan/20 text-cyan-200 ring-1 ring-accent-cyan/50'
+                : 'text-text-secondary hover:text-text-primary'
+            }`}
+          >
+            <Play className="h-3 w-3" />
+            <span>SIMULATE</span>
+          </button>
+          <button
+            type="button"
+            data-testid="mode-editor-btn"
+            aria-pressed={isEditor}
+            disabled={isExporting || isHuntingSeeds}
+            onClick={() => {
+              studioController.setStudioMode('editor');
+            }}
+            className={`flex h-6 items-center gap-1.5 rounded px-2.5 font-display text-[11px] font-semibold tracking-wider whitespace-nowrap uppercase transition-colors disabled:opacity-45 ${
+              isEditor
+                ? 'bg-accent-cyan/20 text-cyan-200 ring-1 ring-accent-cyan/50'
+                : 'text-text-secondary hover:text-text-primary'
+            }`}
+          >
+            <Wrench className="h-3 w-3" />
+            <span>STAGE EDITOR</span>
+          </button>
+        </div>
+
+        {/* Right: Test Run (Editor) + Audio Monitor Toggle + Panel Collapse + REC CTA */}
+        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+          {isEditor ? (
+            <button
+              type="button"
+              data-testid="topbar-test-run-btn"
+              onClick={() => {
+                studioController.testRunEditorStage();
+              }}
+              className="flex h-7 items-center gap-1.5 rounded-md border border-emerald-400/65 bg-emerald-500/20 px-2.5 font-display text-[11px] font-bold tracking-wider whitespace-nowrap text-emerald-200 uppercase transition-colors hover:bg-emerald-500/35 hover:text-white"
+            >
+              <Play className="h-3 w-3 fill-current" />
+              <span>TEST RUN</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
             data-testid="audio-toggle-btn"
@@ -518,63 +603,221 @@ export function TopBar() {
         </div>
       </div>
 
-      {/* Row 2: Live Telemetry Strip (34px, throttled to 10 Hz) */}
-      <div className="flex h-[34px] items-center justify-between gap-2 border-b border-border-subtle px-3">
-        <div className="flex items-center gap-2 overflow-x-auto">
-          {/* Run State Pill */}
-          <div
-            className={`flex h-6 items-center gap-1.5 rounded-md border px-2 font-mono text-[11px] font-semibold ${runPillStyle}`}
-          >
-            <span className="h-1.5 w-1.5 rounded-full bg-current" />
-            <span>{runLabel}</span>
+      {/* Row 2: Live Telemetry Strip / Contextual Editor Sub-Bar (34px exact height) */}
+      {isEditor ? (
+        <div
+          data-testid="editor-subbar"
+          className="flex h-[34px] items-center justify-between gap-2 border-b border-border-subtle px-3"
+        >
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            {/* EDIT MODE Pill */}
+            <div className="flex h-6 items-center gap-1.5 rounded-md border border-accent-cyan/50 bg-accent-cyan/15 px-2 font-mono text-[11px] font-semibold text-cyan-200">
+              <span className="h-1.5 w-1.5 rounded-full bg-accent-cyan" />
+              <span>EDIT MODE</span>
+            </div>
+
+            {/* Orientation Quick Toggle */}
+            <div
+              role="group"
+              aria-label="Arena orientation"
+              className="flex h-6 items-center overflow-hidden rounded-md border border-border-subtle bg-bg-card"
+            >
+              {(['horizontal', 'vertical'] as const).map((ori) => {
+                const active = draftBlueprint.orientation === ori;
+                return (
+                  <button
+                    key={ori}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      if (active) return;
+                      const nextW = ori === 'horizontal' ? Math.max(48, draftBlueprint.width) : Math.min(44, draftBlueprint.width);
+                      const nextH = ori === 'vertical' ? Math.max(48, draftBlueprint.height) : Math.min(36, draftBlueprint.height);
+                      const resized = resizeArenaBounds(draftBlueprint, nextW, nextH, ori);
+                      applyEdit(resized, null);
+                      studioController.fitEditorCamera(resized);
+                    }}
+                    className={`h-full px-2 font-mono text-[11px] font-medium transition-colors ${
+                      active
+                        ? 'bg-accent-cyan/20 text-cyan-300'
+                        : 'text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
+                    }`}
+                  >
+                    {ori === 'horizontal' ? 'Horizontal' : 'Vertical'}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Snap Cycle Button */}
+            <button
+              type="button"
+              data-testid="editor-snap-btn"
+              onClick={cycleSnapStep}
+              title="Cycle Grid Snap (G): Off / 0.5m / 1.0m"
+              className={`flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors tabular-nums ${
+                snapStepM > 0
+                  ? 'border-accent-cyan/45 bg-accent-cyan/15 text-cyan-200 hover:bg-accent-cyan/25'
+                  : 'border-border-subtle bg-bg-card text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
+              }`}
+            >
+              <Magnet className="h-3 w-3 text-accent-cyan" />
+              <span>Snap: {snapStepM === 0 ? 'Off' : `${snapStepM.toFixed(1)}m`}</span>
+            </button>
+
+            {/* Grid Toggle */}
+            <button
+              type="button"
+              data-testid="editor-grid-btn"
+              aria-pressed={gridEnabled}
+              onClick={() => {
+                setGridEnabled(!gridEnabled);
+              }}
+              className={`flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors ${
+                gridEnabled
+                  ? 'border-accent-cyan/45 bg-accent-cyan/15 text-cyan-200 hover:bg-accent-cyan/25'
+                  : 'border-border-subtle bg-bg-card text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
+              }`}
+            >
+              <Grid className="h-3 w-3 text-accent-cyan" />
+              <span>Grid {gridEnabled ? 'ON' : 'OFF'}</span>
+            </button>
+
+            {/* Clone Preset Dropdown */}
+            <select
+              aria-label="Clone Preset into Stage Editor"
+              data-testid="editor-clone-preset-select"
+              value=""
+              onChange={(e) => {
+                const val = e.target.value as ObstaclePresetId | '';
+                if (!val) return;
+                void studioController.clonePresetToEditor(val);
+              }}
+              className="h-6 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] text-slate-200 focus:border-border-active focus:outline-none"
+            >
+              <option value="">Clone Preset…</option>
+              {OBSTACLE_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+
+            {/* JSON Import / Export Modal Trigger */}
+            <button
+              type="button"
+              data-testid="editor-json-btn"
+              onClick={() => {
+                setJsonModalOpen(true);
+              }}
+              className="flex h-6 items-center gap-1 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] font-medium text-slate-200 transition-colors hover:border-border-active hover:bg-bg-elevated hover:text-cyan-300"
+            >
+              <Code2 className="h-3 w-3 text-accent-cyan" />
+              <span>JSON</span>
+            </button>
+
+            {/* Undo / Redo */}
+            <div className="flex h-6 items-center overflow-hidden rounded-md border border-border-subtle bg-bg-card">
+              <button
+                type="button"
+                data-testid="editor-undo-btn"
+                disabled={undoCount === 0}
+                onClick={undo}
+                title="Undo (Ctrl+Z)"
+                className="flex h-full items-center gap-1 border-r border-border-subtle px-2 font-mono text-[11px] text-slate-200 transition-colors hover:bg-bg-elevated hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Undo2 className="h-3 w-3" />
+                <span>Undo</span>
+              </button>
+              <button
+                type="button"
+                data-testid="editor-redo-btn"
+                disabled={redoCount === 0}
+                onClick={redo}
+                title="Redo (Ctrl+Y)"
+                className="flex h-full items-center gap-1 px-2 font-mono text-[11px] text-slate-200 transition-colors hover:bg-bg-elevated hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Redo2 className="h-3 w-3" />
+                <span>Redo</span>
+              </button>
+            </div>
           </div>
 
-          {/* FPS Readout */}
-          <div className="flex h-6 min-w-[78px] items-center justify-center gap-1 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] font-medium text-text-primary tabular-nums">
-            <Activity className="h-3 w-3 text-accent-cyan" />
-            <span>{fps.toFixed(1)} FPS</span>
-          </div>
-
-          {/* Entity Counter */}
-          <div className="flex h-6 min-w-[138px] items-center justify-center rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] font-medium text-text-primary tabular-nums">
-            <span className="text-accent-cyan">{aliveCount}</span>
-            <span className="mx-1 text-text-muted">/</span>
-            <span>{totalCount}</span>
-            <span className="ml-1 text-text-secondary">Entities</span>
-          </div>
-
-          {/* Seed Control Pill + Batch Seed Hunter trigger */}
-          <SeedPill />
-          <button
-            type="button"
-            disabled={isExporting}
-            onClick={() => {
-              studioController.openSeedHunterModal();
-            }}
-            title="Open Batch Seed Hunter — scan candidate seeds in parallel Web Workers"
-            className={`flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-              isHuntingSeeds
-                ? 'animate-pulse border-accent-cyan/70 bg-accent-cyan/20 text-cyan-200'
-                : 'border-border-subtle bg-bg-card text-text-secondary hover:border-accent-cyan/50 hover:bg-bg-elevated hover:text-cyan-300'
-            }`}
-          >
-            <Crosshair className="h-3 w-3 text-accent-cyan" />
-            <span>Hunt</span>
-          </button>
-
-          {/* Simulation Clock */}
-          <div className="flex h-6 min-w-[116px] items-center justify-center gap-1 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] font-medium text-text-primary tabular-nums">
-            <span className="text-text-muted">Time:</span>
-            <span>{formatSimTime(simTime)}</span>
+          {/* Right: Object Count & Physics Engine Badge */}
+          <div className="hidden h-6 shrink-0 items-center gap-2 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] text-text-secondary sm:flex tabular-nums">
+            <span>
+              Objects: <strong className="text-cyan-300">{stageObjectCount}</strong>
+            </span>
+            <span className="text-text-muted">•</span>
+            <span className="flex items-center gap-1">
+              <Cpu className="h-3 w-3 text-accent-cyan" />
+              <span>Physics: Rapier2D (WASM)</span>
+            </span>
           </div>
         </div>
+      ) : (
+        <div className="flex h-[34px] items-center justify-between gap-2 border-b border-border-subtle px-3">
+          <div className="flex items-center gap-2 overflow-x-auto">
+            {/* Run State Pill */}
+            <div
+              className={`flex h-6 items-center gap-1.5 rounded-md border px-2 font-mono text-[11px] font-semibold ${runPillStyle}`}
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+              <span>{runLabel}</span>
+            </div>
 
-        {/* Engine Badge */}
-        <div className="hidden h-6 shrink-0 items-center gap-1.5 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] text-text-secondary sm:flex">
-          <Cpu className="h-3 w-3 text-accent-cyan" />
-          <span>Physics: Rapier2D (WASM)</span>
+            {/* FPS Readout */}
+            <div className="flex h-6 min-w-[78px] items-center justify-center gap-1 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] font-medium text-text-primary tabular-nums">
+              <Activity className="h-3 w-3 text-accent-cyan" />
+              <span>{fps.toFixed(1)} FPS</span>
+            </div>
+
+            {/* Entity Counter */}
+            <div className="flex h-6 min-w-[138px] items-center justify-center rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] font-medium text-text-primary tabular-nums">
+              <span className="text-accent-cyan">{aliveCount}</span>
+              <span className="mx-1 text-text-muted">/</span>
+              <span>{totalCount}</span>
+              <span className="ml-1 text-text-secondary">Entities</span>
+            </div>
+
+            {/* Seed Control Pill + Batch Seed Hunter trigger */}
+            <SeedPill />
+            {hasCustomStage ? (
+              <span className="flex h-6 items-center rounded-md border border-accent-cyan/45 bg-accent-cyan/15 px-2 font-mono text-[10px] font-semibold text-cyan-200 uppercase">
+                Custom Stage
+              </span>
+            ) : null}
+            <button
+              type="button"
+              disabled={isExporting}
+              onClick={() => {
+                studioController.openSeedHunterModal();
+              }}
+              title="Open Batch Seed Hunter — scan candidate seeds in parallel Web Workers"
+              className={`flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                isHuntingSeeds
+                  ? 'animate-pulse border-accent-cyan/70 bg-accent-cyan/20 text-cyan-200'
+                  : 'border-border-subtle bg-bg-card text-text-secondary hover:border-accent-cyan/50 hover:bg-bg-elevated hover:text-cyan-300'
+              }`}
+            >
+              <Crosshair className="h-3 w-3 text-accent-cyan" />
+              <span>Hunt</span>
+            </button>
+
+            {/* Simulation Clock */}
+            <div className="flex h-6 min-w-[116px] items-center justify-center gap-1 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] font-medium text-text-primary tabular-nums">
+              <span className="text-text-muted">Time:</span>
+              <span>{formatSimTime(simTime)}</span>
+            </div>
+          </div>
+
+          {/* Engine Badge */}
+          <div className="hidden h-6 shrink-0 items-center gap-1.5 rounded-md border border-border-subtle bg-bg-card px-2 font-mono text-[11px] text-text-secondary sm:flex">
+            <Cpu className="h-3 w-3 text-accent-cyan" />
+            <span>Physics: Rapier2D (WASM)</span>
+          </div>
         </div>
-      </div>
+      )}
     </header>
   );
 }

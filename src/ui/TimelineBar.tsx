@@ -7,6 +7,8 @@ import {
   Crosshair,
   FastForward,
   Loader2,
+  Maximize2,
+  Minus,
   Pause,
   Play,
   Plus,
@@ -16,7 +18,12 @@ import {
   X,
 } from 'lucide-react';
 import { studioController } from '../controller/StudioController';
+import {
+  clearStageObjects,
+  createStarterStageBlueprint,
+} from '../editor/stageEditorOps';
 import { CAMERA_LIMITS, clamp } from '../engine/constants';
+import { useStageEditorStore } from '../store/stageEditorStore';
 import { useStudioStore } from '../store/studioStore';
 import { PerfSparkline } from './PerfSparkline';
 import type {
@@ -92,6 +99,11 @@ interface KeyframeDragState {
 }
 
 export function TimelineBar() {
+  const studioMode = useStageEditorStore((s) => s.studioMode);
+  const draftBlueprint = useStageEditorStore((s) => s.draftBlueprint);
+  const editorZoom = useStageEditorStore((s) => s.editorZoom);
+  const applyEdit = useStageEditorStore((s) => s.applyEdit);
+
   const runState = useStudioStore((s) => s.telemetry.runState);
   const simTime = useStudioStore((s) => s.telemetry.simTime);
   const timelineEvents = useStudioStore((s) => s.telemetry.timelineEvents);
@@ -328,6 +340,131 @@ export function TimelineBar() {
             isEvent: false,
           }
         : null;
+
+  if (studioMode === 'editor') {
+    const zoomPct = Math.round(editorZoom * 100);
+    return (
+      <footer
+        data-testid="editor-bottom-bar"
+        className="relative flex h-[116px] shrink-0 items-center gap-3 border-t border-border-subtle bg-bg-panel px-3 py-2"
+      >
+        {/* Left: Stage Editor Actions & Shortcut Hints */}
+        <div className="flex min-w-0 flex-1 flex-col justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-bg-header/75 px-3 py-2">
+            <span className="font-display text-[10px] font-semibold tracking-wider text-accent-cyan uppercase">
+              Stage Editor Shortcuts
+            </span>
+            <span className="font-mono text-[11px] text-text-secondary">
+              Drag: Move · Shift+Drag: Clone · Space+Drag: Pan · Wheel: Zoom · G: Snap · R: Rotate ·
+              Del: Delete · Ctrl+Z/Y · F: Fit
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="editor-reset-btn"
+                onClick={() => {
+                  const starter = createStarterStageBlueprint(draftBlueprint.orientation);
+                  applyEdit(starter, null);
+                  studioController.fitEditorCamera(starter);
+                }}
+                className="flex h-8 items-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated px-3 text-xs font-medium text-text-primary transition-colors hover:border-border-active"
+              >
+                <RotateCcw className="h-3.5 w-3.5 text-text-secondary" />
+                <span>Reset</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="editor-bottom-test-run-btn"
+                onClick={() => {
+                  studioController.testRunEditorStage();
+                }}
+                className="flex h-8 items-center gap-1.5 rounded-md border border-emerald-400/65 bg-emerald-500/20 px-4 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/35 hover:text-white"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>Test Run</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="editor-clear-btn"
+                onClick={() => {
+                  applyEdit(clearStageObjects(draftBlueprint), null);
+                }}
+                className="flex h-8 items-center gap-1.5 rounded-md border border-accent-crimson/40 bg-accent-crimson/10 px-3 text-xs font-medium text-rose-200 transition-colors hover:bg-accent-crimson/25"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Clear</span>
+              </button>
+            </div>
+
+            <div className="font-mono text-[11px] text-text-muted tabular-nums">
+              Arena: {Number(draftBlueprint.width.toFixed(1))}m ×{' '}
+              {Number(draftBlueprint.height.toFixed(1))}m ({draftBlueprint.orientation})
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Zoom Controls + WebGL2 Badge (exact 260px width matching PerfSparkline) */}
+        <div className="flex h-full w-[260px] shrink-0 flex-col justify-between rounded-lg border border-border-subtle bg-bg-card p-2.5">
+          <div className="flex items-center justify-between">
+            <span className="font-display text-[10px] font-semibold tracking-wider text-text-secondary uppercase">
+              Editor Viewport
+            </span>
+            <span className="font-mono text-[11px] font-semibold text-cyan-300 tabular-nums">
+              {zoomPct}%
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-label="Zoom out"
+              onClick={() => {
+                studioController.zoomEditorCamera(0.84);
+              }}
+              className="flex h-7 w-8 items-center justify-center rounded-md border border-border-subtle bg-bg-elevated text-slate-200 transition-colors hover:border-border-active hover:text-cyan-300"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <div className="flex h-7 flex-1 items-center justify-center rounded-md border border-border-subtle bg-bg-header font-mono text-[11px] text-slate-200 tabular-nums">
+              Zoom {zoomPct}%
+            </div>
+            <button
+              type="button"
+              aria-label="Zoom in"
+              onClick={() => {
+                studioController.zoomEditorCamera(1.19);
+              }}
+              className="flex h-7 w-8 items-center justify-center rounded-md border border-border-subtle bg-bg-elevated text-slate-200 transition-colors hover:border-border-active hover:text-cyan-300"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="editor-fit-btn"
+              onClick={() => {
+                studioController.fitEditorCamera();
+              }}
+              title="Fit Arena to Viewport (F)"
+              className="flex h-7 items-center gap-1 rounded-md border border-accent-cyan/45 bg-accent-cyan/15 px-2.5 font-mono text-[11px] font-semibold text-cyan-200 transition-colors hover:bg-accent-cyan/25"
+            >
+              <Maximize2 className="h-3 w-3" />
+              <span>Fit</span>
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between font-mono text-[10px] text-text-muted">
+            <span>Zero-WASM Preview</span>
+            <span className="text-accent-cyan">WebGL2</span>
+          </div>
+        </div>
+      </footer>
+    );
+  }
 
   return (
     <footer className="relative flex h-[116px] shrink-0 items-center gap-3 border-t border-border-subtle bg-bg-panel px-3 py-2">

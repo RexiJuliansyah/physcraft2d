@@ -34,7 +34,7 @@ import type {
 import { EXPORT_PROFILES, defaultProfileForAspect } from '../export/ExportProfiles';
 import type { ExportProgressSnapshot } from '../export/WebCodecsExporter';
 import type { SeedHuntProgressSnapshot } from '../hunter/BatchSeedHunter';
-import { cloneStageBlueprint } from '../obstacles/StageBlueprint';
+import { cloneStageBlueprint, type StageBlueprint } from '../obstacles/StageBlueprint';
 import {
   STUDIO_CONFIG_VERSION,
   createDefaultExportBundle,
@@ -206,6 +206,7 @@ export interface StudioState {
   setElasticity: (elasticity: number) => void;
   setGravity: (gravity: number) => void;
   setPresetId: (presetId: ObstaclePresetId) => void;
+  setCustomStage: (stage: StageBlueprint | null) => void;
   setObstacleSpacingPx: (spacingPx: number) => void;
   setAppendage: (type: AppendageType, enabled: boolean) => void;
   setSeed: (seed: number) => void;
@@ -368,6 +369,21 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         presetId,
       };
       delete next.customStage;
+      return { simConfig: next, isDirty: computeDirty(next, s.appliedConfig) };
+    });
+    persistIfEnabled(get());
+  },
+
+  setCustomStage: (stage) => {
+    set((s) => {
+      const next: SimConfig = {
+        ...s.simConfig,
+      };
+      if (stage) {
+        next.customStage = cloneStageBlueprint(stage);
+      } else {
+        delete next.customStage;
+      }
       return { simConfig: next, isDirty: computeDirty(next, s.appliedConfig) };
     });
     persistIfEnabled(get());

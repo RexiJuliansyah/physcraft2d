@@ -3,7 +3,9 @@ import type { PointerEvent as ReactPointerEvent } from 'react';
 import { Crosshair, X } from 'lucide-react';
 import { studioController } from '../controller/StudioController';
 import { clamp } from '../engine/constants';
+import { useStageEditorStore } from '../store/stageEditorStore';
 import { useStudioStore } from '../store/studioStore';
+import { StageEditorOverlay } from './StageEditorOverlay';
 
 interface DragBoxState {
   readonly anchorX: number;
@@ -18,6 +20,7 @@ interface DragBoxState {
 const MIN_DRAG_PX = 14;
 
 export function ViewportShell() {
+  const studioMode = useStageEditorStore((s) => s.studioMode);
   const aspectRatio = useStudioStore((s) => s.aspectRatio);
   const isDrawingZoomBox = useStudioStore((s) => s.isDrawingZoomBox);
   const editingKeyframeId = useStudioStore((s) => s.editingKeyframeId);
@@ -198,8 +201,11 @@ export function ViewportShell() {
       >
         <div ref={canvasHostRef} className="h-full w-full" />
 
+        {/* Stage Editor Interactive SVG Overlay (Guardrail #1: anchored strictly to <canvas> frameRef) */}
+        {studioMode === 'editor' ? <StageEditorOverlay /> : null}
+
         {/* Interactive Draw Zoom Box Framing Overlay (React DOM — NEVER captured into MP4) */}
-        {isDrawingZoomBox ? (
+        {studioMode === 'simulate' && isDrawingZoomBox ? (
           <div
             data-testid="zoom-box-overlay"
             onPointerDown={handlePointerDown}

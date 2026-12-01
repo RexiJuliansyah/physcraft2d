@@ -37,6 +37,9 @@ interface SliderControlProps {
   step: number;
   displayValue: string;
   onChange: (next: number) => void;
+  /** Optional atomic gesture hooks (Guardrail #3: 1 Undo entry per slider drag). */
+  onGestureStart?: () => void;
+  onGestureEnd?: () => void;
   live?: boolean;
   dirty?: boolean;
   withNumberInput?: boolean;
@@ -50,6 +53,8 @@ export function SliderControl({
   step,
   displayValue,
   onChange,
+  onGestureStart,
+  onGestureEnd,
   live = false,
   dirty = false,
   withNumberInput = false,
@@ -107,6 +112,18 @@ export function SliderControl({
         step={step}
         value={value}
         style={sliderStyle}
+        onPointerDown={() => {
+          onGestureStart?.();
+        }}
+        onPointerUp={() => {
+          onGestureEnd?.();
+        }}
+        onPointerCancel={() => {
+          onGestureEnd?.();
+        }}
+        onBlur={() => {
+          onGestureEnd?.();
+        }}
         onChange={(e) => {
           onChange(Number(e.target.value));
         }}

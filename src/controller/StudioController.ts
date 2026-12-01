@@ -1,13 +1,18 @@
+import RAPIER from '@dimforge/rapier2d-compat';
 import { ProceduralAudioEngine } from '../audio/ProceduralAudioEngine';
 import { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
+import { buildEditorPreviewView } from '../editor/stageEditorOps';
 import {
   CAMERA_LIMITS,
   FIXED_DT,
+  PIXELS_PER_METER,
   clamp,
   computeLavaDistanceM,
   sanitizeBrandingConfig,
   sanitizeConfig,
 } from '../engine/constants';
+import { PRNG } from '../engine/PRNG';
+import { ensureRapierInit } from '../engine/rapierInit';
 import { SimulationEngine } from '../engine/SimulationEngine';
 import {
   runWebCodecsExport,
@@ -16,7 +21,10 @@ import {
 import { runBatchSeedHunt } from '../hunter/BatchSeedHunter';
 import type { DramaScoringOptions } from '../hunter/DramaScorer';
 import { buildProceduralTrack } from '../obstacles/ProceduralTrackGen';
-import { PixiRenderer } from '../render/PixiRenderer';
+import { sanitizeStageBlueprint, type StageBlueprint } from '../obstacles/StageBlueprint';
+import { exportArenaToStageBlueprint } from '../obstacles/StageBuilder';
+import { PixiRenderer, type WorldToScreenTransform } from '../render/PixiRenderer';
+export type { WorldToScreenTransform };
 import {
   computeCollisionShakeTrauma,
   computeMilestoneShakeTrauma,
@@ -32,6 +40,12 @@ import {
   parseStudioConfigJson,
   serializeStudioConfig,
 } from '../store/configSchema';
+import {
+  EDITOR_ZOOM_MAX,
+  EDITOR_ZOOM_MIN,
+  useStageEditorStore,
+  type StudioMode,
+} from '../store/stageEditorStore';
 import { useStudioStore } from '../store/studioStore';
 import {
   extractEntityMeta,
@@ -42,6 +56,7 @@ import { TimelinePrebaker } from '../timeline/TimelinePrebaker';
 import type {
   CameraKeyframe,
   ExportProfileId,
+  ObstaclePresetId,
   RunState,
   SimConfig,
   SimulationView,
@@ -104,7 +119,10 @@ class StudioControllerImpl {
   private readonly ruleRegistry = new RuleRegistry();
   private readonly prebaker = new TimelinePrebaker();
   private unsubscribeStore: (() => void) | null = null;
+  private unsubscribeEditorStore: (() => void) | null = null;
   private unsubscribeEngineEvents: (() => void)[] = [];
+  private editorPreviewView: SimulationView | null = null;
+  private hasFittedEditorOnce = false;
   private rafId: number | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private prebakeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -247,23 +265,35 @@ class StudioControllerImpl {
       }
       if (curr.aspectRatio !== prev.aspectRatio) {
         this.renderer.setAspect(curr.aspectRatio);
-        const activeView = this.getActiveView();
-        if (activeView) {
-          this.camera.fit(activeView, this.renderer.width, this.renderer.height, true);
-          this.renderActiveView();
+        if (useStageEditorStore.getState().studioMode === 'editor') {
+          this.fitEditorCamera();
+        } else {
+          const activeView = this.getActiveView();
+          if (activeView) {
+            this.camera.fit(activeView, this.renderer.width, this.renderer.height, true);
+            this.renderActiveView();
+          }
         }
       }
       if (curr.fx !== prev.fx) {
         this.renderer.setFx({ ...curr.fx });
-        if (this.runState !== 'running') this.renderActiveView();
+        if (useStageEditorStore.getState().studioMode !== 'editor' && this.runState !== 'running') {
+          this.renderActiveView();
+        }
       }
       if (curr.bgImage !== prev.bgImage) {
         this.renderer.setBgImageConfig(curr.bgImage);
-        if (this.runState !== 'running') this.renderActiveView();
+        if (useStageEditorStore.getState().studioMode === 'editor') {
+          if (this.editorPreviewView) this.renderer.renderEditorFrame(this.editorPreviewView);
+        } else if (this.runState !== 'running') {
+          this.renderActiveView();
+        }
       }
       if (curr.branding !== prev.branding) {
         this.renderer.setBranding(curr.branding);
-        if (this.runState !== 'running') this.renderActiveView();
+        if (useStageEditorStore.getState().studioMode !== 'editor' && this.runState !== 'running') {
+          this.renderActiveView();
+        }
       }
       if (curr.audio !== prev.audio) {
         this.audio?.setConfig(curr.audio);
@@ -275,6 +305,41 @@ class StudioControllerImpl {
         this.visualStepAccum = 0;
       }
     });
+
+    // Subscribe to Stage Editor store for zero-WASM tick-0 preview & camera sync
+    this.unsubscribeEditorStore = useStageEditorStore.subscribe((curr, prev) => {
+      if (!this.renderer || this.exportAbort !== null) return;
+      if (curr.studioMode !== 'editor') return;
+
+      const cameraChanged =
+        curr.editorZoom !== prev.editorZoom ||
+        curr.editorPanX !== prev.editorPanX ||
+        curr.editorPanY !== prev.editorPanY;
+
+      if (cameraChanged) {
+        this.renderer.setEditorCamera({
+          enabled: true,
+          panX: curr.editorPanX,
+          panY: curr.editorPanY,
+          zoom: curr.editorZoom,
+        });
+      }
+
+      // Defer PixiJS geometry rebuild while dragging on the SVG overlay; rebuild immediately
+      // on slider drags, discrete edits, undo/redo, or when canvas drag completes (Guardrail #3).
+      const finishedCanvasDrag = prev.isCanvasDragging && !curr.isCanvasDragging;
+      const draftChangedWhileNotCanvasDragging =
+        curr.draftBlueprint !== prev.draftBlueprint && !curr.isCanvasDragging;
+
+      if (finishedCanvasDrag || draftChangedWhileNotCanvasDragging) {
+        this.refreshEditorPreview(curr.draftBlueprint);
+      }
+    });
+
+    // If studio mounted directly while already in editor mode, sync preview immediately
+    if (useStageEditorStore.getState().studioMode === 'editor') {
+      this.enterEditorVisuals();
+    }
 
     this.rafId = requestAnimationFrame(this.onFrame);
   }
@@ -311,6 +376,9 @@ class StudioControllerImpl {
 
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
+    this.unsubscribeEditorStore?.();
+    this.unsubscribeEditorStore = null;
+    this.editorPreviewView = null;
     for (const off of this.unsubscribeEngineEvents) off();
     this.unsubscribeEngineEvents = [];
     this.audio?.dispose();
@@ -739,11 +807,207 @@ class StudioControllerImpl {
   }
 
   // ---------------------------------------------------------------------------
+  // Stage Editor Mode Orchestration (Phase C)
+  // ---------------------------------------------------------------------------
+  /** Switches cleanly between `SIMULATE` and `STAGE EDITOR` while preserving `draftBlueprint` & undo history (Guardrail #4). */
+  setStudioMode(mode: StudioMode): void {
+    if (this.exportAbort !== null || this.huntAbort !== null) return;
+    const editorStore = useStageEditorStore.getState();
+    if (editorStore.studioMode === mode) return;
+
+    if (mode === 'editor') {
+      this.pause();
+      this.cancelActiveSeek(true);
+      this.scrubPreviewView = null;
+      useStudioStore.getState().setZoomBoxMode(false, null);
+      this.audio?.updateRumble(false, 0, 0, false);
+      editorStore.setStudioMode('editor');
+      this.enterEditorVisuals();
+    } else {
+      editorStore.setStudioMode('simulate');
+      this.exitEditorVisuals();
+    }
+  }
+
+  /**
+   * `▶ TEST RUN` flow: sanitizes `draftBlueprint`, commits `customStage` into `studioStore`,
+   * switches to `'simulate'`, resets engine + pre-bake, and starts live 60 FPS playback immediately.
+   */
+  testRunEditorStage(): void {
+    if (this.exportAbort !== null || this.huntAbort !== null) return;
+    const editorStore = useStageEditorStore.getState();
+    const sanitized = sanitizeStageBlueprint(editorStore.draftBlueprint);
+    if (!sanitized) {
+      this.showToast('error', 'Stage blueprint could not be validated.');
+      return;
+    }
+
+    editorStore.commitGesture();
+    useStudioStore.getState().setCustomStage(sanitized);
+    editorStore.setStudioMode('simulate');
+    this.renderer?.exitEditorScene();
+    this.editorPreviewView = null;
+    this.reset(true);
+    this.showToast('ok', `Test running "${sanitized.name}"!`);
+  }
+
+  /**
+   * Clones any of the 5 built-in presets into `draftBlueprint` using a disposable temporary Rapier WASM world
+   * (`try / finally { world.free(); }`) + Phase B `exportArenaToStageBlueprint()`, pushing 1 Undo step.
+   */
+  async clonePresetToEditor(presetId: ObstaclePresetId): Promise<void> {
+    if (this.exportAbort !== null) return;
+    await ensureRapierInit();
+    const simCfg = useStudioStore.getState().simConfig;
+    const world = new RAPIER.World({ x: 0, y: simCfg.gravity });
+    let cloned: StageBlueprint;
+    try {
+      const arena = buildProceduralTrack({
+        world,
+        rapier: RAPIER,
+        rng: new PRNG(simCfg.seed),
+        presetId,
+        spacingM: simCfg.obstacleSpacingPx / PIXELS_PER_METER,
+        spawnCount: Math.min(120, simCfg.count),
+        creatureRadiusM: simCfg.baseRadiusPx / PIXELS_PER_METER,
+      });
+      cloned = exportArenaToStageBlueprint(arena, {
+        id: `clone-${presetId}`,
+        name: `${arena.label} (Custom)`,
+      });
+    } finally {
+      world.free();
+    }
+
+    const editorStore = useStageEditorStore.getState();
+    editorStore.applyEdit(cloned, null);
+    if (editorStore.studioMode === 'editor') {
+      this.refreshEditorPreview(cloned);
+      this.fitEditorCamera(cloned);
+    }
+    this.showToast('ok', `Cloned "${cloned.name}" into Stage Editor.`);
+  }
+
+  /** Centers and scales the Editor Camera to frame the entire arena `[0..W] × [0..H]` cleanly. */
+  fitEditorCamera(blueprintOverride?: StageBlueprint): void {
+    const bp = blueprintOverride ?? useStageEditorStore.getState().draftBlueprint;
+    const canvasW = this.renderer?.width ?? 1920;
+    const canvasH = this.renderer?.height ?? 1080;
+    const arenaPxW = Math.max(1, bp.width * PIXELS_PER_METER);
+    const arenaPxH = Math.max(1, bp.height * PIXELS_PER_METER);
+    const padX = Math.max(110, canvasW * 0.08);
+    const padY = Math.max(96, canvasH * 0.09);
+    const fitZoom = Math.min(
+      (canvasW - padX * 2) / arenaPxW,
+      (canvasH - padY * 2) / arenaPxH,
+    );
+    const clampedZoom = clamp(fitZoom, EDITOR_ZOOM_MIN, EDITOR_ZOOM_MAX);
+    const panX = arenaPxW * 0.5;
+    const panY = arenaPxH * 0.5;
+    useStageEditorStore.getState().setEditorCamera(panX, panY, clampedZoom);
+    if (this.renderer && useStageEditorStore.getState().studioMode === 'editor') {
+      this.renderer.setEditorCamera({
+        enabled: true,
+        panX,
+        panY,
+        zoom: clampedZoom,
+      });
+    }
+  }
+
+  /** Smoothly zooms the Editor Camera around an optional `<canvas>` CSS-pixel anchor point. */
+  zoomEditorCamera(factor: number, anchorCssX?: number, anchorCssY?: number): void {
+    const editorStore = useStageEditorStore.getState();
+    const oldZoom = editorStore.editorZoom;
+    const nextZoom = clamp(oldZoom * factor, EDITOR_ZOOM_MIN, EDITOR_ZOOM_MAX);
+    if (Math.abs(nextZoom - oldZoom) < 1e-5) return;
+
+    let nextPanX = editorStore.editorPanX;
+    let nextPanY = editorStore.editorPanY;
+
+    if (this.renderer && anchorCssX !== undefined && anchorCssY !== undefined) {
+      const tf = this.renderer.getWorldToScreenTransform();
+      if (tf.width > 0 && tf.height > 0 && tf.scale > 0) {
+        // Preserve world point under cursor across zoom change
+        const worldM_X = (anchorCssX - tf.offsetX) / tf.scale;
+        const worldM_Y = (anchorCssY - tf.offsetY) / tf.scale;
+        const canvasAnchorX = (anchorCssX / tf.width) * tf.canvasWidth;
+        const canvasAnchorY = (anchorCssY / tf.height) * tf.canvasHeight;
+        nextPanX = worldM_X * PIXELS_PER_METER - (canvasAnchorX - tf.canvasWidth * 0.5) / nextZoom;
+        nextPanY = worldM_Y * PIXELS_PER_METER - (canvasAnchorY - tf.canvasHeight * 0.5) / nextZoom;
+      }
+    }
+
+    editorStore.setEditorCamera(nextPanX, nextPanY, nextZoom);
+  }
+
+  getWorldToScreenTransform(): WorldToScreenTransform | null {
+    return this.renderer ? this.renderer.getWorldToScreenTransform() : null;
+  }
+
+  getCanvasElement(): HTMLCanvasElement | null {
+    return this.renderer ? this.renderer.canvas : null;
+  }
+
+  private enterEditorVisuals(): void {
+    if (!this.renderer) return;
+    const editorStore = useStageEditorStore.getState();
+    if (!this.hasFittedEditorOnce) {
+      this.hasFittedEditorOnce = true;
+      this.fitEditorCamera(editorStore.draftBlueprint);
+    } else {
+      this.renderer.setEditorCamera({
+        enabled: true,
+        panX: editorStore.editorPanX,
+        panY: editorStore.editorPanY,
+        zoom: editorStore.editorZoom,
+      });
+    }
+    this.refreshEditorPreview(editorStore.draftBlueprint);
+  }
+
+  private refreshEditorPreview(blueprint: StageBlueprint): void {
+    if (!this.renderer) return;
+    const preview = buildEditorPreviewView(blueprint);
+    this.editorPreviewView = preview;
+    const s = useStageEditorStore.getState();
+    this.renderer.setEditorCamera({
+      enabled: true,
+      panX: s.editorPanX,
+      panY: s.editorPanY,
+      zoom: s.editorZoom,
+    });
+    this.renderer.setEditorScene(preview);
+  }
+
+  private exitEditorVisuals(): void {
+    if (!this.renderer || !this.engine) return;
+    this.editorPreviewView = null;
+    this.renderer.exitEditorScene();
+    this.renderer.setScene(this.engine, this.camera);
+    this.renderer.renderFrame(1, 0, false);
+    this.pushTelemetryNow(performance.now());
+  }
+
+  // ---------------------------------------------------------------------------
   // Offline YouTube MP4 Export Orchestration (Milestone 4)
   // ---------------------------------------------------------------------------
   openExportModal(): void {
     const store = useStudioStore.getState();
     if (store.isHuntingSeeds) return;
+    // Guardrail #4: cleanly exit editor mode & restore HUD before opening export modal
+    if (useStageEditorStore.getState().studioMode === 'editor') {
+      const editorStore = useStageEditorStore.getState();
+      editorStore.commitGesture();
+      const sanitized = sanitizeStageBlueprint(editorStore.draftBlueprint);
+      if (sanitized) {
+        store.setCustomStage(sanitized);
+      }
+      editorStore.setStudioMode('simulate');
+      this.renderer?.exitEditorScene();
+      this.editorPreviewView = null;
+      this.reset(false);
+    }
     if (!store.isExporting) {
       store.setExportProgress(null);
     }
@@ -1143,6 +1407,11 @@ class StudioControllerImpl {
   // ---------------------------------------------------------------------------
   newExperiment(): void {
     if (this.exportAbort !== null) return;
+    if (useStageEditorStore.getState().studioMode === 'editor') {
+      useStageEditorStore.getState().setStudioMode('simulate');
+      this.renderer?.exitEditorScene();
+      this.editorPreviewView = null;
+    }
     useStudioStore.getState().applyImportedBundle(createDefaultExportBundle());
     this.reset();
     this.showToast('ok', 'New experiment initialized with defaults.');
@@ -1168,6 +1437,11 @@ class StudioControllerImpl {
     if (!res.ok) {
       this.showToast('error', `Import failed: ${res.error}`);
       return false;
+    }
+    if (useStageEditorStore.getState().studioMode === 'editor') {
+      useStageEditorStore.getState().setStudioMode('simulate');
+      this.renderer?.exitEditorScene();
+      this.editorPreviewView = null;
     }
     useStudioStore.getState().applyImportedBundle(res.bundle);
     this.reset();
@@ -1614,6 +1888,12 @@ class StudioControllerImpl {
       this.smoothedFps = (this.fpsFrameCount * 1000) / fpsElapsed;
       this.fpsFrameCount = 0;
       this.fpsWindowStart = now;
+    }
+
+    // Stage Editor mode: never step physics or play rumble while editing
+    if (useStageEditorStore.getState().studioMode === 'editor') {
+      this.audio?.updateRumble(false, 0, 0, false);
+      return;
     }
 
     // Non-blocking deterministic post-scrub seek takes priority over idle pause rendering
