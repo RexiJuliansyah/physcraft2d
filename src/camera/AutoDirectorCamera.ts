@@ -749,11 +749,12 @@ export class AutoDirectorCamera {
       const targetWindowZoom = canvasW / (14.5 * PPM); // ~14.5m horizontal window
       const safeH = Math.max(240, canvasH - 460 * vpScale);
       const fitH = safeH / (arenaH + 40);
-      return clamp(Math.min(targetWindowZoom, fitH), canvasW / (16.5 * PPM), canvasW / (12.0 * PPM));
+      const minZoom = Math.min(canvasW / (16.5 * PPM), Math.max(0.15, fitH));
+      return clamp(Math.min(targetWindowZoom, fitH), minZoom, canvasW / (12.0 * PPM));
     }
     const safeH = Math.max(240, canvasH - 96 * vpScale);
     const fitH = safeH / (arenaH + 80);
-    return clamp(fitH, 0.45, 1.6);
+    return clamp(fitH, 0.15, 1.6);
   }
 
   private computeAutoTarget(
@@ -836,7 +837,11 @@ export class AutoDirectorCamera {
         let targetX = stableLeader.x * PPM + lookX;
         let targetY = stableLeader.y * PPM * 0.25 + centerY * 0.75;
         let zoom = isPortrait
-          ? clamp(horizBaseZoom * 1.08, canvasW / (16.0 * PPM), canvasW / (12.0 * PPM))
+          ? clamp(
+              horizBaseZoom * 1.08,
+              Math.min(canvasW / (16.0 * PPM), horizBaseZoom),
+              canvasW / (12.0 * PPM),
+            )
           : horizBaseZoom * 1.16;
         const tensioned = this.applyLavaTension(
           view,
@@ -1133,7 +1138,10 @@ export class AutoDirectorCamera {
     const safeH = isPortrait ? canvasH * 0.62 : canvasH * 0.78;
     const zoomX = canvasW / spanX;
     const zoomY = safeH / spanY;
-    const minShowZoom = isHorizontal && isPortrait ? canvasW / (16.0 * PPM) : baseZoom * 0.9;
+    const minShowZoom =
+      isHorizontal && isPortrait
+        ? Math.min(canvasW / (16.0 * PPM), baseZoom * 0.9)
+        : baseZoom * 0.9;
     const maxShowZoom = isHorizontal
       ? isPortrait
         ? canvasW / (12.0 * PPM)

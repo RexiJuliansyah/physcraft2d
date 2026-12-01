@@ -123,6 +123,18 @@ const COMEBACK_WARMUP_SEC = 5.0;
  */
 export function hasEliminationRuleEnabled(cfg: SimConfig): boolean {
   if (cfg.presetId === 'hydraulic-crusher') return true;
+  if (cfg.customStage) {
+    const st = cfg.customStage;
+    if (
+      st.finishGates.length > 0 ||
+      (st.finishLineX !== undefined && st.finishLineX !== null) ||
+      st.sawblades.length > 0 ||
+      st.closingWalls.length > 0 ||
+      st.pistons.some((p) => p.crushEnabled ?? p.crushesOrbs)
+    ) {
+      return true;
+    }
+  }
   return cfg.rules.some(
     (r) =>
       r.enabled &&
@@ -151,7 +163,7 @@ export function computeSimConfigFingerprint(cfg: SimConfig): string {
       return `${r.id}:${r.enabled ? '1' : '0'}(${pStr})`;
     })
     .join('|');
-  return [
+  const base = [
     s.count,
     s.baseRadiusPx,
     s.elasticity.toFixed(2),
@@ -161,6 +173,7 @@ export function computeSimConfigFingerprint(cfg: SimConfig): string {
     `${s.appendages.legged ? 'L' : ''}${s.appendages.miniWheel ? 'W' : ''}${s.appendages.wings ? 'G' : ''}`,
     rulesSig,
   ].join('#');
+  return s.customStage ? `${base}#CS:${JSON.stringify(s.customStage)}` : base;
 }
 
 /** Deterministic candidate seed list (includes `baseSeed` first, then seeded Mulberry32 stream). */

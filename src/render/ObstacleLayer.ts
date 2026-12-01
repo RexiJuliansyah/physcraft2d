@@ -7,12 +7,14 @@ import {
   type Renderer,
   type Texture,
 } from 'pixi.js';
-import { PIXELS_PER_METER } from '../engine/constants';
+import { PIXELS_PER_METER, getPistonLocalDims } from '../engine/constants';
 import type {
   Arena,
   BoostPadObstacle,
+  ConveyorBeltObstacle,
   PistonObstacle,
   SimulationView,
+  StageFinishGate,
   StaticObstacleShape,
   Vec2,
   VisualThemeId,
@@ -24,6 +26,7 @@ const SHADOW_DX = 8;
 const SHADOW_DY = 12;
 const EXTRUDE_DY = 10;
 const PISTON_ROD_UNIT_LEN = 100;
+const BELT_CHEVRON_PITCH = 36;
 
 interface PegFlashNode {
   readonly xM: number;
@@ -47,6 +50,12 @@ interface BoostPadVisual {
   flashAlpha: number;
 }
 
+interface ConveyorBeltVisual {
+  readonly root: Container;
+  readonly stripG: Graphics;
+  readonly speedMps: number;
+}
+
 interface PistonVisual {
   readonly pistonId: number;
   readonly colliderHandle: number;
@@ -58,12 +67,15 @@ interface PistonVisual {
   readonly backHalfPx: number;
   readonly halfWPx: number;
   readonly halfHPx: number;
+  readonly housingShadow: Container;
+  readonly housing: Container;
   readonly rodShadow: Graphics;
   readonly rod: Graphics;
   readonly ramShadow: Container;
   readonly ramHead: Container;
   readonly ramFlash: Graphics;
   readonly slamWarnG: Graphics | null;
+  readonly anvilG: Graphics | null;
   readonly anvilFlashG: Graphics | null;
   currentX: number; // world px
   currentY: number; // world px
@@ -128,6 +140,7 @@ export class ObstacleLayer {
   private readonly staticG = new Graphics();
   private readonly additiveG = new Graphics();
   private readonly pegHaloContainer = new Container();
+  private readonly conveyorBeltContainer = new Container();
   private readonly boostPadContainer = new Container();
   private readonly finishGateContainer = new Container();
   private readonly pistonContainer = new Container();
@@ -136,10 +149,11 @@ export class ObstacleLayer {
   private spinnerNodes: SpinnerVisual[] = [];
   private pistonNodes: PistonVisual[] = [];
   private boostPadNodes: BoostPadVisual[] = [];
+  private conveyorBeltNodes: ConveyorBeltVisual[] = [];
   private readonly pistonByCollider = new Map<number, PistonVisual>();
   private readonly pistonById = new Map<number, PistonVisual>();
   private readonly boostPadById = new Map<number, BoostPadVisual>();
-  private finishBeaconG: Graphics | null = null;
+  private finishBeacons: Graphics[] = [];
   private pegNodes: PegFlashNode[] = [];
   private haloTex: Texture | null = null;
   private theme: VisualThemeId = 'industrial25d';
@@ -152,6 +166,7 @@ export class ObstacleLayer {
       this.staticG,
       this.additiveG,
       this.pegHaloContainer,
+      this.conveyorBeltContainer,
       this.boostPadContainer,
       this.finishGateContainer,
       this.pistonContainer,
@@ -350,9 +365,22 @@ export class ObstacleLayer {
       }
     }
 
-    // Subtle deterministic pulse on FINISH GATE laser threshold (zero allocations)
-    if (this.finishBeaconG) {
-      this.finishBeaconG.alpha = 0.55 + 0.25 * Math.sin(visualSimTime * 5.2);
+    // Deterministic placeable Conveyor Belt chevron scrolling driven by visualSimTime (zero allocations)
+    for (let i = 0; i < this.conveyorBeltNodes.length; i++) {
+      const cb = this.conveyorBeltNodes[i] as ConveyorBeltVisual;
+      if (Math.abs(cb.speedMps) > 1e-4) {
+        const raw = (visualSimTime * cb.speedMps * PPM) % BELT_CHEVRON_PITCH;
+        const offset = raw < 0 ? raw + BELT_CHEVRON_PITCH : raw;
+        cb.stripG.x = offset - BELT_CHEVRON_PITCH;
+      }
+    }
+
+    // Subtle deterministic pulse on FINISH GATE laser thresholds (zero allocations)
+    if (this.finishBeacons.length > 0) {
+      const pulseAlpha = 0.55 + 0.25 * Math.sin(visualSimTime * 5.2);
+      for (let i = 0; i < this.finishBeacons.length; i++) {
+        (this.finishBeacons[i] as Graphics).alpha = pulseAlpha;
+      }
     }
 
     const decay = dtRenderSec > 0 ? Math.min(0.25, Math.max(0.004, dtRenderSec) * 4.5) : 0;
@@ -401,10 +429,13 @@ export class ObstacleLayer {
     }
     this.spinnerNodes = [];
     for (const ps of this.pistonNodes) {
+      ps.housingShadow.destroy({ children: true });
+      ps.housing.destroy({ children: true });
       ps.rodShadow.destroy();
       ps.rod.destroy();
       ps.ramShadow.destroy({ children: true });
       ps.ramHead.destroy({ children: true });
+      ps.anvilG?.destroy();
       ps.anvilFlashG?.destroy();
     }
     this.pistonNodes = [];
@@ -414,6 +445,10 @@ export class ObstacleLayer {
       peg.halo.destroy();
     }
     this.pegNodes = [];
+    for (const cb of this.conveyorBeltNodes) {
+      cb.root.destroy({ children: true });
+    }
+    this.conveyorBeltNodes = [];
     for (const bp of this.boostPadNodes) {
       bp.root.destroy({ children: true });
     }
@@ -421,7 +456,7 @@ export class ObstacleLayer {
     this.boostPadById.clear();
     const oldGate = this.finishGateContainer.removeChildren();
     for (const ch of oldGate) ch.destroy({ children: true });
-    this.finishBeaconG = null;
+    this.finishBeacons = [];
   }
 
   private buildFlat(arena: Arena): void {
@@ -461,12 +496,19 @@ export class ObstacleLayer {
       this.buildPistonFlat(p, g);
     }
 
+    for (const cb of arena.conveyorBelts) {
+      this.buildConveyorBeltFlat(cb);
+    }
+
     for (const bp of arena.boostPads) {
       this.buildBoostPadFlat(bp);
     }
 
     if (arena.finishLineX !== null) {
       this.buildFinishGate(arena, false);
+    }
+    for (const fg of arena.finishGates) {
+      this.buildOrientedFinishGate(fg, false);
     }
   }
 
@@ -560,7 +602,12 @@ export class ObstacleLayer {
 
     // Kinetic Hydraulic Pistons (2.5D Industrial Sci-Fi)
     for (const p of arena.pistons) {
-      this.buildPiston25D(p, sh, g);
+      this.buildPiston25D(p);
+    }
+
+    // Placeable Conveyor Belts (2.5D Industrial Sci-Fi)
+    for (const cb of arena.conveyorBelts) {
+      this.buildConveyorBelt25D(cb);
     }
 
     // Directional Boost Pads (2.5D Industrial Sci-Fi)
@@ -571,27 +618,39 @@ export class ObstacleLayer {
     if (arena.finishLineX !== null) {
       this.buildFinishGate(arena, true);
     }
+    for (const fg of arena.finishGates) {
+      this.buildOrientedFinishGate(fg, true);
+    }
   }
 
-  /** Pre-builds 2D Blueprint schematic piston: dashed stroke track, scaling rod, anvil & crisp ram head. */
+  /**
+   * Pre-builds 2D Blueprint schematic piston using shared `getPistonLocalDims()` (Guardrail #2).
+   * Works cleanly for vertical, horizontal, upward, downward, and diagonal axes with zero stretching.
+   */
   private buildPistonFlat(p: PistonObstacle, staticG: Graphics): void {
     const color = OBSTACLE_COLORS.piston;
-    const wPx = p.width * PPM;
-    const hPx = p.height * PPM;
-    const halfW = wPx * 0.5;
-    const halfH = hPx * 0.5;
-    const backHalf = Math.abs(p.axisX) * halfW + Math.abs(p.axisY) * halfH;
-    const axisAngle = Math.atan2(p.axisY, p.axisX);
+    const dims = getPistonLocalDims(p);
+    const depthPx = dims.depth * PPM;
+    const spanPx = dims.span * PPM;
+    const halfDepth = depthPx * 0.5;
+    const halfSpan = spanPx * 0.5;
+    const axisAngle = dims.angle;
     const travelPx = p.travel * PPM;
-    const isVerticalDown = Math.abs(p.axisY) > Math.abs(p.axisX) && p.axisY > 0;
+    const crushOn = p.crushEnabled ?? p.crushesOrbs;
+    const isLegacyVerticalDown =
+      Math.abs(p.axisX) < 1e-6 && p.axisY > 0.999999 && p.anvilPos == null;
 
-    const anchorX = isVerticalDown ? p.originX * PPM : p.originX * PPM - p.axisX * (backHalf + 6);
-    const anchorY = isVerticalDown
-      ? Math.max(0, p.originY * PPM - halfH - 18)
-      : p.originY * PPM - p.axisY * (backHalf + 6);
+    const anchorX = isLegacyVerticalDown
+      ? p.originX * PPM
+      : p.originX * PPM - p.axisX * (halfDepth + 10);
+    const anchorY = isLegacyVerticalDown
+      ? Math.max(0, p.originY * PPM - halfDepth - 18)
+      : p.originY * PPM - p.axisY * (halfDepth + 10);
 
-    // 1. Static dashed stroke-range track guide along thrust axis + mount bracket
-    const trackLen = isVerticalDown ? Math.max(20, p.anvilY * PPM - anchorY) : travelPx + backHalf * 2;
+    // 1. Static dashed stroke-range track guide along thrust axis
+    const trackLen = isLegacyVerticalDown
+      ? Math.max(20, p.anvilY * PPM - anchorY)
+      : travelPx + halfDepth * 2 + 10;
     const dashLen = 14;
     const gapLen = 10;
     for (let d = 0; d < trackLen; d += dashLen + gapLen) {
@@ -602,52 +661,74 @@ export class ObstacleLayer {
         .stroke({ width: 2, color, alpha: 0.36 });
     }
 
-    if (isVerticalDown) {
-      // Overhead press housing collar mounted cleanly at anchorY
-      staticG
-        .rect(anchorX - halfW * 0.72, Math.max(0, anchorY - 24), wPx * 0.72, 24)
-        .fill({ color: THEME.bgCard, alpha: 0.95 })
-        .stroke({ width: 2, color: THEME.cyan, alpha: 0.75 });
-    } else {
-      // End-stop tick mark & side mount bracket
-      const endX = p.originX * PPM + p.axisX * (travelPx + backHalf);
-      const endY = p.originY * PPM + p.axisY * (travelPx + backHalf);
+    // End-stop tick mark when non-legacy
+    if (!isLegacyVerticalDown) {
+      const endX = p.originX * PPM + p.axisX * (travelPx + halfDepth);
+      const endY = p.originY * PPM + p.axisY * (travelPx + halfDepth);
       const perpX = -p.axisY;
       const perpY = p.axisX;
       staticG
-        .moveTo(endX - perpX * halfH * 0.85, endY - perpY * halfH * 0.85)
-        .lineTo(endX + perpX * halfH * 0.85, endY + perpY * halfH * 0.85)
+        .moveTo(endX - perpX * halfSpan * 0.85, endY - perpY * halfSpan * 0.85)
+        .lineTo(endX + perpX * halfSpan * 0.85, endY + perpY * halfSpan * 0.85)
         .stroke({ width: 2, color, alpha: 0.55 });
-      staticG
-        .rect(anchorX - 10, anchorY - halfH * 0.72, 20, hPx * 0.72)
-        .fill({ color: THEME.bgCard, alpha: 0.94 })
-        .stroke({ width: 2, color: THEME.cyan, alpha: 0.7 });
     }
 
-    // Recessed floor steel anvil plate + slam flash overlay for crushing vertical presses
+    // Rotated mounting collar anchored at (anchorX, anchorY) (zero stretching at any angle)
+    const housingShadow = new Container();
+    housingShadow.visible = false;
+    const housing = new Container();
+    const housingG = new Graphics();
+    const collarDepth = 22;
+    const collarSpan = spanPx * 0.72;
+    housingG
+      .rect(-collarDepth, -collarSpan * 0.5, collarDepth, collarSpan)
+      .fill({ color: THEME.bgCard, alpha: 0.95 })
+      .stroke({ width: 2, color: THEME.cyan, alpha: 0.75 });
+    housing.addChild(housingG);
+    housing.position.set(anchorX, anchorY);
+    housing.rotation = axisAngle;
+
+    // Recessed steel anvil plate + slam flash overlay for crushing presses
+    let anvilG: Graphics | null = null;
     let anvilFlashG: Graphics | null = null;
-    if (p.crushesOrbs) {
-      const anvilX = p.originX * PPM - halfW - 6;
-      const anvilY = p.anvilY * PPM;
-      const anvilW = wPx + 12;
-      staticG
-        .rect(anvilX, anvilY, anvilW, 18)
-        .fill({ color: 0x0f172a, alpha: 0.98 })
-        .stroke({ width: 2, color, alpha: 0.9 });
-      anvilFlashG = new Graphics();
-      anvilFlashG
-        .rect(anvilX - 4, anvilY - 6, anvilW + 8, 22)
-        .fill({ color: THEME.amber, alpha: 0.55 })
-        .stroke({ width: 3, color: 0xfef08a, alpha: 0.95 });
-      anvilFlashG.blendMode = 'add';
-      anvilFlashG.alpha = 0;
+    if (crushOn) {
+      const anvilPos =
+        p.anvilPos !== undefined && p.anvilPos !== null && Number.isFinite(p.anvilPos)
+          ? p.anvilPos
+          : isLegacyVerticalDown
+            ? p.anvilY
+            : null;
+      if (anvilPos !== null) {
+        const originProj = p.originX * p.axisX + p.originY * p.axisY;
+        const deltaM = anvilPos - originProj;
+        const axPx = (p.originX + p.axisX * deltaM) * PPM;
+        const ayPx = (p.originY + p.axisY * deltaM) * PPM;
+        const anvilSpan = spanPx + 12;
+        anvilG = new Graphics();
+        anvilG
+          .rect(0, -anvilSpan * 0.5, 18, anvilSpan)
+          .fill({ color: 0x0f172a, alpha: 0.98 })
+          .stroke({ width: 2, color, alpha: 0.9 });
+        anvilG.position.set(axPx, ayPx);
+        anvilG.rotation = axisAngle;
+
+        anvilFlashG = new Graphics();
+        anvilFlashG
+          .rect(-6, -anvilSpan * 0.5 - 4, 22, anvilSpan + 8)
+          .fill({ color: THEME.amber, alpha: 0.55 })
+          .stroke({ width: 3, color: 0xfef08a, alpha: 0.95 });
+        anvilFlashG.position.set(axPx, ayPx);
+        anvilFlashG.rotation = axisAngle;
+        anvilFlashG.blendMode = 'add';
+        anvilFlashG.alpha = 0;
+      }
     }
 
-    // 2. Telescoping rod oriented by Math.atan2(axisY, axisX) (unit length = 100px along +X)
+    // 2. Telescoping rod oriented by axisAngle (unit length = 100px along +X)
     const rodShadow = new Graphics();
     rodShadow.visible = false;
     const rod = new Graphics();
-    const rodThick = Math.max(12, Math.min(28, Math.min(wPx, hPx) * 0.24));
+    const rodThick = Math.max(12, Math.min(28, Math.min(depthPx, spanPx) * 0.24));
     rod
       .rect(0, -rodThick * 0.5, PISTON_ROD_UNIT_LEN, rodThick)
       .fill({ color: THEME.bgCard, alpha: 0.95 })
@@ -658,38 +739,34 @@ export class ObstacleLayer {
     rod.position.set(anchorX, anchorY);
     rod.rotation = axisAngle;
 
-    // 3. Moving schematic ram head (zero negative scaling)
+    // 3. Moving schematic ram head rotated strictly by axisAngle (local +X = leading strike face)
     const ramShadow = new Container();
     ramShadow.visible = false;
     const ramHead = new Container();
     const headG = new Graphics();
-    headG.rect(-halfW, -halfH, wPx, hPx).stroke({ width: 8, color, alpha: 0.14 });
+    headG.rect(-halfDepth, -halfSpan, depthPx, spanPx).stroke({ width: 8, color, alpha: 0.14 });
     headG
-      .rect(-halfW, -halfH, wPx, hPx)
+      .rect(-halfDepth, -halfSpan, depthPx, spanPx)
       .fill({ color: THEME.bgCard, alpha: 0.96 })
       .stroke({ width: 3, color, alpha: 0.98 });
     headG
-      .moveTo(-halfW + 6, -halfH + 6)
-      .lineTo(halfW - 6, halfH - 6)
-      .moveTo(halfW - 6, -halfH + 6)
-      .lineTo(-halfW + 6, halfH - 6)
+      .moveTo(-halfDepth + 6, -halfSpan + 6)
+      .lineTo(halfDepth - 6, halfSpan - 6)
+      .moveTo(halfDepth - 6, -halfSpan + 6)
+      .lineTo(-halfDepth + 6, halfSpan - 6)
       .stroke({ width: 1.4, color, alpha: 0.35 });
+    // Leading +X strike edge bar
+    headG.rect(halfDepth - 6, -halfSpan + 2, 6, spanPx - 4).fill({ color: 0xfef08a, alpha: 0.94 });
 
     let slamWarnG: Graphics | null = null;
-    if (isVerticalDown) {
-      headG.rect(-halfW + 2, halfH - 6, wPx - 4, 6).fill({ color: 0xfef08a, alpha: 0.94 });
-      if (p.crushesOrbs) {
-        slamWarnG = new Graphics();
-        slamWarnG
-          .rect(-halfW - 2, halfH - 10, wPx + 4, 12)
-          .fill({ color: THEME.crimson, alpha: 0.65 })
-          .stroke({ width: 2, color: THEME.amber, alpha: 0.95 });
-        slamWarnG.blendMode = 'add';
-        slamWarnG.alpha = 0;
-      }
-    } else {
-      const strikeX = p.axisX >= 0 ? halfW - 4 : -halfW;
-      headG.rect(strikeX, -halfH, 4, hPx).fill({ color: 0xfef08a, alpha: 0.92 });
+    if (crushOn) {
+      slamWarnG = new Graphics();
+      slamWarnG
+        .rect(halfDepth - 10, -halfSpan - 2, 12, spanPx + 4)
+        .fill({ color: THEME.crimson, alpha: 0.65 })
+        .stroke({ width: 2, color: THEME.amber, alpha: 0.95 });
+      slamWarnG.blendMode = 'add';
+      slamWarnG.alpha = 0;
     }
 
     const ramFlash = new Graphics();
@@ -700,28 +777,34 @@ export class ObstacleLayer {
     const initX = p.x * PPM;
     const initY = p.y * PPM;
     ramHead.position.set(initX, initY);
+    ramHead.rotation = axisAngle;
+    ramShadow.rotation = axisAngle;
     const initProj = (initX - anchorX) * p.axisX + (initY - anchorY) * p.axisY;
-    rod.scale.x = Math.max(4, initProj - backHalf + 6) / PISTON_ROD_UNIT_LEN;
+    rod.scale.x = Math.max(4, initProj - halfDepth + 6) / PISTON_ROD_UNIT_LEN;
 
-    this.pistonContainer.addChild(rodShadow, rod, ramShadow, ramHead);
+    this.pistonContainer.addChild(housingShadow, rodShadow, rod, housing, ramShadow, ramHead);
+    if (anvilG) this.pistonContainer.addChild(anvilG);
     if (anvilFlashG) this.pistonContainer.addChild(anvilFlashG);
     const vis: PistonVisual = {
       pistonId: p.id,
       colliderHandle: p.colliderHandle,
-      crushesOrbs: p.crushesOrbs,
+      crushesOrbs: crushOn,
       anchorX,
       anchorY,
       axisX: p.axisX,
       axisY: p.axisY,
-      backHalfPx: backHalf,
-      halfWPx: halfW,
-      halfHPx: halfH,
+      backHalfPx: halfDepth,
+      halfWPx: Math.max(halfDepth, halfSpan),
+      halfHPx: Math.max(halfDepth, halfSpan),
+      housingShadow,
+      housing,
       rodShadow,
       rod,
       ramShadow,
       ramHead,
       ramFlash,
       slamWarnG,
+      anvilG,
       anvilFlashG,
       currentX: initX,
       currentY: initY,
@@ -733,107 +816,113 @@ export class ObstacleLayer {
     this.pistonById.set(p.id, vis);
   }
 
-  /** Pre-builds 2.5D Industrial Sci-Fi piston: armored ceiling/wall housing, chrome rod, anvil & caution ram. */
-  private buildPiston25D(p: PistonObstacle, sh: Graphics, staticG: Graphics): void {
+  /**
+   * Pre-builds 2.5D Industrial Sci-Fi piston using shared `getPistonLocalDims()` (Guardrail #2).
+   * Mounting housing, chrome shaft, and caution-striped ram head rotate cleanly to any `(axisX, axisY)`
+   * with zero stretching and the caution face strictly on local `+X`.
+   */
+  private buildPiston25D(p: PistonObstacle): void {
     const color = OBSTACLE_COLORS.piston;
-    const wPx = p.width * PPM;
-    const hPx = p.height * PPM;
-    const halfW = wPx * 0.5;
-    const halfH = hPx * 0.5;
-    const backHalf = Math.abs(p.axisX) * halfW + Math.abs(p.axisY) * halfH;
-    const axisAngle = Math.atan2(p.axisY, p.axisX);
-    const isVerticalDown = Math.abs(p.axisY) > Math.abs(p.axisX) && p.axisY > 0;
-    const strikeRight = p.axisX >= 0;
+    const dims = getPistonLocalDims(p);
+    const depthPx = dims.depth * PPM;
+    const spanPx = dims.span * PPM;
+    const halfDepth = depthPx * 0.5;
+    const halfSpan = spanPx * 0.5;
+    const axisAngle = dims.angle;
+    const crushOn = p.crushEnabled ?? p.crushesOrbs;
+    const isLegacyVerticalDown =
+      Math.abs(p.axisX) < 1e-6 && p.axisY > 0.999999 && p.anvilPos == null;
 
-    const anchorX = isVerticalDown ? p.originX * PPM : p.originX * PPM - p.axisX * (backHalf + 8);
-    const anchorY = isVerticalDown
-      ? Math.max(0, p.originY * PPM - halfH - 18)
-      : p.originY * PPM - p.axisY * (backHalf + 8);
+    const anchorX = isLegacyVerticalDown
+      ? p.originX * PPM
+      : p.originX * PPM - p.axisX * (halfDepth + 10);
+    const anchorY = isLegacyVerticalDown
+      ? Math.max(0, p.originY * PPM - halfDepth - 18)
+      : p.originY * PPM - p.axisY * (halfDepth + 10);
 
-    // 1. Stationary recessed armored housing mount
-    if (isVerticalDown) {
-      const housingW = wPx * 0.84;
-      const housingH = 44;
-      const hx = anchorX - housingW * 0.5;
-      const hy = Math.max(0, anchorY - housingH + 8);
-      sh.rect(hx + SHADOW_DX, hy + SHADOW_DY, housingW, housingH).fill({
-        color: THEME.shadowColor,
-        alpha: 0.62,
-      });
-      staticG
-        .rect(hx, hy, housingW, housingH)
-        .fill({ color: THEME.bulkheadPlate, alpha: 1 })
-        .stroke({ width: 2, color: THEME.bulkheadBevel, alpha: 0.95 })
-        .rect(hx + 10, hy + 8, housingW - 20, housingH - 16)
-        .fill({ color: 0x0b111e, alpha: 0.96 });
-      // Hydraulic collar bolts & pressure status diode
-      staticG
-        .circle(hx + 16, hy + housingH * 0.5, 3)
-        .fill({ color: 0x94a3b8, alpha: 0.9 })
-        .circle(hx + housingW - 16, hy + housingH * 0.5, 3)
-        .fill({ color: 0x94a3b8, alpha: 0.9 })
-        .circle(anchorX, hy + housingH * 0.5, 5)
-        .fill({ color, alpha: 0.96 });
-    } else {
-      const housingW = 28;
-      const housingH = hPx * 1.16;
-      const hx = strikeRight ? anchorX - housingW + 4 : anchorX - 4;
-      const hy = anchorY - housingH * 0.5;
-      sh.rect(hx + SHADOW_DX, hy + SHADOW_DY, housingW, housingH).fill({
-        color: THEME.shadowColor,
-        alpha: 0.62,
-      });
-      staticG
-        .rect(hx, hy, housingW, housingH)
-        .fill({ color: THEME.bulkheadPlate, alpha: 1 })
-        .stroke({ width: 2, color: THEME.bulkheadBevel, alpha: 0.95 })
-        .rect(hx + 5, hy + 8, housingW - 10, housingH - 16)
-        .fill({ color: 0x0b111e, alpha: 0.95 });
-      staticG
-        .circle(hx + housingW * 0.5, hy + 12, 2.6)
-        .fill({ color: 0x94a3b8, alpha: 0.9 })
-        .circle(hx + housingW * 0.5, hy + housingH - 12, 2.6)
-        .fill({ color: 0x94a3b8, alpha: 0.9 })
-        .circle(hx + housingW * 0.5, anchorY, 4.2)
-        .fill({ color, alpha: 0.95 });
-    }
+    // 1. Stationary recessed armored housing mount (rotated cleanly to axisAngle, zero stretch)
+    const housingDepth = isLegacyVerticalDown ? 44 : 30;
+    const housingSpan = isLegacyVerticalDown ? spanPx * 0.84 : spanPx * 1.1;
+    const housingX0 = isLegacyVerticalDown ? -housingDepth + 8 : -housingDepth + 4;
+    const housingY0 = -housingSpan * 0.5;
 
-    // Recessed glowing steel floor anvil plate beneath crushing vertical presses
+    const housingShadow = new Container();
+    const hShG = new Graphics();
+    hShG.rect(housingX0, housingY0, housingDepth, housingSpan).fill({
+      color: THEME.shadowColor,
+      alpha: 0.62,
+    });
+    housingShadow.addChild(hShG);
+    housingShadow.position.set(anchorX + SHADOW_DX, anchorY + SHADOW_DY);
+    housingShadow.rotation = axisAngle;
+
+    const housing = new Container();
+    const hG = new Graphics();
+    hG.rect(housingX0, housingY0, housingDepth, housingSpan)
+      .fill({ color: THEME.bulkheadPlate, alpha: 1 })
+      .stroke({ width: 2, color: THEME.bulkheadBevel, alpha: 0.95 })
+      .rect(housingX0 + 6, housingY0 + 8, Math.max(6, housingDepth - 12), Math.max(6, housingSpan - 16))
+      .fill({ color: 0x0b111e, alpha: 0.96 });
+    const midHx = housingX0 + housingDepth * 0.5;
+    hG.circle(midHx, housingY0 + 14, 2.8)
+      .fill({ color: 0x94a3b8, alpha: 0.9 })
+      .circle(midHx, housingY0 + housingSpan - 14, 2.8)
+      .fill({ color: 0x94a3b8, alpha: 0.9 })
+      .circle(midHx, 0, 4.6)
+      .fill({ color, alpha: 0.96 });
+    housing.addChild(hG);
+    housing.position.set(anchorX, anchorY);
+    housing.rotation = axisAngle;
+
+    // Recessed glowing steel anvil plate for crushing presses (supports arbitrary axis anvilPos)
+    let anvilG: Graphics | null = null;
     let anvilFlashG: Graphics | null = null;
-    if (p.crushesOrbs) {
-      const anvilW = wPx + 16;
-      const anvilH = 26;
-      const anvilX = p.originX * PPM - anvilW * 0.5;
-      const anvilY = p.anvilY * PPM;
-      staticG
-        .rect(anvilX, anvilY, anvilW, anvilH)
-        .fill({ color: 0x111827, alpha: 1 })
-        .stroke({ width: 2.2, color: THEME.bulkheadBevel, alpha: 0.95 })
-        .rect(anvilX + 6, anvilY + 4, anvilW - 12, anvilH - 10)
-        .fill({ color: 0x1e293b, alpha: 0.95 })
-        .moveTo(anvilX + 4, anvilY + 2)
-        .lineTo(anvilX + anvilW - 4, anvilY + 2)
-        .stroke({ width: 3.2, color: THEME.amber, alpha: 0.92 });
-      // Rivets on steel anvil shoulders
-      staticG
-        .circle(anvilX + 12, anvilY + anvilH * 0.55, 2.4)
-        .fill({ color: 0x94a3b8, alpha: 0.9 })
-        .circle(anvilX + anvilW - 12, anvilY + anvilH * 0.55, 2.4)
-        .fill({ color: 0x94a3b8, alpha: 0.9 });
+    if (crushOn) {
+      const anvilPos =
+        p.anvilPos !== undefined && p.anvilPos !== null && Number.isFinite(p.anvilPos)
+          ? p.anvilPos
+          : isLegacyVerticalDown
+            ? p.anvilY
+            : null;
+      if (anvilPos !== null) {
+        const originProj = p.originX * p.axisX + p.originY * p.axisY;
+        const deltaM = anvilPos - originProj;
+        const axPx = (p.originX + p.axisX * deltaM) * PPM;
+        const ayPx = (p.originY + p.axisY * deltaM) * PPM;
+        const anvilSpan = spanPx + 16;
+        const anvilDepth = 26;
 
-      anvilFlashG = new Graphics();
-      anvilFlashG
-        .roundRect(anvilX - 8, anvilY - 10, anvilW + 16, anvilH + 14, 4)
-        .fill({ color: THEME.lava, alpha: 0.55 })
-        .stroke({ width: 4, color: 0xfef08a, alpha: 0.98 });
-      anvilFlashG.blendMode = 'add';
-      anvilFlashG.alpha = 0;
+        anvilG = new Graphics();
+        anvilG
+          .rect(0, -anvilSpan * 0.5, anvilDepth, anvilSpan)
+          .fill({ color: 0x111827, alpha: 1 })
+          .stroke({ width: 2.2, color: THEME.bulkheadBevel, alpha: 0.95 })
+          .rect(4, -anvilSpan * 0.5 + 6, anvilDepth - 10, anvilSpan - 12)
+          .fill({ color: 0x1e293b, alpha: 0.95 })
+          .moveTo(2, -anvilSpan * 0.5 + 4)
+          .lineTo(2, anvilSpan * 0.5 - 4)
+          .stroke({ width: 3.2, color: THEME.amber, alpha: 0.92 })
+          .circle(anvilDepth * 0.55, -anvilSpan * 0.5 + 12, 2.4)
+          .fill({ color: 0x94a3b8, alpha: 0.9 })
+          .circle(anvilDepth * 0.55, anvilSpan * 0.5 - 12, 2.4)
+          .fill({ color: 0x94a3b8, alpha: 0.9 });
+        anvilG.position.set(axPx, ayPx);
+        anvilG.rotation = axisAngle;
+
+        anvilFlashG = new Graphics();
+        anvilFlashG
+          .roundRect(-10, -anvilSpan * 0.5 - 8, anvilDepth + 14, anvilSpan + 16, 4)
+          .fill({ color: THEME.lava, alpha: 0.55 })
+          .stroke({ width: 4, color: 0xfef08a, alpha: 0.98 });
+        anvilFlashG.position.set(axPx, ayPx);
+        anvilFlashG.rotation = axisAngle;
+        anvilFlashG.blendMode = 'add';
+        anvilFlashG.alpha = 0;
+      }
     }
 
-    // 2. Telescoping gunmetal/chrome hydraulic rod oriented via Math.atan2(axisY, axisX)
-    const rodThick = isVerticalDown
-      ? Math.max(26, Math.min(46, wPx * 0.34))
-      : Math.max(18, Math.min(34, hPx * 0.34));
+    // 2. Telescoping gunmetal/chrome hydraulic rod oriented via axisAngle
+    const rodThick = Math.max(18, Math.min(44, spanPx * 0.34));
     const rodShadow = new Graphics();
     rodShadow
       .rect(0, -rodThick * 0.5, PISTON_ROD_UNIT_LEN, rodThick)
@@ -845,8 +934,7 @@ export class ObstacleLayer {
     rod
       .rect(0, -rodThick * 0.5, PISTON_ROD_UNIT_LEN, rodThick)
       .fill({ color: 0x334155, alpha: 1 })
-      .stroke({ width: 1.5, color: 0x0f172a, alpha: 0.95 });
-    rod
+      .stroke({ width: 1.5, color: 0x0f172a, alpha: 0.95 })
       .rect(0, -rodThick * 0.34, PISTON_ROD_UNIT_LEN, rodThick * 0.68)
       .fill({ color: 0x64748b, alpha: 0.95 })
       .rect(0, -rodThick * 0.28, PISTON_ROD_UNIT_LEN, rodThick * 0.22)
@@ -856,10 +944,11 @@ export class ObstacleLayer {
     rod.position.set(anchorX, anchorY);
     rod.rotation = axisAngle;
 
-    // 3. Moving 2.5D extruded beveled steel ram head + hazard caution stripes (NO negative scaling!)
+    // 3. Moving 2.5D extruded beveled steel ram head rotated strictly by axisAngle
+    //    Local +X (+halfDepth) is ALWAYS the leading strike/crush face!
     const ramShadow = new Container();
     const shG = new Graphics();
-    shG.roundRect(-halfW, -halfH, wPx, hPx + EXTRUDE_DY * 0.5, 4).fill({
+    shG.roundRect(-halfDepth, -halfSpan, depthPx, spanPx, 4).fill({
       color: THEME.shadowColor,
       alpha: 0.64,
     });
@@ -868,122 +957,81 @@ export class ObstacleLayer {
     const ramHead = new Container();
     const headG = new Graphics();
 
+    // Subtle extruded depth lip along back/side edge
     headG
-      .roundRect(-halfW, -halfH + (isVerticalDown ? 6 : EXTRUDE_DY), wPx, hPx, 4)
-      .fill({ color: THEME.extrudeDepth, alpha: 0.98 })
-      .stroke({ width: 1.5, color: THEME.bulkheadBevel, alpha: 0.72 });
+      .roundRect(-halfDepth - 3, -halfSpan + 4, depthPx + 3, spanPx, 4)
+      .fill({ color: THEME.extrudeDepth, alpha: 0.96 })
+      .stroke({ width: 1.4, color: THEME.bulkheadBevel, alpha: 0.72 });
 
+    // Armored steel head chassis
     headG
-      .roundRect(-halfW, -halfH, wPx, hPx, 4)
+      .roundRect(-halfDepth, -halfSpan, depthPx, spanPx, 4)
       .fill({ color: 0x1e293b, alpha: 0.99 })
       .stroke({ width: 2.2, color: THEME.bulkheadBevel, alpha: 0.96 });
 
     headG
-      .rect(-halfW + 8, -halfH + 8, wPx - 16, hPx - 16)
+      .rect(-halfDepth + 8, -halfSpan + 8, Math.max(8, depthPx - 16), Math.max(8, spanPx - 16))
       .fill({ color: 0x0f172a, alpha: 0.92 })
       .stroke({ width: 1.2, color: 0x334155, alpha: 0.8 });
 
+    // Yellow/black industrial caution stripe band strictly on leading +X face
+    const stripeZoneW = Math.min(34, Math.max(14, depthPx * 0.3));
+    const szLeft = halfDepth - stripeZoneW - 8;
+    const szTop = -halfSpan + 6;
+    const szH = Math.max(8, spanPx - 12);
+    headG.rect(szLeft, szTop, stripeZoneW, szH).fill({ color: 0x090d14, alpha: 1 });
+    const stripePitch = 18;
+    for (let sy = 0; sy < szH; sy += stripePitch) {
+      const y0 = szTop + sy;
+      const y1 = Math.min(szTop + szH, y0 + 9);
+      const tilt = Math.min(9, szTop + szH - y0);
+      headG
+        .poly(
+          [
+            szLeft,
+            y0,
+            szLeft + stripeZoneW,
+            Math.min(szTop + szH, y0 + tilt),
+            szLeft + stripeZoneW,
+            Math.min(szTop + szH, y1 + tilt),
+            szLeft,
+            y1,
+          ],
+          true,
+        )
+        .fill({ color, alpha: 0.96 });
+    }
+    headG.rect(szLeft, szTop, stripeZoneW, szH).stroke({ width: 1.2, color: 0x475569, alpha: 0.85 });
+
+    // Back steel bevel highlight + gleaming leading +X striking steel plate
+    headG
+      .moveTo(-halfDepth + 2, -halfSpan + 4)
+      .lineTo(-halfDepth + 2, halfSpan - 4)
+      .stroke({ width: 2.2, color: THEME.specularEdge, alpha: 0.82 });
+    headG.rect(halfDepth - 6, -halfSpan + 2, 6, spanPx - 4).fill({ color: 0xfde68a, alpha: 0.96 });
+
+    // Rear mounting bolts
+    const boltX = -halfDepth + 16;
+    headG
+      .circle(boltX, -halfSpan + 16, 2.6)
+      .fill({ color: 0x94a3b8, alpha: 0.9 })
+      .circle(boltX, halfSpan - 16, 2.6)
+      .fill({ color: 0x94a3b8, alpha: 0.9 });
+
     let slamWarnG: Graphics | null = null;
-    if (isVerticalDown) {
-      // Wide BOTTOM yellow/black industrial caution stripe band across press striking face
-      const stripeZoneH = Math.min(34, hPx * 0.34);
-      const szLeft = -halfW + 6;
-      const szTop = halfH - stripeZoneH - 8;
-      const szW = wPx - 12;
-      headG.rect(szLeft, szTop, szW, stripeZoneH).fill({ color: 0x090d14, alpha: 1 });
-      const stripePitch = 20;
-      for (let sx = 0; sx < szW; sx += stripePitch) {
-        const x0 = szLeft + sx;
-        const x1 = Math.min(szLeft + szW, x0 + 10);
-        const tilt = Math.min(10, szLeft + szW - x0);
-        headG
-          .poly(
-            [
-              x0,
-              szTop,
-              x1,
-              szTop,
-              Math.min(szLeft + szW, x1 + tilt),
-              szTop + stripeZoneH,
-              Math.min(szLeft + szW, x0 + tilt),
-              szTop + stripeZoneH,
-            ],
-            true,
-          )
-          .fill({ color, alpha: 0.96 });
-      }
-      headG.rect(szLeft, szTop, szW, stripeZoneH).stroke({ width: 1.2, color: 0x475569, alpha: 0.85 });
-
-      // Top steel bevel highlight + gleaming bottom striking steel plate
-      headG
-        .moveTo(-halfW + 4, -halfH + 2)
-        .lineTo(halfW - 4, -halfH + 2)
-        .stroke({ width: 2.2, color: THEME.specularEdge, alpha: 0.82 });
-      headG.rect(-halfW + 2, halfH - 6, wPx - 4, 6).fill({ color: 0xfde68a, alpha: 0.96 });
-
-      // Upper industrial bolts
-      headG
-        .circle(-halfW + 18, -halfH + 18, 2.8)
-        .fill({ color: 0x94a3b8, alpha: 0.9 })
-        .circle(halfW - 18, -halfH + 18, 2.8)
-        .fill({ color: 0x94a3b8, alpha: 0.9 });
-
-      if (p.crushesOrbs) {
-        slamWarnG = new Graphics();
-        slamWarnG
-          .rect(-halfW - 2, halfH - 12, wPx + 4, 14)
-          .fill({ color: THEME.crimson, alpha: 0.72 })
-          .stroke({ width: 2.5, color: 0xfef08a, alpha: 0.96 });
-        slamWarnG.blendMode = 'add';
-        slamWarnG.alpha = 0;
-      }
-    } else {
-      const stripeZoneW = Math.min(34, wPx * 0.28);
-      const szLeft = strikeRight ? halfW - stripeZoneW - 6 : -halfW + 6;
-      const szTop = -halfH + 6;
-      const szH = hPx - 12;
-      headG.rect(szLeft, szTop, stripeZoneW, szH).fill({ color: 0x090d14, alpha: 1 });
-      const stripePitch = 16;
-      for (let sy = 0; sy < szH; sy += stripePitch) {
-        const y0 = szTop + sy;
-        const y1 = Math.min(szTop + szH, y0 + 8);
-        const tilt = Math.min(8, szTop + szH - y0);
-        headG
-          .poly(
-            [
-              szLeft,
-              y0,
-              szLeft + stripeZoneW,
-              Math.min(szTop + szH, y0 + tilt),
-              szLeft + stripeZoneW,
-              Math.min(szTop + szH, y1 + tilt),
-              szLeft,
-              y1,
-            ],
-            true,
-          )
-          .fill({ color, alpha: 0.96 });
-      }
-      headG.rect(szLeft, szTop, stripeZoneW, szH).stroke({ width: 1.2, color: 0x475569, alpha: 0.85 });
-
-      headG
-        .moveTo(-halfW + 4, -halfH + 2)
-        .lineTo(halfW - 4, -halfH + 2)
-        .stroke({ width: 2.2, color: THEME.specularEdge, alpha: 0.85 });
-      const faceBarX = strikeRight ? halfW - 5 : -halfW;
-      headG.rect(faceBarX, -halfH + 2, 5, hPx - 4).fill({ color: 0xfde68a, alpha: 0.95 });
-
-      const boltX = strikeRight ? -halfW + 16 : halfW - 16;
-      headG
-        .circle(boltX, -halfH + 16, 2.5)
-        .fill({ color: 0x94a3b8, alpha: 0.9 })
-        .circle(boltX, halfH - 16, 2.5)
-        .fill({ color: 0x94a3b8, alpha: 0.9 });
+    if (crushOn) {
+      slamWarnG = new Graphics();
+      slamWarnG
+        .rect(halfDepth - 12, -halfSpan - 2, 14, spanPx + 4)
+        .fill({ color: THEME.crimson, alpha: 0.72 })
+        .stroke({ width: 2.5, color: 0xfef08a, alpha: 0.96 });
+      slamWarnG.blendMode = 'add';
+      slamWarnG.alpha = 0;
     }
 
     const ramFlash = new Graphics();
     ramFlash
-      .roundRect(-halfW - 2, -halfH - 2, wPx + 4, hPx + 4, 5)
+      .roundRect(-halfDepth - 2, -halfSpan - 2, depthPx + 4, spanPx + 4, 5)
       .fill({ color, alpha: 0.35 })
       .stroke({ width: 4, color: 0xfef08a, alpha: 0.98 });
     ramFlash.blendMode = 'add';
@@ -995,31 +1043,37 @@ export class ObstacleLayer {
     const initX = p.x * PPM;
     const initY = p.y * PPM;
     ramHead.position.set(initX, initY);
+    ramHead.rotation = axisAngle;
     ramShadow.position.set(initX + SHADOW_DX, initY + SHADOW_DY);
+    ramShadow.rotation = axisAngle;
     const initProj = (initX - anchorX) * p.axisX + (initY - anchorY) * p.axisY;
-    const initScaleX = Math.max(4, initProj - backHalf + 6) / PISTON_ROD_UNIT_LEN;
+    const initScaleX = Math.max(4, initProj - halfDepth + 6) / PISTON_ROD_UNIT_LEN;
     rod.scale.x = initScaleX;
     rodShadow.scale.x = initScaleX;
 
-    this.pistonContainer.addChild(rodShadow, rod, ramShadow, ramHead);
+    this.pistonContainer.addChild(housingShadow, rodShadow, rod, housing, ramShadow, ramHead);
+    if (anvilG) this.pistonContainer.addChild(anvilG);
     if (anvilFlashG) this.pistonContainer.addChild(anvilFlashG);
     const vis: PistonVisual = {
       pistonId: p.id,
       colliderHandle: p.colliderHandle,
-      crushesOrbs: p.crushesOrbs,
+      crushesOrbs: crushOn,
       anchorX,
       anchorY,
       axisX: p.axisX,
       axisY: p.axisY,
-      backHalfPx: backHalf,
-      halfWPx: halfW,
-      halfHPx: halfH,
+      backHalfPx: halfDepth,
+      halfWPx: Math.max(halfDepth, halfSpan),
+      halfHPx: Math.max(halfDepth, halfSpan),
+      housingShadow,
+      housing,
       rodShadow,
       rod,
       ramShadow,
       ramHead,
       ramFlash,
       slamWarnG,
+      anvilG,
       anvilFlashG,
       currentX: initX,
       currentY: initY,
@@ -1029,6 +1083,168 @@ export class ObstacleLayer {
     this.pistonNodes.push(vis);
     this.pistonByCollider.set(p.colliderHandle, vis);
     this.pistonById.set(p.id, vis);
+  }
+
+  /**
+   * Pre-builds a placeable 2D Blueprint Conveyor Belt (Guardrail #1: reverses chevron orientation
+   * when `belt.speed < 0` so `<<<` arrows visually point left while scrolling left).
+   */
+  private buildConveyorBeltFlat(belt: ConveyorBeltObstacle): void {
+    const color = OBSTACLE_COLORS.conveyorBelt;
+    const wPx = belt.width * PPM;
+    const hPx = belt.height * PPM;
+    const halfW = wPx * 0.5;
+    const halfH = hPx * 0.5;
+    const rollerR = Math.max(8, halfH * 0.82);
+    const dirSign = belt.speed < 0 ? -1 : 1;
+
+    const root = new Container();
+    root.position.set(belt.x * PPM, belt.y * PPM);
+    root.rotation = belt.angle;
+
+    const baseG = new Graphics();
+    baseG
+      .roundRect(-halfW, -halfH, wPx, hPx, rollerR)
+      .fill({ color: THEME.bgCard, alpha: 0.94 })
+      .stroke({ width: 2.5, color, alpha: 0.96 });
+
+    const stripW = Math.max(12, wPx - rollerR * 2 - 4);
+    const stripH = Math.max(10, hPx - 8);
+    const halfStripW = stripW * 0.5;
+    const chevHalfH = Math.max(4, stripH * 0.34);
+
+    const maskG = new Graphics();
+    maskG.rect(-halfStripW, -stripH * 0.5, stripW, stripH).fill({ color: 0xffffff, alpha: 1 });
+
+    const stripG = new Graphics();
+    const startX = -halfStripW - BELT_CHEVRON_PITCH;
+    const endX = halfStripW + BELT_CHEVRON_PITCH * 2;
+    for (let x = startX; x <= endX; x += BELT_CHEVRON_PITCH) {
+      // Dashed shaft + directional arrowhead pointing along dirSign (+X or -X)
+      stripG
+        .moveTo(x - dirSign * 9, 0)
+        .lineTo(x + dirSign * 4, 0)
+        .stroke({ width: 2, color, alpha: 0.72 })
+        .moveTo(x - dirSign * 1, -chevHalfH)
+        .lineTo(x + dirSign * 7, 0)
+        .lineTo(x - dirSign * 1, chevHalfH)
+        .stroke({ width: 2.4, color, alpha: 0.96 });
+    }
+    stripG.mask = maskG;
+
+    const rollerG = new Graphics();
+    const rx = Math.max(0, halfW - rollerR);
+    rollerG
+      .circle(-rx, 0, rollerR * 0.72)
+      .fill({ color: THEME.bgArena, alpha: 0.98 })
+      .stroke({ width: 2, color, alpha: 0.95 })
+      .circle(-rx, 0, 3)
+      .fill({ color: 0xa5f3fc, alpha: 0.95 })
+      .circle(rx, 0, rollerR * 0.72)
+      .fill({ color: THEME.bgArena, alpha: 0.98 })
+      .stroke({ width: 2, color, alpha: 0.95 })
+      .circle(rx, 0, 3)
+      .fill({ color: 0xa5f3fc, alpha: 0.95 });
+
+    root.addChild(baseG, stripG, maskG, rollerG);
+    this.conveyorBeltContainer.addChild(root);
+    this.conveyorBeltNodes.push({ root, stripG, speedMps: belt.speed });
+  }
+
+  /**
+   * Pre-builds a placeable 2.5D Industrial Sci-Fi Conveyor Belt: dark steel chassis,
+   * glowing top deck rail, circular end rollers, and masked scrolling cyan vector chevrons
+   * (Guardrail #1: mirrors chevron arrows `<<<` when `belt.speed < 0` with matching scroll sign).
+   */
+  private buildConveyorBelt25D(belt: ConveyorBeltObstacle): void {
+    const color = OBSTACLE_COLORS.conveyorBelt;
+    const wPx = belt.width * PPM;
+    const hPx = belt.height * PPM;
+    const halfW = wPx * 0.5;
+    const halfH = hPx * 0.5;
+    const rollerR = Math.max(9, halfH * 0.88);
+    const dirSign = belt.speed < 0 ? -1 : 1;
+
+    const root = new Container();
+    root.position.set(belt.x * PPM, belt.y * PPM);
+    root.rotation = belt.angle;
+
+    const shadowG = new Graphics();
+    shadowG
+      .roundRect(-halfW + 6, -halfH + 9, wPx, hPx + 4, rollerR)
+      .fill({ color: THEME.shadowColor, alpha: 0.58 });
+
+    const chassisG = new Graphics();
+    // Extruded steel under-skirt
+    chassisG
+      .roundRect(-halfW, -halfH + 6, wPx, hPx, rollerR)
+      .fill({ color: THEME.extrudeDepth, alpha: 0.98 })
+      .stroke({ width: 1.5, color: THEME.bulkheadBevel, alpha: 0.7 });
+    // Armored gunmetal belt housing
+    chassisG
+      .roundRect(-halfW, -halfH, wPx, hPx, rollerR)
+      .fill({ color: 0x111827, alpha: 0.99 })
+      .stroke({ width: 2.2, color: THEME.bulkheadBevel, alpha: 0.95 });
+
+    const stripW = Math.max(12, wPx - rollerR * 2 - 2);
+    const stripH = Math.max(10, hPx - 10);
+    const halfStripW = stripW * 0.5;
+    const chevHalfH = Math.max(4, stripH * 0.36);
+
+    // Recessed dark belt track bed
+    chassisG
+      .rect(-halfStripW, -stripH * 0.5, stripW, stripH)
+      .fill({ color: 0x090f1c, alpha: 0.96 });
+
+    const maskG = new Graphics();
+    maskG.rect(-halfStripW, -stripH * 0.5, stripW, stripH).fill({ color: 0xffffff, alpha: 1 });
+
+    const stripG = new Graphics();
+    const startX = -halfStripW - BELT_CHEVRON_PITCH;
+    const endX = halfStripW + BELT_CHEVRON_PITCH * 2;
+    for (let x = startX; x <= endX; x += BELT_CHEVRON_PITCH) {
+      // Industrial rubber slat seam + double glowing cyan chevrons pointing along dirSign
+      stripG
+        .moveTo(x - dirSign * 14, -stripH * 0.48)
+        .lineTo(x - dirSign * 14, stripH * 0.48)
+        .stroke({ width: 1.8, color: 0x1e293b, alpha: 0.9 })
+        .moveTo(x - dirSign * 6, -chevHalfH)
+        .lineTo(x + dirSign * 3, 0)
+        .lineTo(x - dirSign * 6, chevHalfH)
+        .stroke({ width: 3.2, color, alpha: 0.94 })
+        .moveTo(x + dirSign * 3, -chevHalfH * 0.82)
+        .lineTo(x + dirSign * 11, 0)
+        .lineTo(x + dirSign * 3, chevHalfH * 0.82)
+        .stroke({ width: 2.2, color: 0xa5f3fc, alpha: 0.72 });
+    }
+    stripG.mask = maskG;
+
+    // Top-deck specular cyan drive rail + circular steel end rollers
+    const trimG = new Graphics();
+    trimG
+      .moveTo(-halfW + rollerR, -halfH + 2)
+      .lineTo(halfW - rollerR, -halfH + 2)
+      .stroke({ width: 2.6, color: THEME.specularEdge, alpha: 0.95 })
+      .moveTo(-halfW + rollerR, halfH - 2)
+      .lineTo(halfW - rollerR, halfH - 2)
+      .stroke({ width: 1.8, color: 0x334155, alpha: 0.9 });
+
+    const rx = Math.max(0, halfW - rollerR);
+    for (const cx of [-rx, rx]) {
+      trimG
+        .circle(cx, 0, rollerR * 0.82)
+        .fill({ color: 0x1e293b, alpha: 1 })
+        .stroke({ width: 2.2, color: THEME.bulkheadBevel, alpha: 0.96 })
+        .circle(cx, 0, rollerR * 0.45)
+        .fill({ color: 0x0f172a, alpha: 1 })
+        .stroke({ width: 1.8, color, alpha: 0.92 })
+        .circle(cx, 0, 3)
+        .fill({ color: 0xa5f3fc, alpha: 0.96 });
+    }
+
+    root.addChild(shadowG, chassisG, stripG, maskG, trimG);
+    this.conveyorBeltContainer.addChild(root);
+    this.conveyorBeltNodes.push({ root, stripG, speedMps: belt.speed });
   }
 
   /** Pre-builds 2D Blueprint schematic Boost Pad: oriented dashed sensor box & 3 scrolling chevron arrows. */
@@ -1239,7 +1455,7 @@ export class ObstacleLayer {
       .lineTo(fx, botY)
       .stroke({ width: 3.5, color: 0x6ee7b7, alpha: 0.95 });
     beacon.blendMode = 'add';
-    this.finishBeaconG = beacon;
+    this.finishBeacons.push(beacon);
 
     const label = new Text({
       text: 'FINISH',
@@ -1255,6 +1471,90 @@ export class ObstacleLayer {
     label.position.set(fx, topY + 23);
 
     this.finishGateContainer.addChild(g, beacon, label);
+  }
+
+  /** Pre-builds an oriented multi-instance `StageFinishGate` emerald threshold with pulsing laser & FINISH tag. */
+  private buildOrientedFinishGate(gate: StageFinishGate, is25D: boolean): void {
+    const wPx = gate.width * PPM;
+    const hPx = gate.height * PPM;
+    const halfW = wPx * 0.5;
+    const halfH = hPx * 0.5;
+    const accent = 0x10b981;
+
+    const root = new Container();
+    root.position.set(gate.x * PPM, gate.y * PPM);
+    root.rotation = gate.angle;
+
+    const g = new Graphics();
+    g.roundRect(-halfW, -halfH, wPx, hPx, 6)
+      .fill({ color: 0x052e23, alpha: is25D ? 0.34 : 0.28 })
+      .stroke({ width: 2.5, color: accent, alpha: 0.94 });
+
+    // Checkered threshold strip along gate centerline
+    const cell = 14;
+    if (wPx >= hPx) {
+      for (let x = -halfW + 4; x < halfW - 4; x += cell) {
+        const idx = Math.floor((x + halfW) / cell);
+        const cw = Math.min(cell, halfW - 4 - x);
+        g.rect(x, -6, cw, 6).fill({
+          color: idx % 2 === 0 ? 0xf8fafc : 0x0f172a,
+          alpha: 0.42,
+        });
+        g.rect(x, 0, cw, 6).fill({
+          color: idx % 2 === 0 ? 0x0f172a : 0xf8fafc,
+          alpha: 0.42,
+        });
+      }
+    } else {
+      for (let y = -halfH + 4; y < halfH - 4; y += cell) {
+        const idx = Math.floor((y + halfH) / cell);
+        const ch = Math.min(cell, halfH - 4 - y);
+        g.rect(-6, y, 6, ch).fill({
+          color: idx % 2 === 0 ? 0xf8fafc : 0x0f172a,
+          alpha: 0.42,
+        });
+        g.rect(0, y, 6, ch).fill({
+          color: idx % 2 === 0 ? 0x0f172a : 0xf8fafc,
+          alpha: 0.42,
+        });
+      }
+    }
+
+    const beacon = new Graphics();
+    beacon
+      .roundRect(-halfW + 2, -halfH + 2, Math.max(4, wPx - 4), Math.max(4, hPx - 4), 5)
+      .fill({ color: accent, alpha: 0.22 })
+      .stroke({ width: 3.5, color: 0x6ee7b7, alpha: 0.95 });
+    beacon.blendMode = 'add';
+    this.finishBeacons.push(beacon);
+
+    const badge = new Graphics();
+    const labelText = gate.label ?? 'FINISH';
+    const badgeW = Math.max(84, labelText.length * 13 + 22);
+    badge
+      .roundRect(-badgeW * 0.5, -14, badgeW, 28, 5)
+      .fill({ color: 0x090f1c, alpha: 0.94 })
+      .stroke({ width: 2, color: accent, alpha: 0.95 });
+
+    const label = new Text({
+      text: labelText,
+      style: {
+        fontFamily: 'Space Grotesk, Inter, sans-serif',
+        fontSize: 15,
+        fontWeight: '700',
+        letterSpacing: 2.5,
+        fill: 0x6ee7b7,
+      },
+    });
+    label.anchor.set(0.5);
+
+    // Keep tag upright relative to screen even on rotated gates
+    const badgeWrap = new Container();
+    badgeWrap.rotation = -gate.angle;
+    badgeWrap.addChild(badge, label);
+
+    root.addChild(g, beacon, badgeWrap);
+    this.finishGateContainer.addChild(root);
   }
 
   /** Detects the wide overhead hydraulic press gantry beam on horizontal press arenas. */

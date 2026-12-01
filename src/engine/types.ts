@@ -3,6 +3,7 @@
  * Pure type module — no runtime imports.
  */
 import type RAPIER from '@dimforge/rapier2d-compat';
+import type { StageBlueprint } from '../obstacles/StageBlueprint';
 import type { PRNG } from './PRNG';
 import type { EventBus } from './EventBus';
 
@@ -235,6 +236,8 @@ export interface SimConfig {
   obstacleSpacingPx: number;
   appendages: AppendageConfig;
   rules: RuleStackConfig;
+  /** Optional custom JSON stage blueprint; when non-null, overrides `presetId` track generation. */
+  customStage?: StageBlueprint | null;
 }
 
 /** Transform snapshot for a rigid-body appendage part (leg capsule or mini wheel). */
@@ -424,6 +427,7 @@ export type ObstacleKind =
   | 'peg'
   | 'piston'
   | 'boostPad'
+  | 'conveyorBelt'
   | 'sawblade'
   | 'windZone'
   | 'closingWall';
@@ -440,7 +444,7 @@ export interface StaticObstacleShape {
   readonly id: number;
   readonly kind: Exclude<
     ObstacleKind,
-    'spinner' | 'piston' | 'boostPad' | 'sawblade' | 'windZone' | 'closingWall'
+    'spinner' | 'piston' | 'boostPad' | 'conveyorBelt' | 'sawblade' | 'windZone' | 'closingWall'
   >;
   readonly points: readonly Vec2[];
 }
@@ -453,6 +457,12 @@ export interface KinematicObstacle {
   readonly centerY: number;
   readonly radius: number;
   readonly localPolygons: readonly (readonly Vec2[])[];
+  /** Angular velocity (rad/s) stored for lossless StageBlueprint export. */
+  readonly omega?: number;
+  /** Number of symmetric blades stored for lossless StageBlueprint export. */
+  readonly blades?: number;
+  /** Initial phase offset (radians) stored for lossless StageBlueprint export. */
+  readonly phase?: number;
   angle: number;
 }
 
@@ -477,13 +487,57 @@ export interface PistonObstacle {
   readonly restitution: number;
   readonly motionProfile: PistonMotionProfile;
   readonly crushesOrbs: boolean;
+  /** Optional explicit crush enable flag (defaults to `crushesOrbs` when omitted). */
+  readonly crushEnabled?: boolean;
   readonly anvilY: number;
+  /**
+   * Optional opposing crush surface position projected along `(axisX, axisY)` in world meters.
+   * When omitted on vertical downward presses, `anvilY` is used bit-identically.
+   */
+  readonly anvilPos?: number | null;
   phase01: number;
   inCrushWindow: boolean;
   prevX: number;
   prevY: number;
   x: number;
   y: number;
+}
+
+/**
+ * Stage-Editor-ready multi-instance placeable Conveyor Belt (world meters).
+ * Guardrail #1: canonicalized so `dirX > 0 || (dirX === 0 && dirY >= 0)` and
+ * `angle === Math.atan2(dirY, dirX)` strictly, guaranteeing local `-Y` is always the top deck.
+ */
+export interface ConveyorBeltObstacle {
+  readonly id: number;
+  readonly kind: 'conveyorBelt';
+  /** Center X in world meters. */
+  readonly x: number;
+  /** Center Y in world meters. */
+  readonly y: number;
+  /** Belt length along `(dirX, dirY)` in world meters. */
+  readonly width: number;
+  /** Belt chassis thickness perpendicular to `(dirX, dirY)` in world meters. */
+  readonly height: number;
+  /** Canonical unit belt axis X (`dirX >= 0`). */
+  readonly dirX: number;
+  /** Canonical unit belt axis Y. */
+  readonly dirY: number;
+  /** Exact orientation angle `Math.atan2(dirY, dirX)` in radians (`[-π/2, π/2]`). */
+  readonly angle: number;
+  /** Signed tangential drive speed in m/s (`[-15, 15]`; negative drives opposite `(dirX, dirY)`). */
+  readonly speed: number;
+}
+
+/** Oriented finish gate zone for custom stages (`0–4` per blueprint). */
+export interface StageFinishGate {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly angle: number;
+  readonly label?: string;
 }
 
 /** Interactive directional Boost Pad (world meters). `angle === Math.atan2(dirY, dirX)` strictly. */
@@ -595,6 +649,8 @@ export interface ClosingWallObstacle {
   readonly closeSpeed: number;
   /** `false` = `'crush'` push + pinch elimination; `true` = `'spiked'` lethal leading face. */
   readonly lethalOnTouch: boolean;
+  /** Optional deployment delay in seconds for stage-placed closing walls (default `0`). */
+  readonly onsetTime?: number;
   // Runtime kinematic state (world meters)
   x: number;
   y: number;
@@ -616,14 +672,19 @@ export interface Arena {
   readonly finishLineX: number | null;
   /** Interior playable bounds (meters). */
   readonly bounds: Bounds;
-  /** Region where creatures are spawned (meters). */
+  /** Primary region where creatures are spawned (meters). */
   readonly spawn: Bounds;
+  /** All spawn regions (`[spawn]` on built-in presets; `1–8` on custom stages). */
+  readonly spawnZones: readonly Bounds[];
+  /** Oriented finish gates (`[]` on built-in presets; `0–4` on custom stages). */
+  readonly finishGates: readonly StageFinishGate[];
   /** Vertical elevation (meters) where SuddenDeathGate crusher walls mount. */
   readonly gateZoneY: number;
   readonly statics: readonly StaticObstacleShape[];
   readonly kinematics: readonly KinematicObstacle[];
   readonly pistons: readonly PistonObstacle[];
   readonly boostPads: readonly BoostPadObstacle[];
+  readonly conveyorBelts: readonly ConveyorBeltObstacle[];
   readonly sawblades: readonly SawbladeObstacle[];
   readonly windZones: readonly WindZoneObstacle[];
   readonly closingWalls: readonly ClosingWallObstacle[];
@@ -649,6 +710,7 @@ export interface SimulationView {
   readonly arena: Arena;
   readonly pistons: readonly PistonObstacle[];
   readonly boostPads: readonly BoostPadObstacle[];
+  readonly conveyorBelts: readonly ConveyorBeltObstacle[];
   readonly sawblades: readonly SawbladeObstacle[];
   readonly windZones: readonly WindZoneObstacle[];
   readonly closingWalls: readonly ClosingWallObstacle[];

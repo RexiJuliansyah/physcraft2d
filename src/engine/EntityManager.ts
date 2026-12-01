@@ -73,6 +73,8 @@ export interface SpawnParams {
   readonly radiusM: number;
   readonly elasticity: number;
   readonly spawn: Bounds;
+  /** Optional multi-zone spawns (`1–8`); when `length > 1`, orbs distribute round-robin deterministically. */
+  readonly spawnZones?: readonly Bounds[];
   readonly floorY: number;
   readonly orientation: ArenaOrientation;
   readonly survivalRanking: boolean;
@@ -154,24 +156,60 @@ export class EntityManager implements EntityLookup {
 
     const r = p.radiusM;
     const cell = Math.max(2 * r * 1.3, 0.7);
-    const width = p.spawn.maxX - p.spawn.minX;
-    const height = p.spawn.maxY - p.spawn.minY;
-    const cols = Math.max(1, Math.floor(width / cell));
-    const rows = Math.max(1, Math.floor(height / cell));
-
-    const cells: number[] = [];
-    for (let i = 0; i < cols * rows; i++) cells.push(i);
-    rng.shuffle(cells);
-    const chosen = cells.slice(0, p.count).sort((a, b) => b - a);
-    if (chosen.length < p.count) throw new Error('EntityManager: spawn region too small for count');
-
     const jitter = Math.max(0, (cell - 2 * r) * 0.45);
-    const offsetX = p.spawn.minX + (width - cols * cell) * 0.5 + cell * 0.5;
+    const zones = p.spawnZones && p.spawnZones.length > 1 ? p.spawnZones : null;
+
+    // Preserve single-zone PRNG & placement stream 100% bit-identically on all built-in presets
+    const spawnCentersX: number[] = new Array<number>(p.count);
+    const spawnCentersY: number[] = new Array<number>(p.count);
+
+    if (!zones) {
+      const width = p.spawn.maxX - p.spawn.minX;
+      const height = p.spawn.maxY - p.spawn.minY;
+      const cols = Math.max(1, Math.floor(width / cell));
+      const rows = Math.max(1, Math.floor(height / cell));
+
+      const cells: number[] = [];
+      for (let i = 0; i < cols * rows; i++) cells.push(i);
+      rng.shuffle(cells);
+      const chosen =
+        cells.length >= p.count
+          ? cells.slice(0, p.count).sort((a, b) => b - a)
+          : Array.from({ length: p.count }, (_, idx) => cells[idx % cells.length] as number);
+
+      const offsetX = p.spawn.minX + (width - cols * cell) * 0.5 + cell * 0.5;
+      for (let id = 0; id < p.count; id++) {
+        const cellIndex = chosen[id] as number;
+        spawnCentersX[id] = offsetX + (cellIndex % cols) * cell;
+        spawnCentersY[id] = p.spawn.minY + Math.floor(cellIndex / cols) * cell + cell * 0.5;
+      }
+    } else {
+      // Deterministic round-robin assignment across `zones.length` spawn regions
+      const zoneGrids = zones.map((z) => {
+        const w = Math.max(cell, z.maxX - z.minX);
+        const h = Math.max(cell, z.maxY - z.minY);
+        const cols = Math.max(1, Math.floor(w / cell));
+        const rows = Math.max(1, Math.floor(h / cell));
+        const cells: number[] = [];
+        for (let i = 0; i < cols * rows; i++) cells.push(i);
+        rng.shuffle(cells);
+        const offsetX = z.minX + (w - cols * cell) * 0.5 + cell * 0.5;
+        return { z, cols, rows, cells, cursor: 0, offsetX };
+      });
+
+      for (let id = 0; id < p.count; id++) {
+        const g = zoneGrids[id % zoneGrids.length] as (typeof zoneGrids)[number];
+        const cap = g.cells.length;
+        const cellIndex = g.cells[g.cursor % cap] as number;
+        g.cursor += 1;
+        spawnCentersX[id] = g.offsetX + (cellIndex % g.cols) * cell;
+        spawnCentersY[id] = g.z.minY + Math.floor(cellIndex / g.cols) * cell + cell * 0.5;
+      }
+    }
 
     for (let id = 0; id < p.count; id++) {
-      const cellIndex = chosen[id] as number;
-      const cx = offsetX + (cellIndex % cols) * cell;
-      const cy = p.spawn.minY + Math.floor(cellIndex / cols) * cell + cell * 0.5;
+      const cx = spawnCentersX[id] as number;
+      const cy = spawnCentersY[id] as number;
       const roster = rng.pick(NEON_ROSTER);
       const x = cx + rng.range(-jitter, jitter);
       const y = cy + rng.range(-jitter, jitter);

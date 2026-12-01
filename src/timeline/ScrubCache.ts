@@ -1133,11 +1133,14 @@ export class ScrubCache {
       finishLineX: arena.finishLineX,
       bounds: arena.bounds,
       spawn: arena.spawn,
+      spawnZones: arena.spawnZones,
+      finishGates: arena.finishGates,
       gateZoneY: arena.gateZoneY,
       statics: arena.statics,
       kinematics,
       pistons,
       boostPads: arena.boostPads,
+      conveyorBelts: arena.conveyorBelts,
       sawblades: arena.sawblades,
       windZones: arena.windZones,
       closingWalls: arena.closingWalls,
@@ -1155,6 +1158,7 @@ export class ScrubCache {
       arena: clonedArena,
       pistons,
       boostPads: arena.boostPads,
+      conveyorBelts: arena.conveyorBelts,
       sawblades,
       windZones,
       closingWalls,
@@ -1355,7 +1359,15 @@ export class ScrubCache {
         ps.x = px;
         ps.y = py;
         ps.phase01 = computePistonPhase01(interpTime, ps.speedRadPerSec, ps.phaseOffset);
-        ps.inCrushWindow = ps.crushesOrbs && isCrusherInCrushWindow(ps.phase01);
+        const crushOn = ps.crushEnabled ?? ps.crushesOrbs;
+        if (crushOn && ps.motionProfile === 'crusher') {
+          ps.inCrushWindow = isCrusherInCrushWindow(ps.phase01);
+        } else if (crushOn) {
+          const ext01 = 0.5 * (1 - Math.cos(interpTime * ps.speedRadPerSec + ps.phaseOffset));
+          ps.inCrushWindow = ext01 >= 0.35;
+        } else {
+          ps.inCrushWindow = false;
+        }
       }
     }
 

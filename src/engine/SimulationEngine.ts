@@ -13,14 +13,17 @@ import {
   MAX_WIND_ZONES,
   PIXELS_PER_METER,
   clamp,
+  getPistonLocalDims,
   sanitizeConfig,
 } from './constants';
+import { buildArenaFromBlueprint } from '../obstacles/StageBuilder';
 import type {
   Arena,
   ArenaFactory,
   BlackHoleViewState,
   BoostPadObstacle,
   ClosingWallObstacle,
+  ConveyorBeltObstacle,
   EntityRecord,
   GravityFlipViewState,
   HazardRenderState,
@@ -149,6 +152,9 @@ export class SimulationEngine implements SimulationView {
   get boostPads(): readonly BoostPadObstacle[] {
     return this.arena.boostPads;
   }
+  get conveyorBelts(): readonly ConveyorBeltObstacle[] {
+    return this.arena.conveyorBelts;
+  }
   get sawblades(): readonly SawbladeObstacle[] {
     return this.mergedSawblades;
   }
@@ -232,15 +238,17 @@ export class SimulationEngine implements SimulationView {
 
     const radiusM = this.cfg.baseRadiusPx / PIXELS_PER_METER;
     // Fixed PRNG consumption order: 1) arena, 2) entities + appendages, 3) rule initialization.
-    const arena = this.arenaFactory({
-      world,
-      rapier: RAPIER,
-      rng: this.rng,
-      presetId: this.cfg.presetId,
-      spacingM: this.cfg.obstacleSpacingPx / PIXELS_PER_METER,
-      spawnCount: this.cfg.count,
-      creatureRadiusM: radiusM,
-    });
+    const arena = this.cfg.customStage
+      ? buildArenaFromBlueprint(world, RAPIER, this.cfg.customStage, this.cfg.presetId)
+      : this.arenaFactory({
+          world,
+          rapier: RAPIER,
+          rng: this.rng,
+          presetId: this.cfg.presetId,
+          spacingM: this.cfg.obstacleSpacingPx / PIXELS_PER_METER,
+          spawnCount: this.cfg.count,
+          creatureRadiusM: radiusM,
+        });
     this.currentArena = arena;
 
     const risingLavaEnabled =
@@ -250,6 +258,7 @@ export class SimulationEngine implements SimulationView {
       radiusM,
       elasticity: this.cfg.elasticity,
       spawn: arena.spawn,
+      spawnZones: arena.spawnZones,
       floorY: arena.bounds.maxY,
       orientation: arena.orientation,
       survivalRanking: risingLavaEnabled,
@@ -477,36 +486,123 @@ export class SimulationEngine implements SimulationView {
   }
 
   private readonly handlePistonSlam = (p: PistonObstacle): void => {
+    const isLegacyDown = Math.abs(p.axisX) < 1e-6 && p.axisY > 0.999999 && p.anvilPos == null;
+    if (isLegacyDown) {
+      this.events.emit('pistonSlam', {
+        pistonId: p.id,
+        x: p.x,
+        y: p.anvilY,
+        width: p.width,
+      });
+      return;
+    }
+    const dims = getPistonLocalDims(p);
     this.events.emit('pistonSlam', {
       pistonId: p.id,
-      x: p.x,
-      y: p.anvilY,
-      width: p.width,
+      x: p.x + p.axisX * dims.depth * 0.5,
+      y: p.y + p.axisY * dims.depth * 0.5,
+      width: dims.span,
     });
   };
 
   /**
-   * Deterministic floor conveyor drive for horizontal arenas (`arena.conveyorSpeed > 0`).
-   * Smoothly accelerates orbs near/on the steel belt rightward while preserving natural bounces.
+   * Deterministic floor conveyor drive for horizontal arenas (`arena.conveyorSpeed > 0`)
+   * plus placeable multi-instance `ConveyorBeltObstacle` top-deck drive (`arena.conveyorBelts`).
    */
   private applyConveyorDrive(world: RapierWorld, arena: Arena): void {
     const targetVx = arena.conveyorSpeed;
-    if (targetVx <= 0) return;
-    // Skip floor conveyor drive while anti-gravity or lateral Gravity Shift is active
-    if (world.gravity.y < 0 || Math.abs(world.gravity.x) > 0.5) return;
-    const floorY = arena.bounds.maxY;
-    const bandY = floorY - 0.38;
-    for (const e of this.entityManager.all) {
-      if (!e.alive) continue;
-      if (e.y + e.radius < bandY) continue;
-      const body = world.getRigidBody(e.bodyHandle);
-      if (!body) continue;
-      const v = body.linvel();
-      const dvx = targetVx - v.x;
-      if (Math.abs(dvx) < 0.04) continue;
-      const mass = body.mass();
-      const stepDv = clamp(dvx * 0.22, -0.45, 0.38);
-      body.applyImpulse({ x: stepDv * mass, y: 0 }, true);
+    if (targetVx > 0 && world.gravity.y >= 0 && Math.abs(world.gravity.x) <= 0.5) {
+      const floorY = arena.bounds.maxY;
+      const bandY = floorY - 0.38;
+      for (const e of this.entityManager.all) {
+        if (!e.alive) continue;
+        if (e.y + e.radius < bandY) continue;
+        const body = world.getRigidBody(e.bodyHandle);
+        if (!body) continue;
+        const v = body.linvel();
+        const dvx = targetVx - v.x;
+        if (Math.abs(dvx) < 0.04) continue;
+        const mass = body.mass();
+        const stepDv = clamp(dvx * 0.22, -0.45, 0.38);
+        body.applyImpulse({ x: stepDv * mass, y: 0 }, true);
+      }
+    }
+
+    const belts = arena.conveyorBelts;
+    if (belts.length === 0) return;
+
+    const gx = world.gravity.x;
+    const gy = world.gravity.y;
+    const entities = this.entityManager.all;
+
+    // Ascending entity id order for strict determinism
+    for (let ei = 0; ei < entities.length; ei++) {
+      const e = entities[ei] as EntityRecord;
+      if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+
+      for (let bi = 0; bi < belts.length; bi++) {
+        const belt = belts[bi] as ConveyorBeltObstacle;
+        if (Math.abs(belt.speed) < 1e-4) continue;
+
+        // Guardrail #1: canonical orientation guarantees local -Y (dirY, -dirX) is always the top deck
+        const outTopX = belt.dirY;
+        const outTopY = -belt.dirX;
+        // Yield cleanly when Gravity Flip actively pulls orbs away from the top deck
+        if (gx * outTopX + gy * outTopY > 1.0) continue;
+
+        const halfW = belt.width * 0.5;
+        const halfH = belt.height * 0.5;
+        const dx = e.x - belt.x;
+        const dy = e.y - belt.y;
+        const lx = dx * belt.dirX + dy * belt.dirY;
+        const ly = -dx * belt.dirY + dy * belt.dirX;
+
+        if (Math.abs(lx) > halfW + e.radius * 0.65) continue;
+
+        // Strictly top-deck contact only (never pull orbs touching the underside where ly > 0)
+        const distAboveTop = -halfH - ly;
+        if (distAboveTop < e.radius * 0.35 || distAboveTop > e.radius + 0.16) continue;
+
+        const body = world.getRigidBody(e.bodyHandle);
+        if (!body) break;
+        const v = body.linvel();
+        const vx0 = Number.isFinite(v.x) ? v.x : 0;
+        const vy0 = Number.isFinite(v.y) ? v.y : 0;
+
+        // Do not clamp orbs that are already launching upward off the belt
+        if (vx0 * outTopX + vy0 * outTopY > 2.5) continue;
+
+        const vTang = vx0 * belt.dirX + vy0 * belt.dirY;
+        const vNorm = -vx0 * belt.dirY + vy0 * belt.dirX;
+        const diff = belt.speed - vTang;
+        if (Math.abs(diff) < 0.03) {
+          body.wakeUp();
+          continue;
+        }
+        const dv = clamp(diff * 0.28, -0.75, 0.75);
+        const nextTang = vTang + dv;
+        let nextVx = nextTang * belt.dirX - vNorm * belt.dirY;
+        let nextVy = nextTang * belt.dirY + vNorm * belt.dirX;
+
+        let spd = Math.hypot(nextVx, nextVy);
+        if (!Number.isFinite(spd)) {
+          nextVx = 0;
+          nextVy = 0;
+          spd = 0;
+        } else if (spd > MAX_BOOST_SPEED_MPS) {
+          const s = MAX_BOOST_SPEED_MPS / spd;
+          nextVx *= s;
+          nextVy *= s;
+          spd = MAX_BOOST_SPEED_MPS;
+        }
+
+        body.setLinvel({ x: nextVx, y: nextVy }, true);
+        e.vx = nextVx;
+        e.vy = nextVy;
+        e.speed = spd;
+        if (spd >= 0.4) e.idleTicks = 0;
+        break;
+      }
     }
   }
 
@@ -782,24 +878,123 @@ export class SimulationEngine implements SimulationView {
   }
 
   /**
-   * Deterministic geometric pinch crush detection for vertical hydraulic presses (`crushesOrbs`).
-   * Runs both pre-step (using imminent press position before Rapier steps) and post-step.
+   * Deterministic geometric pinch crush detection for vertical & multi-axis hydraulic presses.
+   * - Preserves the legacy `'hydraulic-crusher'` downward `anvilY` branch 100% bit-identically.
+   * - Supports arbitrary unit axes `(axisX, axisY)` (horizontal, upward, downward, angled) via
+   *   shared `getPistonLocalDims()` (Guardrail #2) for both static anvil/boundary pinch AND
+   *   head-to-head opposing piston pinch.
+   * - Runs both pre-step and post-step to prevent high-speed tunneling.
    */
   private detectCrushedOrbs(arena: Arena): void {
     const pistons = arena.pistons;
     if (pistons.length === 0) return;
+    const bounds = arena.bounds;
+    const entities = this.entityManager.all;
+
     for (let i = 0; i < pistons.length; i++) {
       const p = pistons[i] as PistonObstacle;
-      if (!p.crushesOrbs || !p.inCrushWindow) continue;
-      const ramBottomY = p.y + p.height * 0.5;
-      const gap = p.anvilY - ramBottomY;
-      const halfW = p.width * 0.5;
-      for (const e of this.entityManager.all) {
-        if (!e.alive || this.pendingRemovals.has(e.id)) continue;
-        if (Math.abs(e.x - p.x) > halfW + e.radius * 0.35) continue;
-        if (e.y < ramBottomY - e.radius * 0.5 || e.y > p.anvilY + e.radius * 0.5) continue;
-        if (gap <= e.radius * 1.45) {
-          this.queueEntityRemoval(e.id, 'crushed');
+      const crushOn = p.crushEnabled ?? p.crushesOrbs;
+      if (!crushOn) continue;
+
+      // Exact legacy vertical downward press branch (100% bit-identical for 'hydraulic-crusher')
+      const isLegacyVerticalDown =
+        Math.abs(p.axisX) < 1e-6 &&
+        p.axisY > 0.999999 &&
+        p.anvilPos == null &&
+        p.crushEnabled === undefined;
+      if (isLegacyVerticalDown) {
+        if (!p.inCrushWindow) continue;
+        const ramBottomY = p.y + p.height * 0.5;
+        const gap = p.anvilY - ramBottomY;
+        const halfW = p.width * 0.5;
+        for (const e of entities) {
+          if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+          if (Math.abs(e.x - p.x) > halfW + e.radius * 0.35) continue;
+          if (e.y < ramBottomY - e.radius * 0.5 || e.y > p.anvilY + e.radius * 0.5) continue;
+          if (gap <= e.radius * 1.45) {
+            this.queueEntityRemoval(e.id, 'crushed');
+          }
+        }
+        continue;
+      }
+
+      // Generalized multi-axis crush detection using shared canonical dimensions (Guardrail #2)
+      const ax = p.axisX;
+      const ay = p.axisY;
+      const dims = getPistonLocalDims(p);
+      const headHalfDepth = dims.depth * 0.5;
+      const headHalfSpan = dims.span * 0.5;
+      const vAlong = ((p.x - p.prevX) * ax + (p.y - p.prevY) * ay) / FIXED_DT;
+      const pAdvancing = p.inCrushWindow || vAlong > 0.25;
+      const headLead = p.x * ax + p.y * ay + headHalfDepth;
+
+      // Resolve static anvil surface projection along (ax, ay)
+      let opposingPos: number;
+      if (p.anvilPos !== undefined && p.anvilPos !== null && Number.isFinite(p.anvilPos)) {
+        opposingPos = p.anvilPos;
+      } else if (Math.abs(ax) < 1e-3 && ay > 0.99 && Number.isFinite(p.anvilY)) {
+        opposingPos = p.anvilY;
+      } else {
+        let tMax = Number.POSITIVE_INFINITY;
+        if (ax > 1e-6) tMax = Math.min(tMax, (bounds.maxX - p.x) / ax);
+        else if (ax < -1e-6) tMax = Math.min(tMax, (bounds.minX - p.x) / ax);
+        if (ay > 1e-6) tMax = Math.min(tMax, (bounds.maxY - p.y) / ay);
+        else if (ay < -1e-6) tMax = Math.min(tMax, (bounds.minY - p.y) / ay);
+        opposingPos = p.x * ax + p.y * ay + (Number.isFinite(tMax) ? Math.max(0, tMax) : 0);
+      }
+
+      // 1. Piston-vs-static anvil / arena boundary pinch
+      if (pAdvancing) {
+        const remainingGap = opposingPos - headLead;
+        for (let ei = 0; ei < entities.length; ei++) {
+          const e = entities[ei] as EntityRecord;
+          if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+          const dx = e.x - p.x;
+          const dy = e.y - p.y;
+          const transverse = Math.abs(-dx * ay + dy * ax);
+          if (transverse > headHalfSpan + e.radius * 0.4) continue;
+          const orbPos = e.x * ax + e.y * ay;
+          if (orbPos < headLead - e.radius * 0.65 || orbPos > opposingPos + e.radius * 0.5) continue;
+          if (remainingGap <= e.radius * 1.65) {
+            this.queueEntityRemoval(e.id, 'crushed');
+          }
+        }
+      }
+
+      // 2. Head-to-head opposing piston pinch (pairs checked once with j > i)
+      for (let j = i + 1; j < pistons.length; j++) {
+        const q = pistons[j] as PistonObstacle;
+        const qCrushOn = q.crushEnabled ?? q.crushesOrbs;
+        if (!qCrushOn) continue;
+        if (ax * q.axisX + ay * q.axisY >= -0.9) continue;
+
+        const qDims = getPistonLocalDims(q);
+        const qHalfDepth = qDims.depth * 0.5;
+        const qHalfSpan = qDims.span * 0.5;
+        const qvAlong = ((q.x - q.prevX) * q.axisX + (q.y - q.prevY) * q.axisY) / FIXED_DT;
+        const qAdvancing = q.inCrushWindow || qvAlong > 0.25;
+        if (!pAdvancing && !qAdvancing) continue;
+
+        // Check transverse overlap between the two opposing heads
+        const headTransOffset = Math.abs(-(q.x - p.x) * ay + (q.y - p.y) * ax);
+        if (headTransOffset > headHalfSpan + qHalfSpan) continue;
+
+        const qLeadInP = q.x * ax + q.y * ay - qHalfDepth;
+        const headGap = qLeadInP - headLead;
+        if (headGap < -2.0) continue;
+
+        for (let ei = 0; ei < entities.length; ei++) {
+          const e = entities[ei] as EntityRecord;
+          if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+          if (headGap > e.radius * 1.65) continue;
+          const pTrans = Math.abs(-(e.x - p.x) * ay + (e.y - p.y) * ax);
+          if (pTrans > headHalfSpan + e.radius * 0.4) continue;
+          const qTrans = Math.abs(-(e.x - q.x) * q.axisY + (e.y - q.y) * q.axisX);
+          if (qTrans > qHalfSpan + e.radius * 0.4) continue;
+          const orbPos = e.x * ax + e.y * ay;
+          if (orbPos >= headLead - e.radius * 0.65 && orbPos <= qLeadInP + e.radius * 0.65) {
+            this.queueEntityRemoval(e.id, 'crushed');
+          }
         }
       }
     }
@@ -988,7 +1183,8 @@ export class SimulationEngine implements SimulationView {
     const arenaSelfTerminates =
       arena !== null &&
       (arena.finishLineX !== null ||
-        arena.pistons.some((p) => p.crushesOrbs) ||
+        arena.finishGates.length > 0 ||
+        arena.pistons.some((p) => p.crushEnabled ?? p.crushesOrbs) ||
         arena.sawblades.length > 0 ||
         arena.closingWalls.some((w) => w.lethalOnTouch || w.maxTravel > 0));
     if (!this.rules?.hasEliminationRule() && !arenaSelfTerminates) return;
@@ -1011,6 +1207,33 @@ export class SimulationEngine implements SimulationView {
           ) {
             bestReach = reach;
             champ = e;
+          }
+        }
+      }
+    }
+
+    // 1b. Oriented multi-instance StageFinishGate crossing check (ascending entity id order)
+    if (!champ && arena && arena.finishGates.length > 0) {
+      const gates = arena.finishGates;
+      const entities = this.entityManager.all;
+      for (let ei = 0; ei < entities.length && !champ; ei++) {
+        const e = entities[ei] as EntityRecord;
+        if (!e.alive) continue;
+        for (let gi = 0; gi < gates.length; gi++) {
+          const g = gates[gi];
+          if (!g) continue;
+          const cosNeg = Math.cos(-g.angle);
+          const sinNeg = Math.sin(-g.angle);
+          const dx = e.x - g.x;
+          const dy = e.y - g.y;
+          const lx = dx * cosNeg - dy * sinNeg;
+          const ly = dx * sinNeg + dy * cosNeg;
+          if (
+            Math.abs(lx) <= g.width * 0.5 + e.radius * 0.65 &&
+            Math.abs(ly) <= g.height * 0.5 + e.radius * 0.65
+          ) {
+            champ = e;
+            break;
           }
         }
       }

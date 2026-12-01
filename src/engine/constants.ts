@@ -56,6 +56,59 @@ export const MAX_WIND_ZONES = 12;
 /** Hard pool ceiling for unified stage-placed + rule-spawned Closing / Shrinking Walls. */
 export const MAX_CLOSING_WALLS = 8;
 
+/** Hard limits for custom JSON `StageBlueprint` dimensions, speeds, and obstacle arrays. */
+export const STAGE_BLUEPRINT_VERSION = 1 as const;
+export const CONVEYOR_SPEED_MIN = -15;
+export const CONVEYOR_SPEED_MAX = 15;
+export const STAGE_LIMITS = {
+  width: { min: 20, max: 160 },
+  /** Editor default range is 15–120m; hard ceiling 320m preserves tall vertical preset clones losslessly. */
+  height: { min: 15, max: 320 },
+  maxStatics: 256,
+  maxSpinners: 32,
+  maxPistons: 32,
+  maxBoostPads: 32,
+  maxConveyorBelts: 32,
+  maxSpawnZones: 8,
+  maxFinishGates: 4,
+} as const;
+
+export interface PistonLocalDims {
+  /** Extent along the piston travel axis `(axisX, axisY)` in world meters. */
+  readonly depth: number;
+  /** Extent perpendicular to the piston travel axis in world meters. */
+  readonly span: number;
+  /** World-space orientation angle `Math.atan2(axisY, axisX)` in radians. */
+  readonly angle: number;
+}
+
+/**
+ * Guardrail #2: Single shared canonical local dimension & rotation helper across
+ * `StageBuilder` (Rapier collider), `SimulationEngine.detectCrushedOrbs()` (crush hitbox),
+ * and `ObstacleLayer` (PixiJS ram head rendering).
+ *
+ * Local `+X` always points along `(axisX, axisY)` (leading crush face); local `Y` is transverse span.
+ * Preserves exact vertical `'hydraulic-crusher'` dimensions (`width` = horizontal span, `height` = vertical depth).
+ */
+export function getPistonLocalDims(p: {
+  readonly width: number;
+  readonly height: number;
+  readonly axisX: number;
+  readonly axisY: number;
+}): PistonLocalDims {
+  const ax = Number.isFinite(p.axisX) ? p.axisX : 0;
+  const ay = Number.isFinite(p.axisY) ? p.axisY : 1;
+  const len = Math.hypot(ax, ay);
+  const ux = len > 1e-6 ? ax / len : 0;
+  const uy = len > 1e-6 ? ay / len : 1;
+  const horizontalDominant = Math.abs(ux) >= Math.abs(uy);
+  return {
+    depth: Math.max(0.4, horizontalDominant ? p.width : p.height),
+    span: Math.max(0.4, horizontalDominant ? p.height : p.width),
+    angle: Math.atan2(uy, ux),
+  };
+}
+
 /** Maximum ticks allowed in a single fast-forward call (safety cap: 5 simulated minutes). */
 export const MAX_FAST_FORWARD_TICKS = 60 * 300;
 
@@ -1293,7 +1346,7 @@ export function sanitizeConfig(c: SimConfig): SimConfig {
     seen.add(r.id);
     rules.push(sanitizeRuleEntry(r));
   }
-  return {
+  const out: SimConfig = {
     seed: c.seed >>> 0,
     count: Math.round(clamp(c.count, L.count.min, L.count.max)),
     baseRadiusPx: clamp(c.baseRadiusPx, L.baseRadiusPx.min, L.baseRadiusPx.max),
@@ -1308,4 +1361,8 @@ export function sanitizeConfig(c: SimConfig): SimConfig {
     },
     rules,
   };
+  if (c.customStage) {
+    out.customStage = c.customStage;
+  }
+  return out;
 }

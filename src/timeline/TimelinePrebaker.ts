@@ -10,6 +10,7 @@
  */
 import { sanitizeConfig } from '../engine/constants';
 import type { SimConfig, WinnerRecord } from '../engine/types';
+import { cloneStageBlueprint } from '../obstacles/StageBlueprint';
 import { ScrubCache } from './ScrubCache';
 import type { PrebakeWorkerRequest, PrebakeWorkerResponse } from './timelinePrebake.worker';
 
@@ -40,6 +41,7 @@ function cloneCommittedConfig(cfg: SimConfig): SimConfig {
       enabled: r.enabled,
       params: { ...r.params },
     })),
+    ...(cfg.customStage ? { customStage: cloneStageBlueprint(cfg.customStage) } : {}),
   });
 }
 

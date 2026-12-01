@@ -43,6 +43,7 @@ export const OBSTACLE_COLORS = {
   peg: 0x818cf8,
   piston: 0xf59e0b,
   boostPad: 0x10b981,
+  conveyorBelt: 0x22d3ee,
   sawblade: 0xf97316,
   windZone: 0x38bdf8,
   closingWall: 0xe11d48,

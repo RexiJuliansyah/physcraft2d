@@ -38,6 +38,7 @@ import type {
   VisualThemeId,
   WatermarkPosition,
 } from '../engine/types';
+import { sanitizeStageBlueprint } from '../obstacles/StageBlueprint';
 
 export const STUDIO_CONFIG_VERSION = 1;
 const STORAGE_KEY_CONFIG = 'physcraft-studio:config:v1';
@@ -235,6 +236,12 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
       ? (normalizedPreset as ObstaclePresetId)
       : DEFAULT_SIM_CONFIG.presetId;
 
+  const customStageRaw = simRaw['customStage'];
+  const customStage =
+    customStageRaw !== undefined && customStageRaw !== null
+      ? sanitizeStageBlueprint(customStageRaw)
+      : undefined;
+
   const appRaw = isRecord(simRaw['appendages']) ? simRaw['appendages'] : {};
   const simConfig = sanitizeConfig({
     seed: asNumber(simRaw['seed'], DEFAULT_SIM_CONFIG.seed),
@@ -250,6 +257,7 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
       wings: asBool(appRaw['wings'], DEFAULT_APPENDAGES.wings),
     },
     rules,
+    ...(customStage ? { customStage } : {}),
   });
 
   const aspectRaw = parsed['aspectRatio'];

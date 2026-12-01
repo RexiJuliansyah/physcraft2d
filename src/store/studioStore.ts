@@ -34,6 +34,7 @@ import type {
 import { EXPORT_PROFILES, defaultProfileForAspect } from '../export/ExportProfiles';
 import type { ExportProgressSnapshot } from '../export/WebCodecsExporter';
 import type { SeedHuntProgressSnapshot } from '../hunter/BatchSeedHunter';
+import { cloneStageBlueprint } from '../obstacles/StageBlueprint';
 import {
   STUDIO_CONFIG_VERSION,
   createDefaultExportBundle,
@@ -75,11 +76,21 @@ function cloneRules(rules: RuleStackConfig): RuleStackConfig {
 }
 
 function cloneSimConfig(cfg: SimConfig): SimConfig {
-  return {
-    ...cfg,
+  const out: SimConfig = {
+    seed: cfg.seed,
+    count: cfg.count,
+    baseRadiusPx: cfg.baseRadiusPx,
+    elasticity: cfg.elasticity,
+    gravity: cfg.gravity,
+    presetId: cfg.presetId,
+    obstacleSpacingPx: cfg.obstacleSpacingPx,
     appendages: { ...cfg.appendages },
     rules: cloneRules(cfg.rules),
   };
+  if (cfg.customStage) {
+    out.customStage = cloneStageBlueprint(cfg.customStage);
+  }
+  return out;
 }
 
 function rulesStructurallyChanged(draft: RuleStackConfig, applied: RuleStackConfig): boolean {
@@ -95,6 +106,14 @@ function rulesStructurallyChanged(draft: RuleStackConfig, applied: RuleStackConf
   return false;
 }
 
+function customStageChanged(draft: SimConfig, applied: SimConfig): boolean {
+  const a = draft.customStage ?? null;
+  const b = applied.customStage ?? null;
+  if (a === b) return false;
+  if (!a || !b) return true;
+  return JSON.stringify(a) !== JSON.stringify(b);
+}
+
 function computeDirty(draft: SimConfig, applied: SimConfig): boolean {
   return (
     draft.count !== applied.count ||
@@ -104,7 +123,8 @@ function computeDirty(draft: SimConfig, applied: SimConfig): boolean {
     draft.appendages.legged !== applied.appendages.legged ||
     draft.appendages.miniWheel !== applied.appendages.miniWheel ||
     draft.appendages.wings !== applied.appendages.wings ||
-    rulesStructurallyChanged(draft.rules, applied.rules)
+    rulesStructurallyChanged(draft.rules, applied.rules) ||
+    customStageChanged(draft, applied)
   );
 }
 
@@ -343,8 +363,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setPresetId: (presetId) => {
     set((s) => {
-      const simConfig = { ...s.simConfig, presetId };
-      return { simConfig, isDirty: computeDirty(simConfig, s.appliedConfig) };
+      const next: SimConfig = {
+        ...s.simConfig,
+        presetId,
+      };
+      delete next.customStage;
+      return { simConfig: next, isDirty: computeDirty(next, s.appliedConfig) };
     });
     persistIfEnabled(get());
   },
