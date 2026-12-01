@@ -24,6 +24,10 @@ const BOTTOM_MARGIN_PX = 110;
 
 /** 2.5 seconds at 60 FPS render frames for deterministic Auto Slow-Mo. */
 const SLOW_MO_DURATION_FRAMES = 150;
+/** 10-second deterministic cooldown between sawblade proximity slow-mo beats. */
+const SAWBLADE_SLOW_MO_COOLDOWN_FRAMES = 600;
+/** Leader-to-active-sawblade proximity margin (meters) that triggers Auto Slow-Mo on Hazard. */
+const SAWBLADE_SLOW_MO_MARGIN_M = 1.6;
 /** +14% dramatic zoom punch while 0.25x Auto Slow-Mo is active. */
 const SLOW_MO_ZOOM_PUNCH = 1.14;
 /** 1.5 seconds at 60 FPS render frames for non-slow-mo milestone beat pull-back. */
@@ -124,6 +128,7 @@ export class AutoDirectorCamera {
   private config: CameraConfig = { ...DEFAULT_CAMERA_CONFIG };
   private keyframes: CameraKeyframe[] = [];
   private slowMoFramesRemaining = 0;
+  private sawbladeSlowMoCooldownFrames = 0;
   private triggeredFinalThree = false;
   private milestonePullbackFrames = 0;
 
@@ -200,6 +205,7 @@ export class AutoDirectorCamera {
 
   reset(view: SimulationView, canvasW: number, canvasH: number): void {
     this.slowMoFramesRemaining = 0;
+    this.sawbladeSlowMoCooldownFrames = 0;
     this.triggeredFinalThree = false;
     this.milestonePullbackFrames = 0;
     this.lockedLeaderId = null;
@@ -273,6 +279,10 @@ export class AutoDirectorCamera {
    * during `0.25x` Auto Slow-Mo in both live preview and offline WebCodecs MP4 export.
    */
   update(view: SimulationView, canvasW: number, canvasH: number, dt = FIXED_DT, alpha = 1): void {
+    if (this.sawbladeSlowMoCooldownFrames > 0) {
+      this.sawbladeSlowMoCooldownFrames -= 1;
+    }
+
     // Auto-trigger slow-mo once when alive count drops into final 3 showdown (2..3 alive).
     if (
       this.config.autoSlowMo &&
@@ -283,6 +293,31 @@ export class AutoDirectorCamera {
     ) {
       this.triggeredFinalThree = true;
       this.triggerSlowMo();
+    } else if (
+      this.config.autoSlowMo &&
+      !this.isSlowMoActive &&
+      this.sawbladeSlowMoCooldownFrames === 0 &&
+      view.winner === null &&
+      view.sawblades.length > 0
+    ) {
+      // Auto Slow-Mo on Hazard: trigger dramatic slow-mo when tracked #1 leader brushes an active sawblade
+      const ranking = view.getRanking();
+      const leadId = ranking[0];
+      const lead = leadId !== undefined ? view.entities[leadId] : undefined;
+      if (lead?.alive) {
+        for (let si = 0; si < view.sawblades.length; si++) {
+          const saw = view.sawblades[si];
+          if (!saw || saw.state !== 'active') continue;
+          const thresh = saw.radius + lead.radius + SAWBLADE_SLOW_MO_MARGIN_M;
+          const dx = lead.x - saw.x;
+          const dy = lead.y - saw.y;
+          if (dx * dx + dy * dy <= thresh * thresh) {
+            this.sawbladeSlowMoCooldownFrames = SAWBLADE_SLOW_MO_COOLDOWN_FRAMES;
+            this.triggerSlowMo();
+            break;
+          }
+        }
+      }
     }
 
     if (this.milestonePullbackFrames > 0) {

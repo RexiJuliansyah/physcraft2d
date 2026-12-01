@@ -43,6 +43,7 @@ export const OBSTACLE_COLORS = {
   peg: 0x818cf8,
   piston: 0xf59e0b,
   boostPad: 0x10b981,
+  sawblade: 0xf97316,
 } as const;
 
 export interface AspectResolution {

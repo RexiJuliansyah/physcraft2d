@@ -742,4 +742,41 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
     a.dispose();
     b.dispose();
   });
+
+  it('replays Circular Sawblades bit-identically at 1x vs 8x on both vertical (gravity-chamber) and horizontal (hydraulic-crusher) arenas', async () => {
+    for (const presetId of ['gravity-chamber', 'hydraulic-crusher'] as const) {
+      const cfg: SimConfig = {
+        ...DEFAULT_SIM_CONFIG,
+        seed: 7742,
+        count: 60,
+        presetId,
+        appendages: { legged: false, miniWheel: false, wings: false },
+        rules: createDefaultRuleStack().map((r) =>
+          r.id === 'sawblades'
+            ? {
+                ...r,
+                enabled: true,
+                params: {
+                  count: 4,
+                  onsetTime: 1,
+                  radiusPx: 36,
+                  patrolSpeed: 2.0,
+                  railSpan: 0.55,
+                  orientation: 0,
+                },
+              }
+            : { ...r, enabled: false },
+        ),
+      };
+
+      const a = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+      const b = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+      runAtSpeed(a, 420, 1);
+      runAtSpeed(b, 420, 8);
+      expect(a.sawblades).toHaveLength(4);
+      expect(fingerprint(b)).toEqual(fingerprint(a));
+      a.dispose();
+      b.dispose();
+    }
+  });
 });

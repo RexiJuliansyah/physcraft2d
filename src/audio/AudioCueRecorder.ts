@@ -29,6 +29,10 @@ const LASER_ELIM_COOLDOWN_SEC = 0.045;
 const LASER_DEFLECT_COOLDOWN_SEC = 0.04;
 const LASER_VOICE_DURATION_SEC = 0.13;
 const MAX_CONCURRENT_LASER_VOICES = 4;
+const SAW_DEPLOY_COOLDOWN_SEC = 0.12;
+const SAW_SLICE_COOLDOWN_SEC = 0.045;
+const SAW_VOICE_DURATION_SEC = 0.12;
+const MAX_CONCURRENT_SAW_VOICES = 4;
 
 /**
  * Records exact output-video-timeline audio cues during offline WebCodecs export.
@@ -42,6 +46,7 @@ export class AudioCueRecorder {
   private readonly activeVoiceEnds: number[] = [];
   private readonly activeBoostVoiceEnds: number[] = [];
   private readonly activeLaserVoiceEnds: number[] = [];
+  private readonly activeSawVoiceEnds: number[] = [];
   private lastElimTimeSec = -1;
   private lastBlackHoleSlingshotTimeSec = -1;
   private lastBlackHoleElimTimeSec = -1;
@@ -52,6 +57,8 @@ export class AudioCueRecorder {
   private lastLaserPhaseTimeSec = -1;
   private lastLaserElimTimeSec = -1;
   private lastLaserDeflectTimeSec = -1;
+  private lastSawDeployTimeSec = -1;
+  private lastSawSliceTimeSec = -1;
   private lastRumbleSampleSec = -1;
 
   constructor() {
@@ -65,6 +72,7 @@ export class AudioCueRecorder {
     this.activeVoiceEnds.length = 0;
     this.activeBoostVoiceEnds.length = 0;
     this.activeLaserVoiceEnds.length = 0;
+    this.activeSawVoiceEnds.length = 0;
     this.lastElimTimeSec = -1;
     this.lastBlackHoleSlingshotTimeSec = -1;
     this.lastBlackHoleElimTimeSec = -1;
@@ -75,6 +83,8 @@ export class AudioCueRecorder {
     this.lastLaserPhaseTimeSec = -1;
     this.lastLaserElimTimeSec = -1;
     this.lastLaserDeflectTimeSec = -1;
+    this.lastSawDeployTimeSec = -1;
+    this.lastSawSliceTimeSec = -1;
     this.lastRumbleSampleSec = -1;
   }
 
@@ -163,6 +173,30 @@ export class AudioCueRecorder {
       this.recordedCues.push({
         timeSec: outputTimeSec,
         cue: { type: 'laserElimination' },
+      });
+      return true;
+    }
+
+    if (reason === 'sawblade') {
+      if (
+        this.lastSawSliceTimeSec >= 0 &&
+        outputTimeSec - this.lastSawSliceTimeSec < SAW_SLICE_COOLDOWN_SEC
+      ) {
+        return false;
+      }
+      for (let i = this.activeSawVoiceEnds.length - 1; i >= 0; i--) {
+        if ((this.activeSawVoiceEnds[i] ?? 0) <= outputTimeSec) {
+          this.activeSawVoiceEnds.splice(i, 1);
+        }
+      }
+      if (this.activeSawVoiceEnds.length >= MAX_CONCURRENT_SAW_VOICES) {
+        return false;
+      }
+      this.lastSawSliceTimeSec = outputTimeSec;
+      this.activeSawVoiceEnds.push(outputTimeSec + SAW_VOICE_DURATION_SEC);
+      this.recordedCues.push({
+        timeSec: outputTimeSec,
+        cue: { type: 'sawSlice' },
       });
       return true;
     }
@@ -306,6 +340,21 @@ export class AudioCueRecorder {
     this.recordedCues.push({
       timeSec: outputTimeSec,
       cue: { type: 'laserDeflect' },
+    });
+    return true;
+  }
+
+  recordSawDeploy(outputTimeSec: number): boolean {
+    if (
+      this.lastSawDeployTimeSec >= 0 &&
+      outputTimeSec - this.lastSawDeployTimeSec < SAW_DEPLOY_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    this.lastSawDeployTimeSec = outputTimeSec;
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'sawDeploy' },
     });
     return true;
   }

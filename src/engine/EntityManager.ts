@@ -13,6 +13,7 @@ import type {
   PistonObstacle,
   RapierModule,
   RapierWorld,
+  SawbladeObstacle,
 } from './types';
 
 /** Neon palette + name stems. Color & name are drawn from the seeded PRNG only. */
@@ -40,6 +41,7 @@ const CONTACT_FORCE_THRESHOLD = 22.0;
 const LAVA_PANIC_DISTANCE_M = 8.5;
 const GATE_PANIC_DISTANCE_M = 5.0;
 const LASER_PANIC_MARGIN_M = 2.8;
+const SAWBLADE_PANIC_MARGIN_M = 2.6;
 
 /** Squared distance from point (px, py) to segment (ax, ay)-(bx, by). */
 function pointToSegmentDistSq(
@@ -272,6 +274,7 @@ export class EntityManager implements EntityLookup {
     hazards: HazardRenderState,
     gateZoneY: number,
     pistons: readonly PistonObstacle[] = [],
+    sawblades: readonly SawbladeObstacle[] = [],
   ): void {
     const lavaFront = hazards.lavaFront ?? hazards.lavaY;
     const lavaActive = hazards.lavaActive && lavaFront !== null;
@@ -338,7 +341,22 @@ export class EntityManager implements EntityLookup {
           }
         }
       }
-      e.isPanicking = nearLava || nearGate || nearBlackHole || underPress || nearLaser;
+      let nearSawblade = false;
+      if (sawblades.length > 0) {
+        for (let si = 0; si < sawblades.length; si++) {
+          const saw = sawblades[si] as SawbladeObstacle;
+          if (saw.state === 'inactive') continue;
+          const thresh = saw.radius + e.radius + SAWBLADE_PANIC_MARGIN_M;
+          const dx = t.x - saw.x;
+          const dy = t.y - saw.y;
+          if (dx * dx + dy * dy <= thresh * thresh) {
+            nearSawblade = true;
+            break;
+          }
+        }
+      }
+      e.isPanicking =
+        nearLava || nearGate || nearBlackHole || underPress || nearLaser || nearSawblade;
 
       if (e.speed < 0.18) e.idleTicks += 1;
       else e.idleTicks = 0;

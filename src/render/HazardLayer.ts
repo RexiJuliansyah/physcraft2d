@@ -11,8 +11,14 @@ import {
   type Renderer,
   type Texture,
 } from 'pixi.js';
-import { FIXED_DT, PIXELS_PER_METER } from '../engine/constants';
-import type { Arena, LavaDirection, SimulationView, VisualThemeId } from '../engine/types';
+import { FIXED_DT, MAX_SAWBLADES, PIXELS_PER_METER } from '../engine/constants';
+import type {
+  Arena,
+  LavaDirection,
+  SawbladeObstacle,
+  SimulationView,
+  VisualThemeId,
+} from '../engine/types';
 import { THEME } from './theme';
 
 const PPM = PIXELS_PER_METER;
@@ -20,6 +26,8 @@ const PARTICLE_POOL_SIZE = 160;
 const EMBER_POOL_SIZE = 64;
 const BH_DUST_POOL_SIZE = 20;
 const BH_UNIT_RADIUS = 100;
+const SAW_REF_RADIUS = 40;
+const SAW_TOOTH_COUNT = 14;
 const GF_STREAK_POOL_SIZE = 28;
 const GF_BP_ARROW_POOL_SIZE = 16;
 const GF_RAIL_WIDTH_PX = 52;
@@ -92,6 +100,26 @@ interface LaserBeamVisualSlot {
   readonly bpBeam: Sprite;
   readonly bpCore: Sprite;
   readonly bpScorchRing: Graphics;
+}
+
+interface SawbladeVisualSlot {
+  // 2.5D Sci-Fi rail & blade nodes
+  readonly sciFiRailRoot: Container;
+  readonly railTrack: Sprite;
+  readonly railCapStart: Graphics;
+  readonly railCapEnd: Graphics;
+  readonly sciFiBladeRoot: Container;
+  readonly shadowDisc: Graphics;
+  readonly deployRing: Graphics;
+  readonly bladeDisc: Graphics;
+  // 2D Blueprint rail & blade nodes
+  readonly bpRailRoot: Container;
+  readonly bpRailTrack: TilingSprite;
+  readonly bpCapStart: Graphics;
+  readonly bpCapEnd: Graphics;
+  readonly bpBladeRoot: Container;
+  readonly bpDeployRing: Graphics;
+  readonly bpBladeDisc: Graphics;
 }
 
 const LAVA_VERTEX_GLSL = `
@@ -245,6 +273,9 @@ export class HazardLayer {
 
   private readonly gateG = new Graphics();
   private readonly bpLavaContainer = new Container();
+  private readonly sawbladeContainer = new Container();
+  private readonly sawRailContainer = new Container();
+  private readonly sawBladeContainer = new Container();
   private readonly laserContainer = new Container();
   private readonly emberContainer = new Container();
   private readonly particleContainer = new Container();
@@ -253,6 +284,10 @@ export class HazardLayer {
   private bpLavaFill: Sprite | null = null;
   private bpLavaGlow: Sprite | null = null;
   private bpLavaFrontLine: TilingSprite | null = null;
+
+  // Pre-allocated Circular Sawblade slots (MAX_SAWBLADES = 16, canonical 40px radius, zero per-frame redraws)
+  private readonly sawSlots: SawbladeVisualSlot[] = [];
+  private sawRailTex: Texture | null = null;
 
   // Pre-allocated Industrial Laser Sweeper slots (max 2 emitters, zero per-frame redraws/allocations)
   private readonly laserSlots: LaserBeamVisualSlot[] = [];
@@ -328,10 +363,13 @@ export class HazardLayer {
     this.underGlowContainer.addChild(this.gravityFluxContainer, this.blackHoleContainer);
 
     this.bpLavaContainer.visible = false;
+    this.sawbladeContainer.visible = false;
+    this.sawbladeContainer.addChild(this.sawRailContainer, this.sawBladeContainer);
     this.laserContainer.visible = false;
     this.container.addChild(
       this.gateG,
       this.bpLavaContainer,
+      this.sawbladeContainer,
       this.laserContainer,
       this.emberContainer,
       this.particleContainer,
@@ -480,6 +518,9 @@ export class HazardLayer {
 
     // 8. Pre-build static Industrial Laser Sweeper textures, turrets & 2 beam slots (zero per-frame .clear())
     this.initLaserAssets(renderer);
+
+    // 9. Pre-build fixed 16-slot Circular Sawblade pool at canonical 40px ref radius (Guardrail #1)
+    this.initSawbladeAssets(renderer);
   }
 
   /**
@@ -820,6 +861,218 @@ export class HazardLayer {
     }
   }
 
+  /**
+   * Guardrail #1: Pre-allocates `MAX_SAWBLADES = 16` sawblade assemblies once at canonical
+   * `SAW_REF_RADIUS = 40px` with independent unscaled rail end-caps (zero per-frame `.clear()`).
+   */
+  private initSawbladeAssets(renderer: Renderer): void {
+    // 9a. Pre-bake recessed steel patrol rail track segment (16x18, stretched along X to travelPx only)
+    const railG = new Graphics()
+      // Outer metallic flange shadow
+      .rect(0, 0, 16, 18)
+      .fill({ color: THEME.shadowColor, alpha: 0.72 })
+      // Brushed dark-steel track housing
+      .rect(0, 2, 16, 14)
+      .fill({ color: THEME.bulkheadPanel, alpha: 0.96 })
+      // Top & bottom beveled steel edges
+      .rect(0, 2, 16, 2)
+      .fill({ color: THEME.bulkheadBevel, alpha: 0.95 })
+      .rect(0, 14, 16, 2)
+      .fill({ color: 0x0a101b, alpha: 0.95 })
+      // Recessed central slot channel
+      .rect(0, 6, 16, 6)
+      .fill({ color: 0x05080f, alpha: 0.98 })
+      // Subtle glowing amber caution groove inside channel
+      .rect(0, 8.2, 16, 1.6)
+      .fill({ color: THEME.lava, alpha: 0.65 });
+    this.sawRailTex = renderer.generateTexture({
+      target: railG,
+      frame: new Rectangle(0, 0, 16, 18),
+      antialias: false,
+      resolution: 1,
+    });
+    railG.destroy();
+
+    const R = SAW_REF_RADIUS;
+    const teeth = SAW_TOOTH_COUNT;
+    const toothStep = (Math.PI * 2) / teeth;
+    const toothPoly: number[] = [];
+    const innerRimR = R * 0.78;
+    const tipR = R;
+    for (let t = 0; t < teeth; t++) {
+      const aRoot = t * toothStep;
+      const aMid = aRoot + toothStep * 0.34;
+      const aTip = aRoot + toothStep * 0.76;
+      const aBack = aRoot + toothStep * 0.88;
+      toothPoly.push(
+        Math.cos(aRoot) * innerRimR,
+        Math.sin(aRoot) * innerRimR,
+        Math.cos(aMid) * (innerRimR + (tipR - innerRimR) * 0.45),
+        Math.sin(aMid) * (innerRimR + (tipR - innerRimR) * 0.45),
+        Math.cos(aTip) * tipR,
+        Math.sin(aTip) * tipR,
+        Math.cos(aBack) * innerRimR,
+        Math.sin(aBack) * innerRimR,
+      );
+    }
+
+    const dashTex = this.laserDashTex ?? this.sawRailTex;
+
+    for (let i = 0; i < MAX_SAWBLADES; i++) {
+      // ---- 2.5D Sci-Fi Patrol Rail Assembly (Guardrail #1: independent unscaled end-caps) ----
+      const sciFiRailRoot = new Container();
+      sciFiRailRoot.visible = false;
+
+      const railTrack = new Sprite(this.sawRailTex);
+      railTrack.anchor.set(0, 0.5);
+
+      const makeEndCap = (): Graphics =>
+        new Graphics()
+          .roundRect(-9, -12, 18, 24, 4)
+          .fill({ color: THEME.shadowColor, alpha: 0.65 })
+          .roundRect(-8, -11, 16, 22, 4)
+          .fill({ color: THEME.bulkheadPlate, alpha: 1 })
+          .stroke({ width: 1.8, color: THEME.bulkheadBevel, alpha: 0.95 })
+          // Glowing amber caution cap stripe
+          .roundRect(-4.5, -7, 9, 14, 2)
+          .fill({ color: THEME.amber, alpha: 0.9 })
+          .rect(-2, -7, 4, 14)
+          .fill({ color: 0x111827, alpha: 0.85 });
+
+      const railCapStart = makeEndCap();
+      const railCapEnd = makeEndCap();
+      sciFiRailRoot.addChild(railTrack, railCapStart, railCapEnd);
+
+      // ---- 2.5D Sci-Fi Spinning Sawblade Assembly (canonical SAW_REF_RADIUS = 40px) ----
+      const sciFiBladeRoot = new Container();
+      sciFiBladeRoot.visible = false;
+
+      const shadowDisc = new Graphics()
+        .circle(0, 0, R * 1.02)
+        .fill({ color: THEME.shadowColor, alpha: 0.56 });
+      shadowDisc.position.set(6, 9);
+
+      const deployRing = new Graphics()
+        .circle(0, 0, R * 1.18)
+        .stroke({ width: 4.5, color: THEME.amber, alpha: 0.92 })
+        .circle(0, 0, R * 1.32)
+        .stroke({ width: 2.0, color: THEME.lava, alpha: 0.55 });
+      deployRing.blendMode = 'add';
+      deployRing.visible = false;
+
+      const bladeDisc = new Graphics()
+        // 14 angled steel cutting teeth with heated crimson/amber outer glow stroke
+        .poly(toothPoly, true)
+        .fill({ color: 0x64748b, alpha: 1 })
+        .stroke({ width: 2.2, color: THEME.lava, alpha: 0.95 })
+        // Brushed steel inner bevel & superheated amber cutting edge ring
+        .circle(0, 0, R * 0.78)
+        .fill({ color: 0x334155, alpha: 1 })
+        .stroke({ width: 2.4, color: 0xfef08a, alpha: 0.82 })
+        // Machined gunmetal mid-body plate
+        .circle(0, 0, R * 0.62)
+        .fill({ color: 0x1e293b, alpha: 1 })
+        .stroke({ width: 1.6, color: 0x94a3b8, alpha: 0.7 });
+
+      // 4 radial heat-dissipation slots around mid-body
+      for (let s = 0; s < 4; s++) {
+        const a0 = (s * Math.PI) / 2 + 0.25;
+        const a1 = a0 + 0.55;
+        bladeDisc
+          .arc(0, 0, R * 0.48, a0, a1)
+          .stroke({ width: 4.2, color: 0x090d14, alpha: 0.9 });
+      }
+
+      // Central riveted hub cap + glowing orange center axle
+      bladeDisc
+        .circle(0, 0, R * 0.3)
+        .fill({ color: 0x0f172a, alpha: 1 })
+        .stroke({ width: 2.2, color: 0x94a3b8, alpha: 0.95 });
+      for (let rIdx = 0; rIdx < 4; rIdx++) {
+        const ra = (rIdx * Math.PI) / 2 + Math.PI * 0.25;
+        bladeDisc
+          .circle(Math.cos(ra) * R * 0.19, Math.sin(ra) * R * 0.19, 2.4)
+          .fill({ color: 0xe2e8f0, alpha: 0.9 });
+      }
+      bladeDisc
+        .circle(0, 0, R * 0.1)
+        .fill({ color: THEME.lava, alpha: 1 })
+        .circle(0, 0, R * 0.05)
+        .fill({ color: 0xfef08a, alpha: 1 });
+
+      sciFiBladeRoot.addChild(shadowDisc, deployRing, bladeDisc);
+
+      // ---- 2D Blueprint Schematic Patrol Rail & Blade ----
+      const bpRailRoot = new Container();
+      bpRailRoot.visible = false;
+
+      const bpRailTrack = new TilingSprite({
+        texture: dashTex,
+        width: 100,
+        height: 3.5,
+        anchor: { x: 0, y: 0.5 },
+      });
+      bpRailTrack.tint = THEME.lava;
+      bpRailTrack.alpha = 0.82;
+
+      const makeBpCap = (): Graphics =>
+        new Graphics()
+          .circle(0, 0, 5.5)
+          .fill({ color: 0x0d1117, alpha: 0.95 })
+          .stroke({ width: 2, color: THEME.lava, alpha: 0.95 });
+
+      const bpCapStart = makeBpCap();
+      const bpCapEnd = makeBpCap();
+      bpRailRoot.addChild(bpRailTrack, bpCapStart, bpCapEnd);
+
+      const bpBladeRoot = new Container();
+      bpBladeRoot.visible = false;
+
+      const bpDeployRing = new Graphics()
+        .circle(0, 0, R * 1.18)
+        .stroke({ width: 2.5, color: THEME.amber, alpha: 0.85 });
+      bpDeployRing.visible = false;
+
+      const bpBladeDisc = new Graphics()
+        .poly(toothPoly, true)
+        .fill({ color: 0x26120a, alpha: 0.72 })
+        .stroke({ width: 2.4, color: THEME.lava, alpha: 0.98 })
+        .circle(0, 0, R * 0.74)
+        .stroke({ width: 1.5, color: THEME.amber, alpha: 0.75 })
+        .circle(0, 0, R * 0.24)
+        .fill({ color: 0x0d1117, alpha: 0.95 })
+        .stroke({ width: 2, color: THEME.lava, alpha: 0.95 })
+        .moveTo(-R * 0.46, 0)
+        .lineTo(R * 0.46, 0)
+        .moveTo(0, -R * 0.46)
+        .lineTo(0, R * 0.46)
+        .stroke({ width: 1.4, color: THEME.amber, alpha: 0.7 });
+
+      bpBladeRoot.addChild(bpDeployRing, bpBladeDisc);
+
+      this.sawRailContainer.addChild(sciFiRailRoot, bpRailRoot);
+      this.sawBladeContainer.addChild(sciFiBladeRoot, bpBladeRoot);
+
+      this.sawSlots.push({
+        sciFiRailRoot,
+        railTrack,
+        railCapStart,
+        railCapEnd,
+        sciFiBladeRoot,
+        shadowDisc,
+        deployRing,
+        bladeDisc,
+        bpRailRoot,
+        bpRailTrack,
+        bpCapStart,
+        bpCapEnd,
+        bpBladeRoot,
+        bpDeployRing,
+        bpBladeDisc,
+      });
+    }
+  }
+
   private initBlackHoleAssets(renderer: Renderer): void {
     const R = BH_UNIT_RADIUS;
 
@@ -953,6 +1206,14 @@ export class HazardLayer {
     if (this.underGlowSprite) this.underGlowSprite.visible = false;
     this.gravityFluxContainer.visible = false;
     this.blackHoleContainer.visible = false;
+    this.sawbladeContainer.visible = false;
+    for (let i = 0; i < this.sawSlots.length; i++) {
+      const slot = this.sawSlots[i] as SawbladeVisualSlot;
+      slot.sciFiRailRoot.visible = false;
+      slot.sciFiBladeRoot.visible = false;
+      slot.bpRailRoot.visible = false;
+      slot.bpBladeRoot.visible = false;
+    }
     this.laserContainer.visible = false;
     this.bpLavaContainer.visible = false;
     this.emberContainer.visible = false;
@@ -1330,6 +1591,9 @@ export class HazardLayer {
       this.emberContainer.visible = false;
     }
 
+    // 2.25. Circular Sawblades (Guardrails #1 & #5: canonical 40px ref scale, unstretched caps, instant hide)
+    this.syncSawblades(view.sawblades, alpha, visualSimTime, is25d);
+
     // 2.5. Industrial Laser Sweeper beams & turrets (Guardrail #4 & #5: zero redraws, instant hide)
     this.syncLaserSweeper(h.laserSweeper, visualSimTime, is25d);
 
@@ -1391,6 +1655,10 @@ export class HazardLayer {
     if (this.laserDashTex) {
       this.laserDashTex.destroy(true);
       this.laserDashTex = null;
+    }
+    if (this.sawRailTex) {
+      this.sawRailTex.destroy(true);
+      this.sawRailTex = null;
     }
     if (this.particleTex) {
       this.particleTex.destroy(true);
@@ -1554,6 +1822,118 @@ export class HazardLayer {
         }
       }
     }
+  }
+
+  private syncSawblades(
+    sawblades: readonly SawbladeObstacle[],
+    alpha: number,
+    visualSimTime: number,
+    is25d: boolean,
+  ): void {
+    const count = Math.min(this.sawSlots.length, sawblades.length);
+    if (count === 0) {
+      this.sawbladeContainer.visible = false;
+      return;
+    }
+
+    let anyVisible = false;
+    const pulse = 0.5 + 0.5 * Math.sin(visualSimTime * 16.0);
+
+    for (let i = 0; i < this.sawSlots.length; i++) {
+      const slot = this.sawSlots[i] as SawbladeVisualSlot;
+      const saw = i < count ? sawblades[i] : undefined;
+
+      // Guardrail #5: immediately hide inactive or shrunk pool slots
+      if (!saw || saw.state === 'inactive') {
+        slot.sciFiRailRoot.visible = false;
+        slot.sciFiBladeRoot.visible = false;
+        slot.bpRailRoot.visible = false;
+        slot.bpBladeRoot.visible = false;
+        continue;
+      }
+
+      anyVisible = true;
+      const isDeploying = saw.state === 'deploying';
+      const hasRail = saw.travel > 0.01 && Math.abs(saw.patrolSpeed) > 1e-4;
+      const travelPx = hasRail ? saw.travel * PPM : 0;
+      const railAngle = hasRail ? Math.atan2(saw.axisY, saw.axisX) : 0;
+      const oxPx = saw.originX * PPM;
+      const oyPx = saw.originY * PPM;
+
+      // Smooth alpha interpolation for 0.25x Auto Slow-Mo and 60 FPS WebCodecs export
+      const rx = (saw.prevX + (saw.x - saw.prevX) * alpha) * PPM;
+      const ry = (saw.prevY + (saw.y - saw.prevY) * alpha) * PPM;
+      const rot = saw.prevAngle + (saw.angle - saw.prevAngle) * alpha;
+
+      const radiusPx = Math.max(8, saw.radius * PPM);
+      const baseScale = radiusPx / SAW_REF_RADIUS;
+      const deployScale = isDeploying ? 0.84 + 0.14 * pulse : 1.0;
+      const discScale = baseScale * deployScale;
+
+      if (is25d) {
+        slot.bpRailRoot.visible = false;
+        slot.bpBladeRoot.visible = false;
+
+        if (hasRail) {
+          slot.sciFiRailRoot.visible = true;
+          slot.sciFiRailRoot.position.set(oxPx, oyPx);
+          slot.sciFiRailRoot.rotation = railAngle;
+          slot.sciFiRailRoot.alpha = isDeploying ? 0.65 + 0.25 * pulse : 1.0;
+          // Guardrail #1: stretch middle rail segment only; end-caps stay unscaled at 0 and travelPx
+          slot.railTrack.width = travelPx;
+          slot.railCapStart.position.set(0, 0);
+          slot.railCapEnd.position.set(travelPx, 0);
+        } else {
+          slot.sciFiRailRoot.visible = false;
+        }
+
+        slot.sciFiBladeRoot.visible = true;
+        slot.sciFiBladeRoot.position.set(rx, ry);
+        slot.shadowDisc.scale.set(discScale);
+        slot.bladeDisc.scale.set(discScale);
+        slot.bladeDisc.rotation = rot;
+        slot.bladeDisc.alpha = isDeploying ? 0.72 + 0.24 * pulse : 1.0;
+
+        if (isDeploying) {
+          slot.deployRing.visible = true;
+          slot.deployRing.scale.set(baseScale * (0.95 + 0.16 * pulse));
+          slot.deployRing.alpha = 0.45 + 0.5 * pulse;
+        } else {
+          slot.deployRing.visible = false;
+        }
+      } else {
+        slot.sciFiRailRoot.visible = false;
+        slot.sciFiBladeRoot.visible = false;
+
+        if (hasRail) {
+          slot.bpRailRoot.visible = true;
+          slot.bpRailRoot.position.set(oxPx, oyPx);
+          slot.bpRailRoot.rotation = railAngle;
+          slot.bpRailRoot.alpha = isDeploying ? 0.55 + 0.35 * pulse : 0.95;
+          slot.bpRailTrack.width = travelPx;
+          slot.bpCapStart.position.set(0, 0);
+          slot.bpCapEnd.position.set(travelPx, 0);
+        } else {
+          slot.bpRailRoot.visible = false;
+        }
+
+        slot.bpBladeRoot.visible = true;
+        slot.bpBladeRoot.position.set(rx, ry);
+        slot.bpBladeDisc.scale.set(discScale);
+        slot.bpBladeDisc.rotation = rot;
+        slot.bpBladeDisc.alpha = isDeploying ? 0.68 + 0.28 * pulse : 1.0;
+
+        if (isDeploying) {
+          slot.bpDeployRing.visible = true;
+          slot.bpDeployRing.scale.set(baseScale * (0.96 + 0.14 * pulse));
+          slot.bpDeployRing.alpha = 0.5 + 0.45 * pulse;
+        } else {
+          slot.bpDeployRing.visible = false;
+        }
+      }
+    }
+
+    this.sawbladeContainer.visible = anyVisible;
   }
 
   private syncLaserSweeper(

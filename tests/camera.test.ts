@@ -13,6 +13,7 @@ import type {
   EntityRecord,
   FollowWeightKey,
   HazardRenderState,
+  SawbladeObstacle,
   SimulationView,
   WinnerRecord,
 } from '../src/engine/types';
@@ -70,6 +71,7 @@ function makeMockView(opts: {
   orientation?: 'vertical' | 'horizontal';
   bounds?: { minX: number; minY: number; maxX: number; maxY: number };
   finishLineX?: number | null;
+  sawblades?: SawbladeObstacle[];
 }): SimulationView {
   const orientation = opts.orientation ?? 'vertical';
   const arena: Arena = {
@@ -89,6 +91,7 @@ function makeMockView(opts: {
     kinematics: [],
     pistons: [],
     boostPads: [],
+    sawblades: opts.sawblades ?? [],
     preStep() {},
   };
   const aliveCount = opts.entities.filter((e) => e.alive).length;
@@ -104,6 +107,7 @@ function makeMockView(opts: {
     arena,
     pistons: arena.pistons,
     boostPads: arena.boostPads,
+    sawblades: opts.sawblades ?? [],
     tick: Math.round((opts.simTime ?? 10) * 60),
     simTime: opts.simTime ?? 10,
     seed: 9421,
@@ -686,5 +690,53 @@ describe('Camera System v2 — Smart Auto-Director', () => {
 
     expect(camLeftLava.x).toBeLessThan(camNoLava.x);
     expect(camLeftLava.zoom).toBeLessThan(camNoLava.zoom);
+  });
+
+  it('triggers Auto Slow-Mo on Hazard when the #1 leader brushes an active sawblade', () => {
+    const leader = makeMockEntity(0, { x: 16, y: 40, progressScore: 100 });
+    const others = [1, 2, 3, 4, 5].map((id) =>
+      makeMockEntity(id, { x: 12 + id, y: 30, progressScore: 50 - id }),
+    );
+    const deployingSaw: SawbladeObstacle = {
+      id: 1000,
+      kind: 'sawblade',
+      originX: 16,
+      originY: 41.2,
+      axisX: 1,
+      axisY: 0,
+      travel: 4,
+      patrolSpeed: 1.6,
+      phaseOffset: 0,
+      radius: 0.8,
+      spinRadPerSec: 14,
+      x: 16,
+      y: 41.2,
+      prevX: 16,
+      prevY: 41.2,
+      angle: 0,
+      prevAngle: 0,
+      state: 'deploying',
+    };
+
+    const cam = new AutoDirectorCamera();
+    cam.setConfig({ ...DEFAULT_CAMERA_CONFIG, autoSlowMo: true });
+    const deployView = makeMockView({
+      entities: [leader, ...others],
+      simTime: 3.5,
+      sawblades: [deployingSaw],
+    });
+    cam.reset(deployView, 1920, 1080);
+    cam.update(deployView, 1920, 1080, FIXED_DT, 1);
+    expect(cam.isSlowMoActive).toBe(false);
+
+    const activeSaw: SawbladeObstacle = { ...deployingSaw, state: 'active' };
+    const activeView = makeMockView({
+      entities: [leader, ...others],
+      simTime: 4.2,
+      sawblades: [activeSaw],
+    });
+    cam.update(activeView, 1920, 1080, FIXED_DT, 1);
+    expect(cam.isSlowMoActive).toBe(true);
+    expect(cam.visualTimeScale).toBe(0.25);
   });
 });

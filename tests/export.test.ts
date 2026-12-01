@@ -443,4 +443,23 @@ describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed 
     expect(types).toContain('laserElimination');
     expect(types).toContain('laserDeflect');
   });
+
+  it('records Circular Sawblade deploy & sawSlice cues with 45ms cooldown and 4-voice cap', () => {
+    const rec = new AudioCueRecorder();
+
+    expect(rec.recordSawDeploy(1.0)).toBe(true);
+    expect(rec.recordSawDeploy(1.05)).toBe(false); // < 120ms cooldown
+    expect(rec.recordSawDeploy(1.15)).toBe(true);
+
+    // sawSlice cooldown (45ms) & max-4 concurrency (120ms voice duration)
+    expect(rec.recordElimination(2.0, 'sawblade')).toBe(true);
+    expect(rec.recordElimination(2.02, 'sawblade')).toBe(false); // < 45ms
+    expect(rec.recordElimination(2.05, 'sawblade')).toBe(true);
+    expect(rec.recordElimination(2.1, 'sawblade')).toBe(true);
+    expect(rec.recordElimination(2.15, 'sawblade')).toBe(true); // voice 1 expired at 2.12
+
+    const types = rec.cues.map((c) => c.cue.type);
+    expect(types).toContain('sawDeploy');
+    expect(types.filter((t) => t === 'sawSlice')).toHaveLength(4);
+  });
 });

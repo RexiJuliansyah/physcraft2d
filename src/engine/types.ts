@@ -28,7 +28,20 @@ export type RuleId =
   | 'sudden-death-gate'
   | 'blackHole'
   | 'gravityFlip'
-  | 'laserSweeper';
+  | 'laserSweeper'
+  | 'sawblades';
+export type SawbladeState = 'inactive' | 'deploying' | 'active';
+export type SawbladeOrientationCode = 0 | 1 | 2;
+export type SawbladeOrientationSetting = 'auto' | 'horizontal' | 'vertical';
+
+export interface SawbladesRuleParams {
+  count: number; // 1–6
+  onsetTime: number; // 0–120 s
+  radiusPx: number; // 20–52 world px
+  patrolSpeed: number; // 0–4.0 rad/s (0 = stationary spinning sawblade)
+  railSpan: number; // 0.0–0.8 fraction of available cross-corridor width/height
+  orientation: SawbladeOrientationCode; // 0 = auto, 1 = horizontal, 2 = vertical
+}
 export type BlackHoleMode = 'slingshot' | 'eventHorizon';
 export type GravityFlipPhase = 'normal' | 'warning' | 'flipped';
 export type GravityShiftDirection = 'up' | 'left' | 'right';
@@ -284,6 +297,7 @@ export interface HazardRenderState {
   readonly blackHole: BlackHoleViewState | null;
   readonly gravityFlip: GravityFlipViewState | null;
   readonly laserSweeper: LaserSweeperViewState | null;
+  readonly sawblades?: readonly SawbladeObstacle[];
 }
 
 export type RunState = 'running' | 'paused' | 'winner' | 'exporting';
@@ -349,6 +363,7 @@ export interface RuleHazardInfo {
   readonly blackHole?: BlackHoleViewState | null;
   readonly gravityFlip?: GravityFlipViewState | null;
   readonly laserSweeper?: LaserSweeperViewState | null;
+  readonly sawblades?: readonly SawbladeObstacle[];
 }
 
 export interface RulePlugin {
@@ -357,6 +372,7 @@ export interface RulePlugin {
   enabled: boolean;
   params: Record<string, number>;
   onInit?(ctx: RuleContext): void;
+  onConfigSync?(ctx: RuleContext): void;
   onPreStep?(ctx: RuleContext): void;
   onCollision?(ctx: RuleContext, aHandle: number, bHandle: number, impulse: number): void;
   onContactForce?(ctx: RuleContext, aHandle: number, bHandle: number, forceMagnitude: number): void;
@@ -377,7 +393,8 @@ export type ObstacleKind =
   | 'spinner'
   | 'peg'
   | 'piston'
-  | 'boostPad';
+  | 'boostPad'
+  | 'sawblade';
 
 export interface Bounds {
   minX: number;
@@ -389,7 +406,7 @@ export interface Bounds {
 /** Static obstacle polygon in world meters (closed, convex). */
 export interface StaticObstacleShape {
   readonly id: number;
-  readonly kind: Exclude<ObstacleKind, 'spinner' | 'piston' | 'boostPad'>;
+  readonly kind: Exclude<ObstacleKind, 'spinner' | 'piston' | 'boostPad' | 'sawblade'>;
   readonly points: readonly Vec2[];
 }
 
@@ -454,6 +471,39 @@ export interface BoostPadObstacle {
   readonly cooldownTicks: number;
 }
 
+/**
+ * Stage-Editor-ready multi-instance patrolling or stationary Circular Sawblade (world meters).
+ * Fully JSON-serializable; runtime pose (`x`, `y`, `prevX`, `prevY`, `angle`, `prevAngle`, `state`)
+ * is evaluated deterministically via `stepSawbladePose()`.
+ */
+export interface SawbladeObstacle {
+  readonly id: number;
+  readonly kind: 'sawblade';
+  readonly originX: number;
+  readonly originY: number;
+  /** Normalized rail direction unit vector (`(0, 0)` when stationary). */
+  readonly axisX: number;
+  readonly axisY: number;
+  /** Rail length in world meters (`0` = stationary mounted sawblade). */
+  readonly travel: number;
+  /** Sinusoidal oscillation angular speed along rail (rad/s; `0` = stationary). */
+  readonly patrolSpeed: number;
+  /** Deterministic phase offset in radians. */
+  readonly phaseOffset: number;
+  /** Outer cutting blade radius in world meters. */
+  readonly radius: number;
+  /** Blade angular spin speed in rad/s (e.g., ±14 rad/s). */
+  readonly spinRadPerSec: number;
+  // Runtime kinematic state (meters / monotonic radians)
+  x: number;
+  y: number;
+  prevX: number;
+  prevY: number;
+  angle: number;
+  prevAngle: number;
+  state: SawbladeState;
+}
+
 export interface Arena {
   readonly presetId: ObstaclePresetId;
   readonly label: string;
@@ -473,6 +523,7 @@ export interface Arena {
   readonly kinematics: readonly KinematicObstacle[];
   readonly pistons: readonly PistonObstacle[];
   readonly boostPads: readonly BoostPadObstacle[];
+  readonly sawblades: readonly SawbladeObstacle[];
   /** Drive kinematic bodies toward their pose at `nextSimTime` (called before world.step). */
   preStep(nextSimTime: number, onPistonSlam?: (piston: PistonObstacle) => void): void;
 }
@@ -495,6 +546,7 @@ export interface SimulationView {
   readonly arena: Arena;
   readonly pistons: readonly PistonObstacle[];
   readonly boostPads: readonly BoostPadObstacle[];
+  readonly sawblades: readonly SawbladeObstacle[];
   readonly tick: number;
   readonly simTime: number;
   readonly seed: number;

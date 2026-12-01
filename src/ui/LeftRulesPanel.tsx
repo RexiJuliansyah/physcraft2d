@@ -16,11 +16,14 @@ import {
   decodeGravityFlipParams,
   decodeLaserSweeperParams,
   decodeLavaDirectionSetting,
+  decodeSawbladeOrientation,
+  decodeSawbladesParams,
   encodeBlackHoleMode,
   encodeGravityShiftDir,
   encodeLaserMountSetting,
   encodeLaserSweeperMode,
   encodeLavaDirectionSetting,
+  encodeSawbladeOrientation,
   type RuleMetadata,
 } from '../engine/constants';
 import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
@@ -33,6 +36,7 @@ import type {
   ObstaclePresetId,
   RuleConfigEntry,
   RuleId,
+  SawbladeOrientationSetting,
 } from '../engine/types';
 
 const LAVA_DIR_OPTIONS: readonly { readonly id: LavaDirectionSetting; readonly label: string }[] = [
@@ -72,6 +76,16 @@ const LASER_WALL_OPTIONS: readonly {
   { id: 'bottom', label: 'B', full: 'Bottom' },
 ];
 
+const SAWBLADE_RAIL_OPTIONS: readonly {
+  readonly id: SawbladeOrientationSetting;
+  readonly label: string;
+  readonly full: string;
+}[] = [
+  { id: 'auto', label: 'Auto', full: 'Auto' },
+  { id: 'horizontal', label: 'H', full: 'Horizontal' },
+  { id: 'vertical', label: 'V', full: 'Vertical' },
+];
+
 function formatRuleSummary(entry: RuleConfigEntry): string {
   switch (entry.id) {
     case 'rising-lava': {
@@ -101,6 +115,13 @@ function formatRuleSummary(entry: RuleConfigEntry): string {
       const wallOpt = LASER_WALL_OPTIONS.find((w) => w.id === ls.mountWall);
       const wallSuffix = ls.mountWall !== 'auto' && wallOpt ? ` • ${wallOpt.full}` : '';
       return `${modeLabel} • @${Math.round(ls.onsetTime)}s • ${emitLabel}${wallSuffix}`;
+    }
+    case 'sawblades': {
+      const sb = decodeSawbladesParams(entry.params);
+      const orient = decodeSawbladeOrientation(sb.orientation);
+      const orientOpt = SAWBLADE_RAIL_OPTIONS.find((o) => o.id === orient);
+      const speedLabel = sb.patrolSpeed <= 0.01 ? 'Static' : `${sb.patrolSpeed.toFixed(1)} rad/s`;
+      return `${sb.count}× • @${Math.round(sb.onsetTime)}s • ${Math.round(sb.radiusPx)}px • ${speedLabel} • ${orientOpt?.label ?? 'Auto'}`;
     }
   }
 }
@@ -597,6 +618,82 @@ function RuleRow({
                     }}
                     title="Fires opposing counter-sweeping plasma beams from both sides"
                   />
+                </>
+              );
+            })()
+          ) : entry.id === 'sawblades' ? (
+            (() => {
+              const sb = decodeSawbladesParams(entry.params);
+              const orient = decodeSawbladeOrientation(sb.orientation);
+              const sliderParams = meta.params.filter((p) => p.key !== 'orientation');
+              return (
+                <>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Rail</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Sawblade Rail Orientation"
+                      className="grid grid-cols-3 gap-1 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      {SAWBLADE_RAIL_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-label={`Sawblade Rail ${opt.full}`}
+                          aria-pressed={orient === opt.id}
+                          onClick={() => {
+                            onUpdateParam('orientation', encodeSawbladeOrientation(opt.id));
+                          }}
+                          className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                            orient === opt.id
+                              ? 'bg-orange-500/25 text-orange-200 ring-1 ring-orange-400/60'
+                              : 'text-text-secondary hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {sliderParams.map((p) => {
+                    const val = entry.params[p.key] ?? p.defaultValue;
+                    const formatted =
+                      p.key === 'railSpan'
+                        ? `${Math.round(val * 100)}%`
+                        : p.key === 'patrolSpeed'
+                          ? val <= 0.01
+                            ? 'Static'
+                            : `${val.toFixed(1)} rad/s`
+                          : p.step < 1
+                            ? `${val.toFixed(1)}${p.unit ? ` ${p.unit}` : ''}`
+                            : `${Math.round(val)}${p.unit}`;
+                    return (
+                      <SliderControl
+                        key={p.key}
+                        label={p.label}
+                        value={val}
+                        min={p.min}
+                        max={p.max}
+                        step={p.step}
+                        displayValue={formatted}
+                        onChange={(next) => {
+                          onUpdateParam(p.key, next);
+                        }}
+                        live={!p.structural}
+                      />
+                    );
+                  })}
                 </>
               );
             })()

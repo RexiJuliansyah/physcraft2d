@@ -77,7 +77,11 @@ export class PixiRenderer {
   // Peak-clamped, cooldown-gated micro screen shake (applied ONLY to worldContainer, never hudContainer)
   private readonly shake = new ScreenShakeController();
 
-  async init(host: HTMLElement, aspect: AspectRatio): Promise<boolean> {
+  async init(
+    host: HTMLElement,
+    aspect: AspectRatio,
+    isStale?: () => boolean,
+  ): Promise<boolean> {
     this.aspect = aspect;
     const res = ASPECT_RESOLUTION[aspect];
     await this.app.init({
@@ -93,7 +97,8 @@ export class PixiRenderer {
       preserveDrawingBuffer: false,
     });
     this.initialized = true;
-    if (this.disposed) {
+    if (this.disposed || isStale?.()) {
+      this.disposed = true;
       this.destroyNow();
       return false;
     }
@@ -345,6 +350,10 @@ export class PixiRenderer {
         this.sparks.emitLaserVaporize(worldX, worldY, colorHex, Math.round(simTime * 60));
         this.hazards.spawnSplash(worldX, worldY, colorHex, reason, lavaDir);
         this.triggerShake(Math.max(0.24, computeEliminationShakeTrauma(aliveCount)), 'elimination');
+      } else if (reason === 'sawblade') {
+        // Guardrail #4: clean sawblade shred sparks + micro-shake only (no magma splash)
+        this.sparks.emitSawSlice(worldX, worldY, colorHex, Math.round(simTime * 60));
+        this.triggerShake(Math.max(0.22, computeEliminationShakeTrauma(aliveCount)), 'elimination');
       } else {
         this.hazards.spawnSplash(worldX, worldY, colorHex, reason, lavaDir);
         this.triggerShake(computeEliminationShakeTrauma(aliveCount), 'elimination');

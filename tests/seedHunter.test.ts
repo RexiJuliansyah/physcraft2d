@@ -311,4 +311,19 @@ describe('BatchSeedHunter Pool (WASM Cleanup, Top-10 Cap, Abort & Worker Error S
     };
     expect(hasEliminationRuleEnabled(laserDeflect)).toBe(false);
   });
+
+  it('treats Circular Sawblades as an elimination rule for Batch Seed Hunter', () => {
+    const baseNoElim: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      presetId: 'abyssal-plunge',
+      rules: createDefaultRuleStack().map((r) => ({ ...r, enabled: false })),
+    };
+    expect(hasEliminationRuleEnabled(baseNoElim)).toBe(false);
+
+    const sawEnabled: SimConfig = {
+      ...baseNoElim,
+      rules: baseNoElim.rules.map((r) => (r.id === 'sawblades' ? { ...r, enabled: true } : r)),
+    };
+    expect(hasEliminationRuleEnabled(sawEnabled)).toBe(true);
+  });
 });

@@ -423,6 +423,11 @@ export async function runWebCodecsExport(
         cueRecorder.recordLaserDeflect(currentOutputTimeSec);
       }
     }),
+    exportEngine.events.on('sawbladeDeploy', () => {
+      if (hasAudio) {
+        cueRecorder.recordSawDeploy(currentOutputTimeSec);
+      }
+    }),
     exportEngine.events.on('eliminated', (ev) => {
       renderer.notifyElimination(
         ev.entityId,

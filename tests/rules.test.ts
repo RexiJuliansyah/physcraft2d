@@ -10,14 +10,16 @@ import {
   encodeLaserMountSetting,
   encodeLaserSweeperMode,
   encodeLavaDirectionSetting,
+  encodeSawbladeOrientation,
 } from '../src/engine/constants';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
 import {
   clipRayToBounds,
   evaluateLaserSweeperCycle,
 } from '../src/rules/LaserSweeperRule';
+import { evaluateSawbladeState, stepSawbladePose } from '../src/rules/SawbladesRule';
 import { RuleRegistry } from '../src/rules/RulePlugin';
-import type { RuleId, SimConfig } from '../src/engine/types';
+import type { RuleId, SawbladeObstacle, SimConfig } from '../src/engine/types';
 
 function makeConfig(
   enabledRules: RuleId[],
@@ -114,6 +116,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         kinematics: [],
         pistons: [],
         boostPads: [],
+        sawblades: [],
         preStep() {},
       };
     };
@@ -198,6 +201,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         kinematics: [],
         pistons: [],
         boostPads: [],
+        sawblades: [],
         preStep() {},
       };
     };
@@ -292,6 +296,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         kinematics: [],
         pistons: [],
         boostPads: [],
+        sawblades: [],
         preStep() {},
       };
     };
@@ -383,6 +388,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         kinematics: [],
         pistons: [],
         boostPads: [],
+        sawblades: [],
         preStep() {},
       };
     };
@@ -481,6 +487,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         kinematics: [],
         pistons: [],
         boostPads: [],
+        sawblades: [],
         preStep() {},
       };
     };
@@ -895,6 +902,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         kinematics: [],
         pistons: [],
         boostPads: [],
+        sawblades: [],
         preStep() {},
       };
     };
@@ -1120,5 +1128,163 @@ describe('Modular Rule Stack (AC-2)', () => {
       expect(Math.abs(gateCenterX - p.x)).toBeGreaterThanOrEqual(p.width * 0.5 + 1.0);
     }
     gateEng.dispose();
+  });
+
+  it('SawbladesRule handles stationary & patrolling kinematics, non-lethal deploying telegraph, sawblade elimination, onsetTime === 0, wall/spawn clearance, and live count shrink', async () => {
+    // 1. Pure lifecycle evaluator (including onsetTime === 0 edge case)
+    expect(evaluateSawbladeState(0, 4)).toBe('inactive');
+    expect(evaluateSawbladeState(3.19, 4)).toBe('inactive');
+    expect(evaluateSawbladeState(3.2, 4)).toBe('deploying');
+    expect(evaluateSawbladeState(3.95, 4)).toBe('deploying');
+    expect(evaluateSawbladeState(4.0, 4)).toBe('active');
+    expect(evaluateSawbladeState(0, 0)).toBe('active');
+
+    // 2. Stationary sawblade (patrolSpeed = 0): stays fixed on-axis while spinning continuously
+    const staticSaw: SawbladeObstacle = {
+      id: 1,
+      kind: 'sawblade',
+      originX: 12,
+      originY: 20,
+      axisX: 0,
+      axisY: 0,
+      travel: 0,
+      patrolSpeed: 0,
+      phaseOffset: 0.5,
+      radius: 0.8,
+      spinRadPerSec: 14,
+      x: 12,
+      y: 20,
+      prevX: 12,
+      prevY: 20,
+      angle: 0.5,
+      prevAngle: 0.5,
+      state: 'active',
+    };
+    stepSawbladePose(staticSaw, 0, true);
+    expect(staticSaw.x).toBe(12);
+    expect(staticSaw.y).toBe(20);
+    expect(staticSaw.prevAngle).toBeCloseTo(0.5, 6);
+    stepSawbladePose(staticSaw, 1.0, false);
+    expect(staticSaw.x).toBe(12);
+    expect(staticSaw.y).toBe(20);
+    expect(staticSaw.angle).toBeCloseTo(14.5, 5);
+
+    // 3. Deploying telegraph is non-lethal; active state eliminates orbs with reason === 'sawblade'
+    //    and triggers panic eyes near deploying/active sawblades.
+    const elimCfg = makeConfig(
+      ['sawblades'],
+      {
+        count: 60,
+        seed: 5511,
+        presetId: 'gravity-chamber',
+        appendages: { legged: false, miniWheel: false, wings: false },
+      },
+      {
+        sawblades: {
+          count: 4,
+          onsetTime: 2,
+          radiusPx: 44,
+          patrolSpeed: 2.0,
+          railSpan: 0.6,
+          orientation: encodeSawbladeOrientation('auto'),
+        },
+      },
+    );
+    const eng = await SimulationEngine.create(buildProceduralTrack, elimCfg, new RuleRegistry());
+    let deployEvents = 0;
+    const banners: string[] = [];
+    const sawElims: string[] = [];
+    eng.events.on('sawbladeDeploy', () => {
+      deployEvents += 1;
+    });
+    eng.events.on('stageChanged', (ev) => banners.push(ev.label));
+    eng.events.on('eliminated', (ev) => {
+      if (ev.reason === 'sawblade') sawElims.push(ev.name);
+    });
+
+    // At t = 1.0s -> inactive, zero eliminations
+    eng.fastForwardTo(1.0);
+    expect(eng.sawblades).toHaveLength(4);
+    expect(eng.sawblades.every((s) => s.state === 'inactive')).toBe(true);
+    expect(sawElims).toHaveLength(0);
+
+    // At t = 1.6s -> deploying telegraph (non-lethal!)
+    eng.fastForwardTo(1.6);
+    expect(eng.sawblades.every((s) => s.state === 'deploying')).toBe(true);
+    expect(sawElims).toHaveLength(0);
+    expect(deployEvents).toBe(0);
+
+    // Advance past onsetTime = 2.0s -> active, sawbladeDeploy fires once, orbs get shredded
+    eng.fastForwardTo(7.5);
+    expect(eng.sawblades.every((s) => s.state === 'active')).toBe(true);
+    expect(deployEvents).toBe(1);
+    expect(banners).toContain('SAWBLADES DEPLOYED');
+    expect(sawElims.length).toBeGreaterThan(0);
+
+    // Guardrail #5: shrinking count live immediately shrinks unified engine.sawblades
+    eng.syncRules(
+      elimCfg.rules.map((r) =>
+        r.id === 'sawblades' ? { ...r, params: { ...r.params, count: 2 } } : r,
+      ),
+    );
+    expect(eng.sawblades).toHaveLength(2);
+    eng.dispose();
+
+    // 4. Guardrail #3: onsetTime === 0 fires sawbladeDeploy cleanly once on first step,
+    //    and all rails stay strictly clear of spawn & walls across vertical + horizontal arenas
+    for (const presetId of ['abyssal-plunge', 'gravity-chamber', 'hydraulic-crusher'] as const) {
+      for (const orient of ['auto', 'horizontal', 'vertical'] as const) {
+        const cfg = makeConfig(
+          ['sawblades'],
+          {
+            count: 20,
+            seed: 404,
+            presetId,
+            appendages: { legged: false, miniWheel: false, wings: false },
+          },
+          {
+            sawblades: {
+              count: 6,
+              onsetTime: 0,
+              radiusPx: 52, // max size (1.3m)
+              patrolSpeed: 1.8,
+              railSpan: 0.8, // max rail span
+              orientation: encodeSawbladeOrientation(orient),
+            },
+          },
+        );
+        const testEng = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+        let deploys = 0;
+        testEng.events.on('sawbladeDeploy', () => {
+          deploys += 1;
+        });
+        testEng.stepFixed();
+        testEng.stepFixed();
+        expect(deploys).toBe(1);
+        expect(testEng.sawblades).toHaveLength(6);
+
+        const b = testEng.arena.bounds;
+        const sp = testEng.arena.spawn;
+        for (const saw of testEng.sawblades) {
+          const endX = saw.originX + saw.axisX * saw.travel;
+          const endY = saw.originY + saw.axisY * saw.travel;
+          const minMargin = saw.radius + 0.5 - 1e-4;
+          for (const [px, py] of [
+            [saw.originX, saw.originY],
+            [endX, endY],
+          ] as const) {
+            expect(px).toBeGreaterThanOrEqual(b.minX + minMargin);
+            expect(px).toBeLessThanOrEqual(b.maxX - minMargin);
+            expect(py).toBeGreaterThanOrEqual(b.minY + minMargin);
+            expect(py).toBeLessThanOrEqual(b.maxY - minMargin);
+            // Strictly outside spawn chamber
+            const insideSpawn =
+              px >= sp.minX && px <= sp.maxX && py >= sp.minY && py <= sp.maxY;
+            expect(insideSpawn).toBe(false);
+          }
+        }
+        testEng.dispose();
+      }
+    }
   });
 });

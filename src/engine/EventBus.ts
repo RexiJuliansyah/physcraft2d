@@ -47,6 +47,7 @@ export interface SimEventMap {
     ny: number;
     colorHex: number;
   };
+  sawbladeDeploy: { readonly count: number };
   stageChanged: { stage: number; label: string; triggerSlowMo: boolean };
   winnerFound: { entityId: number; name: string; colorHex: number; simTime: number; seed: number };
 }

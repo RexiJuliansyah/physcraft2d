@@ -8,6 +8,7 @@ import { TimelineScheduler } from './TimelineScheduler';
 import {
   FIXED_DT,
   MAX_FAST_FORWARD_TICKS,
+  MAX_SAWBLADES,
   PIXELS_PER_METER,
   clamp,
   sanitizeConfig,
@@ -27,6 +28,7 @@ import type {
   RuleContext,
   RulePlugin,
   RuleStackConfig,
+  SawbladeObstacle,
   SimConfig,
   SimulationView,
   TimelineEvent,
@@ -46,7 +48,7 @@ export interface RuleRunner {
   load(config: RuleStackConfig): void;
   isEnabled(id: RuleConfigEntry['id']): boolean;
   hasEliminationRule(): boolean;
-  syncConfig(config: RuleStackConfig): void;
+  syncConfig(config: RuleStackConfig, ctx?: RuleContext): void;
   syncWorldGravity?(world: RapierWorld | null, simTime: number, baseGravity: number): void;
   onInit(ctx: RuleContext): void;
   onPreStep(ctx: RuleContext): void;
@@ -97,6 +99,8 @@ export class SimulationEngine implements SimulationView {
   private readonly pendingRadius = new Map<number, number>();
   /** Per-(entityId, padId) deterministic cooldown map keyed by `entityId * 4096 + padId`. */
   private readonly boostPadCooldowns = new Map<number, number>();
+  /** Guardrail #2: reusable zero-allocation unified buffer of stage + rule sawblades (cap 16). */
+  private readonly mergedSawblades: SawbladeObstacle[] = [];
 
   private constructor(
     private readonly arenaFactory: ArenaFactory,
@@ -132,6 +136,9 @@ export class SimulationEngine implements SimulationView {
   }
   get boostPads(): readonly BoostPadObstacle[] {
     return this.arena.boostPads;
+  }
+  get sawblades(): readonly SawbladeObstacle[] {
+    return this.mergedSawblades;
   }
   get tick(): number {
     return this.tickCount;
@@ -235,6 +242,7 @@ export class SimulationEngine implements SimulationView {
       this.rules.load(this.cfg.rules);
       this.rules.onInit(this.buildRuleContext(world, arena));
     }
+    this.refreshMergedSawblades();
   }
 
   dispose(): void {
@@ -271,7 +279,11 @@ export class SimulationEngine implements SimulationView {
 
   syncRules(rules: RuleStackConfig): void {
     this.cfg = sanitizeConfig({ ...this.cfg, rules });
-    this.rules?.syncConfig(this.cfg.rules);
+    const ctx =
+      this.world && this.currentArena
+        ? this.buildRuleContext(this.world, this.currentArena)
+        : undefined;
+    this.rules?.syncConfig(this.cfg.rules, ctx);
     if (this.world) {
       if (this.rules?.syncWorldGravity) {
         this.rules.syncWorldGravity(this.world, this.simTime, this.cfg.gravity);
@@ -282,6 +294,7 @@ export class SimulationEngine implements SimulationView {
     const risingLavaEnabled =
       this.cfg.rules.find((r) => r.id === 'rising-lava')?.enabled ?? false;
     this.entityManager.setSurvivalRanking(risingLavaEnabled);
+    this.refreshMergedSawblades();
   }
 
   // ---------------------------------------------------------------------------
@@ -333,10 +346,18 @@ export class SimulationEngine implements SimulationView {
     this.processQueuedEvents(ctx);
     this.flushDeferredWorldMutations(world);
 
-    this.entityManager.syncCurrent(world, this.hazards, arena.gateZoneY, arena.pistons);
+    this.refreshMergedSawblades();
+    this.entityManager.syncCurrent(
+      world,
+      this.hazards,
+      arena.gateZoneY,
+      arena.pistons,
+      this.mergedSawblades,
+    );
     // Guardrail #2: post-step geometric pinch crush safety pass
     this.detectCrushedOrbs(arena);
     this.applyBoostPads(world, arena);
+    this.detectSawbladeSlices();
     this.rules?.onPostStep(ctx);
     this.flushDeferredWorldMutations(world);
 
@@ -456,6 +477,54 @@ export class SimulationEngine implements SimulationView {
       const mass = body.mass();
       const stepDv = clamp(dvx * 0.22, -0.45, 0.38);
       body.applyImpulse({ x: stepDv * mass, y: 0 }, true);
+    }
+  }
+
+  /**
+   * Guardrail #2: refreshes the single pre-allocated unified `mergedSawblades` buffer
+   * (`arena.sawblades` + rule-spawned sawblades, capped at `MAX_SAWBLADES = 16`, zero allocations).
+   */
+  private refreshMergedSawblades(): void {
+    const buf = this.mergedSawblades;
+    buf.length = 0;
+    const arenaSaws = this.currentArena?.sawblades;
+    if (arenaSaws) {
+      for (let i = 0; i < arenaSaws.length && buf.length < MAX_SAWBLADES; i++) {
+        buf.push(arenaSaws[i] as SawbladeObstacle);
+      }
+    }
+    const ruleSaws = this.hazards.sawblades;
+    if (ruleSaws) {
+      for (let i = 0; i < ruleSaws.length && buf.length < MAX_SAWBLADES; i++) {
+        buf.push(ruleSaws[i] as SawbladeObstacle);
+      }
+    }
+  }
+
+  /**
+   * Pure deterministic geometric circle-circle slice elimination against all `'active'` sawblades
+   * (both stage-placed and rule-spawned). Iterates alive entities in ascending `id` order.
+   */
+  private detectSawbladeSlices(): void {
+    const saws = this.mergedSawblades;
+    if (saws.length === 0) return;
+
+    const entities = this.entityManager.all;
+    for (let ei = 0; ei < entities.length; ei++) {
+      const e = entities[ei] as EntityRecord;
+      if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+      const orbR = e.radius * 0.65;
+      for (let si = 0; si < saws.length; si++) {
+        const saw = saws[si] as SawbladeObstacle;
+        if (saw.state !== 'active') continue;
+        const dx = e.x - saw.x;
+        const dy = e.y - saw.y;
+        const hitR = saw.radius + orbR;
+        if (dx * dx + dy * dy <= hitR * hitR) {
+          this.queueEntityRemoval(e.id, 'sawblade');
+          break;
+        }
+      }
     }
   }
 
@@ -664,7 +733,10 @@ export class SimulationEngine implements SimulationView {
     if (this.winnerRecord !== null) return;
     const arena = this.currentArena;
     const arenaSelfTerminates =
-      arena !== null && (arena.finishLineX !== null || arena.pistons.some((p) => p.crushesOrbs));
+      arena !== null &&
+      (arena.finishLineX !== null ||
+        arena.pistons.some((p) => p.crushesOrbs) ||
+        arena.sawblades.length > 0);
     if (!this.rules?.hasEliminationRule() && !arenaSelfTerminates) return;
     if (this.entityManager.all.length <= 1) return;
 

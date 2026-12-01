@@ -7,7 +7,13 @@
  *
  * Guardrail: Pure ES2022 only — NO DOM, React, PixiJS, Zustand, Math.random, or Date.now.
  */
-import { FIXED_DT, clamp, decodeBlackHoleMode, encodeBlackHoleMode } from '../engine/constants';
+import {
+  FIXED_DT,
+  MAX_SAWBLADES,
+  clamp,
+  decodeBlackHoleMode,
+  encodeBlackHoleMode,
+} from '../engine/constants';
 import { computePistonPhase01, isCrusherInCrushWindow } from '../obstacles/ProceduralTrackGen';
 import type {
   Arena,
@@ -23,6 +29,8 @@ import type {
   LaserSweeperViewState,
   LavaDirection,
   PistonObstacle,
+  SawbladeObstacle,
+  SawbladeState,
   SimulationView,
   SuddenDeathGateRenderState,
   TimelineEvent,
@@ -49,6 +57,20 @@ export const SCRUB_GRAVITY_FLIP_STRIDE = 4;
 export const SCRUB_LASER_STRIDE = 10;
 /** Piston floats per frame per piston: [x, y]. */
 export const SCRUB_PISTON_STRIDE = 2;
+/** Sawblade floats per frame per sawblade: [x, y, monotonicAngle]. */
+export const SCRUB_SAWBLADE_STRIDE = 3;
+
+function encodeSawbladeStateCode(state: SawbladeState | undefined): number {
+  if (state === 'deploying') return 1;
+  if (state === 'active') return 2;
+  return 0;
+}
+
+function decodeSawbladeStateCode(code: number | undefined): SawbladeState {
+  if (code === 1) return 'deploying';
+  if (code === 2) return 'active';
+  return 'inactive';
+}
 
 function encodeGravityFlipPhaseCode(gf: GravityFlipViewState | null): number {
   if (!gf || !gf.active) return 0;
@@ -111,17 +133,35 @@ export interface ScrubEntityMeta {
   readonly phaseOffset: number;
 }
 
+/** Static per-sawblade rail & geometry metadata (stored once per cache/chunk). */
+export interface ScrubSawbladeMeta {
+  readonly id: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly axisX: number;
+  readonly axisY: number;
+  readonly travel: number;
+  readonly patrolSpeed: number;
+  readonly phaseOffset: number;
+  readonly radius: number;
+  readonly spinRadPerSec: number;
+}
+
 /** Zero-copy transferable frame chunk produced by the pre-bake worker. */
 export interface ScrubCacheChunk {
   readonly frameCount: number;
   readonly entityCount: number;
   readonly kinematicCount: number;
   readonly pistonCount: number;
+  readonly sawbladeCount: number;
+  readonly sawbladeMeta: readonly ScrubSawbladeMeta[];
   readonly ticks: Int32Array;
   readonly simTimes: Float32Array;
   readonly entityData: Float32Array;
   readonly spinnerAngles: Float32Array;
   readonly pistonPositions: Float32Array;
+  readonly sawbladeState: Uint8Array;
+  readonly sawbladePos: Float32Array;
   readonly gateData: Float32Array;
   readonly blackHoleData: Float32Array;
   readonly blackHoleMode: Uint8Array;
@@ -145,6 +185,8 @@ export interface ScrubCacheInit {
   readonly entityCount: number;
   readonly kinematicCount: number;
   readonly pistonCount?: number;
+  readonly sawbladeCount?: number;
+  readonly sawbladeMeta?: readonly ScrubSawbladeMeta[];
   readonly survivalRanking: boolean;
 }
 
@@ -153,6 +195,7 @@ export interface ScrubViewScratch {
   readonly entities: EntityRecord[];
   readonly kinematics: KinematicObstacle[];
   readonly pistons: PistonObstacle[];
+  readonly sawblades: SawbladeObstacle[];
   readonly arena: Arena;
   readonly ranking: number[];
   readonly seenTop: Uint8Array;
@@ -195,6 +238,29 @@ export function extractEntityMeta(entities: readonly EntityRecord[]): ScrubEntit
   return meta;
 }
 
+export function extractSawbladeMeta(
+  sawblades: readonly SawbladeObstacle[],
+): ScrubSawbladeMeta[] {
+  const n = Math.min(MAX_SAWBLADES, sawblades.length);
+  const meta: ScrubSawbladeMeta[] = new Array<ScrubSawbladeMeta>(n);
+  for (let i = 0; i < n; i++) {
+    const s = sawblades[i] as SawbladeObstacle;
+    meta[i] = {
+      id: s.id,
+      originX: s.originX,
+      originY: s.originY,
+      axisX: s.axisX,
+      axisY: s.axisY,
+      travel: s.travel,
+      patrolSpeed: s.patrolSpeed,
+      phaseOffset: s.phaseOffset,
+      radius: s.radius,
+      spinRadPerSec: s.spinRadPerSec,
+    };
+  }
+  return meta;
+}
+
 /** Returns underlying ArrayBuffers of a chunk for zero-copy `postMessage(..., transfer)`. */
 export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[] {
   const buffers: ArrayBuffer[] = [
@@ -224,6 +290,13 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
   if (chunk.pistonPositions.byteLength > 0) {
     buffers.push(chunk.pistonPositions.buffer as ArrayBuffer);
   }
+  // Guardrail #2: skip zero-byte sawblade buffers when sawbladeCount === 0
+  if (chunk.sawbladeState.byteLength > 0) {
+    buffers.push(chunk.sawbladeState.buffer as ArrayBuffer);
+  }
+  if (chunk.sawbladePos.byteLength > 0) {
+    buffers.push(chunk.sawbladePos.buffer as ArrayBuffer);
+  }
   return buffers;
 }
 
@@ -235,14 +308,18 @@ export class ScrubChunkBuilder {
   private readonly entityCount: number;
   private readonly kinematicCount: number;
   private readonly pistonCount: number;
+  private readonly sawbladeCount: number;
   private readonly capacity: number;
   private count = 0;
 
+  private sawbladeMeta: ScrubSawbladeMeta[] = [];
   private ticks: Int32Array;
   private simTimes: Float32Array;
   private entityData: Float32Array;
   private spinnerAngles: Float32Array;
   private pistonPositions: Float32Array;
+  private sawbladeState: Uint8Array;
+  private sawbladePos: Float32Array;
   private gateData: Float32Array;
   private blackHoleData: Float32Array;
   private blackHoleMode: Uint8Array;
@@ -266,10 +343,12 @@ export class ScrubChunkBuilder {
     kinematicCount: number,
     capacity = SCRUB_CHUNK_FRAMES,
     pistonCount = 0,
+    sawbladeCount = 0,
   ) {
     this.entityCount = Math.max(0, entityCount);
     this.kinematicCount = Math.max(0, kinematicCount);
     this.pistonCount = Math.max(0, pistonCount);
+    this.sawbladeCount = clamp(Math.round(sawbladeCount), 0, MAX_SAWBLADES);
     this.capacity = Math.max(1, capacity);
 
     this.ticks = new Int32Array(this.capacity);
@@ -277,6 +356,10 @@ export class ScrubChunkBuilder {
     this.entityData = new Float32Array(this.capacity * this.entityCount * SCRUB_ENTITY_STRIDE);
     this.spinnerAngles = new Float32Array(this.capacity * this.kinematicCount);
     this.pistonPositions = new Float32Array(this.capacity * this.pistonCount * SCRUB_PISTON_STRIDE);
+    this.sawbladeState = new Uint8Array(this.capacity * this.sawbladeCount);
+    this.sawbladePos = new Float32Array(
+      this.capacity * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE,
+    );
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
@@ -344,6 +427,32 @@ export class ScrubChunkBuilder {
         const off = pBase + i * SCRUB_PISTON_STRIDE;
         this.pistonPositions[off] = ps.x;
         this.pistonPositions[off + 1] = ps.y;
+      }
+    }
+
+    if (this.sawbladeCount > 0) {
+      const saws = view.sawblades;
+      const nSaw = Math.min(this.sawbladeCount, saws.length);
+      if (this.sawbladeMeta.length === 0 && nSaw > 0) {
+        this.sawbladeMeta = extractSawbladeMeta(saws).slice(0, this.sawbladeCount);
+      }
+      const stBase = f * this.sawbladeCount;
+      const posBase = f * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE;
+      for (let i = 0; i < this.sawbladeCount; i++) {
+        const saw = i < nSaw ? saws[i] : undefined;
+        const off = posBase + i * SCRUB_SAWBLADE_STRIDE;
+        if (saw) {
+          this.sawbladeState[stBase + i] = encodeSawbladeStateCode(saw.state);
+          this.sawbladePos[off] = saw.x;
+          this.sawbladePos[off + 1] = saw.y;
+          // Monotonic angle (no % 2pi wrap) for smooth ScrubCache interpolation
+          this.sawbladePos[off + 2] = saw.angle;
+        } else {
+          this.sawbladeState[stBase + i] = 0;
+          this.sawbladePos[off] = 0;
+          this.sawbladePos[off + 1] = 0;
+          this.sawbladePos[off + 2] = 0;
+        }
       }
     }
 
@@ -477,6 +586,8 @@ export class ScrubChunkBuilder {
       entityCount: this.entityCount,
       kinematicCount: this.kinematicCount,
       pistonCount: this.pistonCount,
+      sawbladeCount: this.sawbladeCount,
+      sawbladeMeta: this.sawbladeCount > 0 ? this.sawbladeMeta.slice() : [],
       ticks: exact ? this.ticks : this.ticks.slice(0, n),
       simTimes: exact ? this.simTimes : this.simTimes.slice(0, n),
       entityData: exact
@@ -488,6 +599,12 @@ export class ScrubChunkBuilder {
       pistonPositions: exact
         ? this.pistonPositions
         : this.pistonPositions.slice(0, n * this.pistonCount * SCRUB_PISTON_STRIDE),
+      sawbladeState: exact
+        ? this.sawbladeState
+        : this.sawbladeState.slice(0, n * this.sawbladeCount),
+      sawbladePos: exact
+        ? this.sawbladePos
+        : this.sawbladePos.slice(0, n * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE),
       gateData: exact ? this.gateData : this.gateData.slice(0, n * SCRUB_GATE_STRIDE),
       blackHoleData: exact
         ? this.blackHoleData
@@ -517,6 +634,10 @@ export class ScrubChunkBuilder {
     this.entityData = new Float32Array(this.capacity * this.entityCount * SCRUB_ENTITY_STRIDE);
     this.spinnerAngles = new Float32Array(this.capacity * this.kinematicCount);
     this.pistonPositions = new Float32Array(this.capacity * this.pistonCount * SCRUB_PISTON_STRIDE);
+    this.sawbladeState = new Uint8Array(this.capacity * this.sawbladeCount);
+    this.sawbladePos = new Float32Array(
+      this.capacity * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE,
+    );
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
@@ -557,8 +678,10 @@ export class ScrubCache {
   readonly entityCount: number;
   readonly kinematicCount: number;
   readonly pistonCount: number;
+  readonly sawbladeCount: number;
   readonly survivalRanking: boolean;
 
+  private sawbladeMeta: ScrubSawbladeMeta[];
   private readonly chunks: ScrubCacheChunk[] = [];
   private readonly chunkStartIndex: number[] = [];
   private totalFrames = 0;
@@ -573,6 +696,8 @@ export class ScrubCache {
     this.entityCount = Math.max(0, init.entityCount);
     this.kinematicCount = Math.max(0, init.kinematicCount);
     this.pistonCount = Math.max(0, init.pistonCount ?? 0);
+    this.sawbladeCount = clamp(Math.round(init.sawbladeCount ?? 0), 0, MAX_SAWBLADES);
+    this.sawbladeMeta = init.sawbladeMeta ? init.sawbladeMeta.slice(0, this.sawbladeCount) : [];
     this.survivalRanking = init.survivalRanking;
   }
 
@@ -611,12 +736,18 @@ export class ScrubCache {
       this.maxBufferedSec = lastTime;
     }
 
+    if (this.sawbladeMeta.length === 0 && chunk.sawbladeMeta.length > 0) {
+      this.sawbladeMeta = chunk.sawbladeMeta.slice(0, Math.max(this.sawbladeCount, chunk.sawbladeCount));
+    }
+
     this.totalBytes +=
       chunk.ticks.byteLength +
       chunk.simTimes.byteLength +
       chunk.entityData.byteLength +
       chunk.spinnerAngles.byteLength +
       chunk.pistonPositions.byteLength +
+      chunk.sawbladeState.byteLength +
+      chunk.sawbladePos.byteLength +
       chunk.gateData.byteLength +
       chunk.blackHoleData.byteLength +
       chunk.blackHoleMode.byteLength +
@@ -698,6 +829,27 @@ export class ScrubCache {
       y: p.y,
     }));
 
+    const sawblades: SawbladeObstacle[] = this.sawbladeMeta.map((m) => ({
+      id: m.id,
+      kind: 'sawblade',
+      originX: m.originX,
+      originY: m.originY,
+      axisX: m.axisX,
+      axisY: m.axisY,
+      travel: m.travel,
+      patrolSpeed: m.patrolSpeed,
+      phaseOffset: m.phaseOffset,
+      radius: m.radius,
+      spinRadPerSec: m.spinRadPerSec,
+      x: m.originX,
+      y: m.originY,
+      prevX: m.originX,
+      prevY: m.originY,
+      angle: m.phaseOffset,
+      prevAngle: m.phaseOffset,
+      state: 'inactive',
+    }));
+
     const clonedArena: Arena = {
       presetId: arena.presetId,
       label: arena.label,
@@ -711,6 +863,7 @@ export class ScrubCache {
       kinematics,
       pistons,
       boostPads: arena.boostPads,
+      sawblades: arena.sawblades,
       preStep: () => {
         // Read-only visual preview arena
       },
@@ -725,6 +878,7 @@ export class ScrubCache {
       arena: clonedArena,
       pistons,
       boostPads: arena.boostPads,
+      sawblades,
       tick: 0,
       simTime: 0,
       seed: this.seed,
@@ -754,6 +908,7 @@ export class ScrubCache {
       entities,
       kinematics,
       pistons,
+      sawblades,
       arena: clonedArena,
       ranking,
       seenTop,
@@ -920,6 +1075,86 @@ export class ScrubCache {
         ps.y = py;
         ps.phase01 = computePistonPhase01(interpTime, ps.speedRadPerSec, ps.phaseOffset);
         ps.inCrushWindow = ps.crushesOrbs && isCrusherInCrushWindow(ps.phase01);
+      }
+    }
+
+    // 2.5. Sawblades (Guardrail #2: linear lerp (x, y, monotonic angle) between matching active/deploying frames)
+    const activeSawCount = Math.min(c0.chunk.sawbladeCount, c1.chunk.sawbladeCount);
+    if (activeSawCount > 0) {
+      // Lazily populate scratch.sawblades if chunks arrived after createScratch()
+      while (scratch.sawblades.length < activeSawCount && scratch.sawblades.length < this.sawbladeMeta.length) {
+        const m = this.sawbladeMeta[scratch.sawblades.length] as ScrubSawbladeMeta;
+        scratch.sawblades.push({
+          id: m.id,
+          kind: 'sawblade',
+          originX: m.originX,
+          originY: m.originY,
+          axisX: m.axisX,
+          axisY: m.axisY,
+          travel: m.travel,
+          patrolSpeed: m.patrolSpeed,
+          phaseOffset: m.phaseOffset,
+          radius: m.radius,
+          spinRadPerSec: m.spinRadPerSec,
+          x: m.originX,
+          y: m.originY,
+          prevX: m.originX,
+          prevY: m.originY,
+          angle: m.phaseOffset,
+          prevAngle: m.phaseOffset,
+          state: 'inactive',
+        });
+      }
+
+      const nSaw = Math.min(activeSawCount, scratch.sawblades.length);
+      const st0Base = c0.localIdx * c0.chunk.sawbladeCount;
+      const st1Base = c1.localIdx * c1.chunk.sawbladeCount;
+      const pos0Base = c0.localIdx * c0.chunk.sawbladeCount * SCRUB_SAWBLADE_STRIDE;
+      const pos1Base = c1.localIdx * c1.chunk.sawbladeCount * SCRUB_SAWBLADE_STRIDE;
+      const sSt0 = c0.chunk.sawbladeState;
+      const sSt1 = c1.chunk.sawbladeState;
+      const sPos0 = c0.chunk.sawbladePos;
+      const sPos1 = c1.chunk.sawbladePos;
+
+      for (let i = 0; i < nSaw; i++) {
+        const saw = scratch.sawblades[i] as SawbladeObstacle;
+        const code0 = sSt0[st0Base + i] ?? 0;
+        const code1 = sSt1[st1Base + i] ?? 0;
+        const off0 = pos0Base + i * SCRUB_SAWBLADE_STRIDE;
+        const off1 = pos1Base + i * SCRUB_SAWBLADE_STRIDE;
+
+        let sx: number;
+        let sy: number;
+        let sAngle: number;
+        let stateCode: number;
+
+        if (code0 > 0 && code0 === code1 && idx0 !== idx1) {
+          const x0 = sPos0[off0] ?? saw.originX;
+          const y0 = sPos0[off0 + 1] ?? saw.originY;
+          const a0 = sPos0[off0 + 2] ?? saw.phaseOffset;
+          const x1 = sPos1[off1] ?? x0;
+          const y1 = sPos1[off1 + 1] ?? y0;
+          const a1 = sPos1[off1 + 2] ?? a0;
+          sx = x0 + (x1 - x0) * u;
+          sy = y0 + (y1 - y0) * u;
+          sAngle = a0 + (a1 - a0) * u;
+          stateCode = code0;
+        } else {
+          const srcPos = useRightDiscrete ? sPos1 : sPos0;
+          const srcOff = useRightDiscrete ? off1 : off0;
+          sx = srcPos[srcOff] ?? saw.originX;
+          sy = srcPos[srcOff + 1] ?? saw.originY;
+          sAngle = srcPos[srcOff + 2] ?? saw.phaseOffset;
+          stateCode = useRightDiscrete ? code1 : code0;
+        }
+
+        saw.prevX = sx;
+        saw.prevY = sy;
+        saw.prevAngle = sAngle;
+        saw.x = sx;
+        saw.y = sy;
+        saw.angle = sAngle;
+        saw.state = decodeSawbladeStateCode(stateCode);
       }
     }
 

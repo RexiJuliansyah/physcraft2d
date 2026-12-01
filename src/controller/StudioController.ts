@@ -147,7 +147,7 @@ class StudioControllerImpl {
     const state = useStudioStore.getState();
 
     const renderer = new PixiRenderer();
-    const ok = await renderer.init(host, state.aspectRatio);
+    const ok = await renderer.init(host, state.aspectRatio, () => gen !== this.mountGeneration);
     if (!ok || gen !== this.mountGeneration) {
       renderer.destroy();
       return;
@@ -1244,6 +1244,12 @@ class StudioControllerImpl {
         if (speed === 'MAX') return;
         renderer.notifyLaserDeflect(ev.x, ev.y, ev.nx, ev.ny, ev.colorHex, engine.tick);
         audio.playLaserDeflect();
+      }),
+      engine.events.on('sawbladeDeploy', () => {
+        if (this.suppressRealtimeFx || this.exportAbort !== null) return;
+        const speed = useStudioStore.getState().speed;
+        if (speed === 'MAX') return;
+        audio.playSawDeploy();
       }),
       engine.events.on('eliminated', (ev) => {
         if (this.exportAbort !== null) return;

@@ -5,6 +5,7 @@ import { SuddenDeathGateRule } from './SuddenDeathGateRule';
 import { BlackHoleRule } from './BlackHoleRule';
 import { GravityFlipRule } from './GravityFlipRule';
 import { LaserSweeperRule } from './LaserSweeperRule';
+import { SawbladesRule } from './SawbladesRule';
 import { decodeBlackHoleMode, decodeLaserSweeperMode } from '../engine/constants';
 import type {
   BlackHoleViewState,
@@ -18,6 +19,7 @@ import type {
   RuleId,
   RulePlugin,
   RuleStackConfig,
+  SawbladeObstacle,
   SuddenDeathGateRenderState,
 } from '../engine/types';
 
@@ -37,6 +39,8 @@ export function createRulePlugin(entry: RuleConfigEntry): RulePlugin {
       return new GravityFlipRule(entry.enabled, entry.params);
     case 'laserSweeper':
       return new LaserSweeperRule(entry.enabled, entry.params);
+    case 'sawblades':
+      return new SawbladesRule(entry.enabled, entry.params);
   }
 }
 
@@ -56,7 +60,11 @@ export class RuleRegistry {
   }
 
   hasEliminationRule(): boolean {
-    if (this.isEnabled('rising-lava') || this.isEnabled('sudden-death-gate')) {
+    if (
+      this.isEnabled('rising-lava') ||
+      this.isEnabled('sudden-death-gate') ||
+      this.isEnabled('sawblades')
+    ) {
       return true;
     }
     const bh = this.plugins.find((r) => r.id === 'blackHole');
@@ -68,15 +76,17 @@ export class RuleRegistry {
   }
 
   /** Apply live toggle/parameter changes without resetting the physics world. */
-  syncConfig(config: RuleStackConfig): void {
+  syncConfig(config: RuleStackConfig, ctx?: RuleContext): void {
     for (const plugin of this.plugins) {
       const next = config.find((c) => c.id === plugin.id);
       if (!next) {
         plugin.enabled = false;
+        if (ctx) plugin.onConfigSync?.(ctx);
         continue;
       }
       plugin.enabled = next.enabled;
       plugin.params = { ...next.params };
+      if (ctx) plugin.onConfigSync?.(ctx);
     }
   }
 
@@ -126,6 +136,7 @@ export class RuleRegistry {
     let blackHole: BlackHoleViewState | null = null;
     let gravityFlip: GravityFlipViewState | null = null;
     let laserSweeper: LaserSweeperViewState | null = null;
+    let sawblades: readonly SawbladeObstacle[] | undefined;
 
     for (const p of this.plugins) {
       const info = p.getHazardLevel?.();
@@ -145,6 +156,8 @@ export class RuleRegistry {
         gravityFlip = info.gravityFlip ?? null;
       } else if (p.id === 'laserSweeper') {
         laserSweeper = info.laserSweeper ?? null;
+      } else if (p.id === 'sawblades') {
+        sawblades = info.sawblades;
       }
     }
 
@@ -159,6 +172,7 @@ export class RuleRegistry {
       blackHole,
       gravityFlip,
       laserSweeper,
+      ...(sawblades && sawblades.length > 0 ? { sawblades } : {}),
     };
   }
 }

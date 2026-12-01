@@ -27,6 +27,9 @@ import type {
   RuleConfigEntry,
   RuleId,
   RuleStackConfig,
+  SawbladeOrientationCode,
+  SawbladeOrientationSetting,
+  SawbladesRuleParams,
   SimConfig,
   WatermarkPosition,
 } from './types';
@@ -38,6 +41,8 @@ export const FIXED_DT = 1 / 60;
 export const PIXELS_PER_METER = 40;
 
 export const MAX_ENTITIES = 500;
+/** Hard pool ceiling for unified stage-placed + rule-spawned Circular Sawblades. */
+export const MAX_SAWBLADES = 16;
 
 /** Maximum ticks allowed in a single fast-forward call (safety cap: 5 simulated minutes). */
 export const MAX_FAST_FORWARD_TICKS = 60 * 300;
@@ -429,6 +434,89 @@ export function decodeLaserSweeperParams(
   };
 }
 
+/** Bounds for Rule Plugin #8: Circular Sawblades (`sawblades`). */
+export const SAWBLADES_LIMITS = {
+  count: { min: 1, max: 6, step: 1 },
+  onsetTime: { min: 0, max: 120, step: 1 },
+  radiusPx: { min: 20, max: 52, step: 2 },
+  patrolSpeed: { min: 0, max: 4.0, step: 0.2 },
+  railSpan: { min: 0.0, max: 0.8, step: 0.05 },
+  orientation: { min: 0, max: 2, step: 1 },
+} as const;
+
+export const DEFAULT_SAWBLADES_PARAMS: Readonly<SawbladesRuleParams> = {
+  count: 3,
+  onsetTime: 4,
+  radiusPx: 32,
+  patrolSpeed: 1.6,
+  railSpan: 0.45,
+  orientation: 0,
+};
+
+export function encodeSawbladeOrientation(
+  setting: SawbladeOrientationSetting,
+): SawbladeOrientationCode {
+  if (setting === 'horizontal') return 1;
+  if (setting === 'vertical') return 2;
+  return 0;
+}
+
+export function decodeSawbladeOrientation(raw: number | undefined): SawbladeOrientationSetting {
+  if (raw === undefined || !Number.isFinite(raw)) return 'auto';
+  const code = Math.round(raw);
+  if (code === 1) return 'horizontal';
+  if (code === 2) return 'vertical';
+  return 'auto';
+}
+
+export function decodeSawbladeOrientationCode(raw: number | undefined): SawbladeOrientationCode {
+  if (raw === undefined || !Number.isFinite(raw)) return 0;
+  const code = Math.round(raw);
+  if (code === 1) return 1;
+  if (code === 2) return 2;
+  return 0;
+}
+
+export function decodeSawbladesParams(
+  params: Readonly<Record<string, number>> | undefined,
+): SawbladesRuleParams {
+  const L = SAWBLADES_LIMITS;
+  const readNum = (key: string, fallback: number): number => {
+    const v = params?.[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  };
+  const count = Math.round(clamp(readNum('count', DEFAULT_SAWBLADES_PARAMS.count), L.count.min, L.count.max));
+  const onsetTime = clamp(
+    readNum('onsetTime', DEFAULT_SAWBLADES_PARAMS.onsetTime),
+    L.onsetTime.min,
+    L.onsetTime.max,
+  );
+  const radiusPx = clamp(
+    readNum('radiusPx', DEFAULT_SAWBLADES_PARAMS.radiusPx),
+    L.radiusPx.min,
+    L.radiusPx.max,
+  );
+  const patrolSpeed =
+    Math.round(
+      clamp(
+        readNum('patrolSpeed', DEFAULT_SAWBLADES_PARAMS.patrolSpeed),
+        L.patrolSpeed.min,
+        L.patrolSpeed.max,
+      ) * 100,
+    ) / 100;
+  const railSpan =
+    Math.round(
+      clamp(
+        readNum('railSpan', DEFAULT_SAWBLADES_PARAMS.railSpan),
+        L.railSpan.min,
+        L.railSpan.max,
+      ) * 100,
+    ) / 100;
+  const orientation = decodeSawbladeOrientationCode(params?.['orientation']);
+
+  return { count, onsetTime, radiusPx, patrolSpeed, railSpan, orientation };
+}
+
 export const RULE_CATALOG: readonly RuleMetadata[] = [
   {
     id: 'rising-lava',
@@ -522,6 +610,20 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'dualEmitter', label: 'Dual Emitter', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
       { key: 'mountWall', label: 'Wall', min: 0, max: 4, step: 1, defaultValue: 0, unit: '' },
       { key: 'anchorPos', label: 'Anchor', min: 0, max: 0.9, step: 0.05, defaultValue: 0, unit: '' },
+    ],
+  },
+  {
+    id: 'sawblades',
+    label: 'Circular Sawblades',
+    accentHex: '#F97316',
+    defaultEnabled: false,
+    params: [
+      { key: 'count', label: 'Count', min: 1, max: 6, step: 1, defaultValue: 3, unit: '' },
+      { key: 'onsetTime', label: 'Onset', min: 0, max: 120, step: 1, defaultValue: 4, unit: 's' },
+      { key: 'radiusPx', label: 'Size', min: 20, max: 52, step: 2, defaultValue: 32, unit: 'px' },
+      { key: 'patrolSpeed', label: 'Patrol Speed', min: 0, max: 4.0, step: 0.2, defaultValue: 1.6, unit: 'rad/s' },
+      { key: 'railSpan', label: 'Rail Span', min: 0.0, max: 0.8, step: 0.05, defaultValue: 0.45, unit: '' },
+      { key: 'orientation', label: 'Rail', min: 0, max: 2, step: 1, defaultValue: 0, unit: '' },
     ],
   },
 ];
@@ -662,6 +764,14 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
       params['dualEmitter'] = decoded.dualEmitter ? 1 : 0;
       params['mountWall'] = encodeLaserMountSetting(decoded.mountWall);
       params['anchorPos'] = decoded.anchorPos;
+    } else if (entry.id === 'sawblades') {
+      const decoded = decodeSawbladesParams(params);
+      params['count'] = decoded.count;
+      params['onsetTime'] = decoded.onsetTime;
+      params['radiusPx'] = decoded.radiusPx;
+      params['patrolSpeed'] = decoded.patrolSpeed;
+      params['railSpan'] = decoded.railSpan;
+      params['orientation'] = decoded.orientation;
     }
   }
   return { id: entry.id, enabled: entry.enabled, params };

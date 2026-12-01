@@ -110,6 +110,8 @@ export class TimelinePrebaker {
             entityCount: msg.entityCount,
             kinematicCount: msg.kinematicCount,
             pistonCount: msg.pistonCount,
+            sawbladeCount: msg.sawbladeCount,
+            sawbladeMeta: msg.sawbladeMeta,
             survivalRanking: msg.survivalRanking,
           });
           break;

@@ -380,11 +380,15 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         entityCount: 0,
         kinematicCount: 0,
         pistonCount: 0,
+        sawbladeCount: 0,
+        sawbladeMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
         spinnerAngles: new Float32Array(0),
         pistonPositions: new Float32Array(0),
+        sawbladeState: new Uint8Array(0),
+        sawbladePos: new Float32Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array([
           0, 0, 0, 0, 0, 0,
@@ -810,11 +814,15 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         entityCount: 0,
         kinematicCount: 0,
         pistonCount: 0,
+        sawbladeCount: 0,
+        sawbladeMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
         spinnerAngles: new Float32Array(0),
         pistonPositions: new Float32Array(0),
+        sawbladeState: new Uint8Array(0),
+        sawbladePos: new Float32Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array(2 * 6),
         blackHoleMode: new Uint8Array([0, 0]),
@@ -850,11 +858,15 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         entityCount: 0,
         kinematicCount: 0,
         pistonCount: 0,
+        sawbladeCount: 0,
+        sawbladeMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
         spinnerAngles: new Float32Array(0),
         pistonPositions: new Float32Array(0),
+        sawbladeState: new Uint8Array(0),
+        sawbladePos: new Float32Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array(2 * 6),
         blackHoleMode: new Uint8Array([0, 0]),
@@ -887,6 +899,120 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
       expect(postFlip?.gravityFlip?.effectiveGravityY).toBeCloseTo(3.0, 4);
     } finally {
       engine.dispose();
+    }
+  });
+
+  it('incurs 0 extra bytes when sawblades disabled and interpolates sawblade (x, y, monotonic angle) cleanly across matching frames', async () => {
+    // 1. Disabled sawblades -> 0 bytes allocated & skipped in collectChunkTransferables
+    const disabledCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 101,
+      count: 10,
+      appendages: { legged: false, miniWheel: false, wings: false },
+    };
+    const engOff = await SimulationEngine.create(buildProceduralTrack, disabledCfg, new RuleRegistry());
+    try {
+      const builderOff = new ScrubChunkBuilder(engOff.entities.length, engOff.arena.kinematics.length, 4, 0, 0);
+      builderOff.captureFrame(engOff);
+      const chunkOff = builderOff.flush();
+      expect(chunkOff).not.toBeNull();
+      if (!chunkOff) return;
+      expect(chunkOff.sawbladeCount).toBe(0);
+      expect(chunkOff.sawbladeState.byteLength).toBe(0);
+      expect(chunkOff.sawbladePos.byteLength).toBe(0);
+      const transfersOff = collectChunkTransferables(chunkOff);
+      expect(transfersOff).not.toContain(chunkOff.sawbladeState.buffer);
+      expect(transfersOff).not.toContain(chunkOff.sawbladePos.buffer);
+    } finally {
+      engOff.dispose();
+    }
+
+    // 2. Enabled sawblades -> prebake captures sawbladeMeta, smoothly interpolates active patrol & monotonic spin,
+    //    populates prevX/prevY/prevAngle, and snaps across state changes.
+    const enabledCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 20,
+      presetId: 'gravity-chamber',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) =>
+        r.id === 'sawblades'
+          ? {
+              ...r,
+              enabled: true,
+              params: {
+                count: 3,
+                onsetTime: 2,
+                radiusPx: 36,
+                patrolSpeed: 2.0,
+                railSpan: 0.5,
+                orientation: 0,
+              },
+            }
+          : { ...r, enabled: false },
+      ),
+    };
+
+    const msgs: PrebakeWorkerResponse[] = [];
+    await runPrebakeJob(
+      { type: 'start', jobId: 77, simConfig: enabledCfg, maxTicks: 240, sampleStrideTicks: 12 },
+      (m) => msgs.push(m),
+    );
+    const initMsg = msgs.find((m) => m.type === 'init');
+    expect(initMsg?.type).toBe('init');
+    if (initMsg?.type !== 'init') return;
+    expect(initMsg.sawbladeCount).toBe(3);
+    expect(initMsg.sawbladeMeta).toHaveLength(3);
+
+    const cache = new ScrubCache({
+      seed: initMsg.seed,
+      entityCount: initMsg.entityCount,
+      kinematicCount: initMsg.kinematicCount,
+      pistonCount: initMsg.pistonCount,
+      sawbladeCount: initMsg.sawbladeCount,
+      sawbladeMeta: initMsg.sawbladeMeta,
+      survivalRanking: initMsg.survivalRanking,
+    });
+    for (const m of msgs) {
+      if (m.type === 'chunk') cache.appendChunk(m.chunk);
+    }
+
+    const engOn = await SimulationEngine.create(buildProceduralTrack, enabledCfg, new RuleRegistry());
+    try {
+      const scratch = cache.createScratch(
+        engOn.arena,
+        extractEntityMeta(engOn.entities),
+        engOn.cloneTimelineEvents(),
+      );
+
+      // Before deploy (t = 0.4s) -> inactive
+      const pre = cache.materializeSimulationView(0.4, scratch);
+      expect(pre?.sawblades).toHaveLength(3);
+      expect(pre?.sawblades[0]?.state).toBe('inactive');
+
+      // Deploying telegraph (t = 1.6s) -> deploying
+      const dep = cache.materializeSimulationView(1.6, scratch);
+      expect(dep?.sawblades[0]?.state).toBe('deploying');
+
+      // Active frames (t = 2.4s & t = 2.6s) -> midpoint 2.5s interpolates (x, y, monotonic angle) + sets prev*
+      const v0 = cache.materializeSimulationView(2.4, scratch);
+      const x0 = v0?.sawblades[0]?.x ?? 0;
+      const a0 = v0?.sawblades[0]?.angle ?? 0;
+      const v1 = cache.materializeSimulationView(2.6, scratch);
+      const x1 = v1?.sawblades[0]?.x ?? 0;
+      const a1 = v1?.sawblades[0]?.angle ?? 0;
+      const mid = cache.materializeSimulationView(2.5, scratch);
+      const midSaw = mid?.sawblades[0];
+      expect(midSaw?.state).toBe('active');
+      expect(midSaw?.x).toBeCloseTo((x0 + x1) * 0.5, 4);
+      expect(midSaw?.angle).toBeCloseTo((a0 + a1) * 0.5, 4);
+      expect(midSaw?.prevX).toBe(midSaw?.x);
+      expect(midSaw?.prevY).toBe(midSaw?.y);
+      expect(midSaw?.prevAngle).toBe(midSaw?.angle);
+      // Monotonic angle increased by ~2.8 rad over 0.2s (14 rad/s) with zero wrap glitch
+      expect(Math.abs(a1 - a0)).toBeGreaterThan(2.0);
+    } finally {
+      engOn.dispose();
     }
   });
 });

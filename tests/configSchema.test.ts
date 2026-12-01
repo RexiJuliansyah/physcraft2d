@@ -682,4 +682,63 @@ describe('Config JSON Portability & Schema Validation', () => {
       expect(ls?.params['anchorPos']).toBe(0);
     }
   });
+
+  it('supports sawblades rule round-trip, clamps bounds, coerces string orientation, and preserves legacy v1 JSON', () => {
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 55,
+        rules: [
+          {
+            id: 'sawblades',
+            enabled: true,
+            params: {
+              count: 99, // clamps to 6
+              onsetTime: -3, // clamps to 0
+              radiusPx: 100, // clamps to 52
+              patrolSpeed: 9.5, // clamps to 4.0
+              railSpan: 1.5, // clamps to 0.8
+              orientation: 'vertical', // coerces to 2
+            },
+          },
+        ],
+      },
+    });
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const sb = parsed.bundle.simConfig.rules.find((r) => r.id === 'sawblades');
+      expect(sb).toBeDefined();
+      expect(sb?.enabled).toBe(true);
+      expect(sb?.params).toEqual({
+        count: 6,
+        onsetTime: 0,
+        radiusPx: 52,
+        patrolSpeed: 4.0,
+        railSpan: 0.8,
+        orientation: 2,
+      });
+
+      const reparsed = parseStudioConfigJson(serializeStudioConfig(parsed.bundle));
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.bundle.simConfig.rules).toEqual(parsed.bundle.simConfig.rules);
+      }
+    }
+
+    // Legacy v1 JSON without sawblades parses cleanly
+    const legacy = parseStudioConfigJson(
+      JSON.stringify({
+        version: STUDIO_CONFIG_VERSION,
+        simConfig: {
+          seed: 9421,
+          rules: [{ id: 'rising-lava', enabled: true, params: { baseSpeed: 2.8, onsetTime: 25 } }],
+        },
+      }),
+    );
+    expect(legacy.ok).toBe(true);
+    if (legacy.ok) {
+      expect(legacy.bundle.simConfig.rules.some((r) => r.id === 'sawblades')).toBe(false);
+    }
+  });
 });

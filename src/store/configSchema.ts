@@ -10,6 +10,7 @@ import {
   encodeGravityShiftDir,
   encodeLaserMountSetting,
   encodeLavaDirectionSetting,
+  encodeSawbladeOrientation,
   sanitizeAudioConfig,
   sanitizeBgImageConfig,
   sanitizeBrandingConfig,
@@ -196,6 +197,10 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
         } else if (id === 'laserSweeper' && k === 'mountWall' && typeof v === 'string') {
           if (v === 'auto' || v === 'left' || v === 'right' || v === 'top' || v === 'bottom') {
             params[k] = encodeLaserMountSetting(v);
+          }
+        } else if (id === 'sawblades' && k === 'orientation' && typeof v === 'string') {
+          if (v === 'auto' || v === 'horizontal' || v === 'vertical') {
+            params[k] = encodeSawbladeOrientation(v);
           }
         }
       }

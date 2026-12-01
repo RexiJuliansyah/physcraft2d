@@ -15,6 +15,8 @@ export type AudioCue =
   | { readonly type: 'laserFire' }
   | { readonly type: 'laserElimination' }
   | { readonly type: 'laserDeflect' }
+  | { readonly type: 'sawDeploy' }
+  | { readonly type: 'sawSlice' }
   | { readonly type: 'stageChanged'; readonly stage: number }
   | { readonly type: 'winnerFound' };
 
@@ -610,6 +612,102 @@ export function synthesizeCue(
       gain.connect(destination);
       osc.start(startTime);
       osc.stop(startTime + 0.12);
+      return osc;
+    }
+
+    case 'sawDeploy': {
+      const rumbleLevel = Math.max(0, Math.min(1, volumes.lowRumble / 100));
+      const level = Math.max(popLevel, rumbleLevel * 0.85);
+      if (level <= 0.001) return null;
+
+      // Metallic mechanical spin-up whirr (140 Hz -> 680 Hz through sweeping bandpass)
+      const osc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(140, startTime);
+      osc.frequency.exponentialRampToValueAtTime(680, startTime + 0.34);
+
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(4.5, startTime);
+      bp.frequency.setValueAtTime(360, startTime);
+      bp.frequency.exponentialRampToValueAtTime(2100, startTime + 0.34);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(level * 0.18, startTime + 0.05);
+      gain.gain.linearRampToValueAtTime(level * 0.22, startTime + 0.28);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.38);
+
+      osc.connect(bp);
+      bp.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.39);
+
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'bandpass';
+        hp.Q.setValueAtTime(2.4, startTime);
+        hp.frequency.setValueAtTime(720, startTime);
+        hp.frequency.exponentialRampToValueAtTime(2600, startTime + 0.32);
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(level * 0.11, startTime + 0.04);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.34);
+        src.connect(hp);
+        hp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.35);
+      }
+      return osc;
+    }
+
+    case 'sawSlice': {
+      if (popLevel <= 0.001) return null;
+
+      // Sharp high-energy metallic grind/shred zing (1850 Hz -> 520 Hz + bright hiss transient)
+      const osc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(1850, startTime);
+      osc.frequency.exponentialRampToValueAtTime(520, startTime + 0.1);
+
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(5.2, startTime);
+      bp.frequency.setValueAtTime(2800, startTime);
+      bp.frequency.exponentialRampToValueAtTime(980, startTime + 0.105);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.21, startTime + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.115);
+
+      osc.connect(bp);
+      bp.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.12);
+
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'bandpass';
+        hp.Q.setValueAtTime(2.6, startTime);
+        hp.frequency.setValueAtTime(3200, startTime);
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(popLevel * 0.17, startTime + 0.003);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.09);
+        src.connect(hp);
+        hp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.1);
+      }
       return osc;
     }
 

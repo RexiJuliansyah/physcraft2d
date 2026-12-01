@@ -11,6 +11,7 @@ import {
 const MAX_CONCURRENT_COLLISION_VOICES = 12;
 const MAX_CONCURRENT_BOOST_VOICES = 4;
 const MAX_CONCURRENT_LASER_VOICES = 4;
+const MAX_CONCURRENT_SAW_VOICES = 4;
 const PITCH_BAND_COOLDOWN_MS = 25;
 const MIN_COLLISION_IMPULSE = 1.6;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_MS = 45;
@@ -22,6 +23,8 @@ const BOOST_PAD_COOLDOWN_MS = 35;
 const LASER_PHASE_COOLDOWN_MS = 100;
 const LASER_ELIM_COOLDOWN_MS = 45;
 const LASER_DEFLECT_COOLDOWN_MS = 40;
+const SAW_DEPLOY_COOLDOWN_MS = 120;
+const SAW_SLICE_COOLDOWN_MS = 45;
 
 /**
  * Live Web Audio API procedural sound engine.
@@ -45,6 +48,7 @@ export class ProceduralAudioEngine {
   private activeCollisionVoices = 0;
   private activeBoostVoices = 0;
   private activeLaserVoices = 0;
+  private activeSawVoices = 0;
   private readonly bandLastPlayedMs = new Float64Array(8);
   private lastElimSoundMs = 0;
   private lastBlackHoleSlingshotMs = 0;
@@ -56,6 +60,8 @@ export class ProceduralAudioEngine {
   private lastLaserPhaseMs = 0;
   private lastLaserElimMs = 0;
   private lastLaserDeflectMs = 0;
+  private lastSawDeployMs = 0;
+  private lastSawSliceMs = 0;
   private disposed = false;
 
   private readonly onVisibilityChange = (): void => {
@@ -229,6 +235,28 @@ export class ProceduralAudioEngine {
         this.activeLaserVoices += 1;
         osc.onended = () => {
           this.activeLaserVoices = Math.max(0, this.activeLaserVoices - 1);
+        };
+      }
+      return;
+    }
+
+    if (reason === 'sawblade') {
+      if (this.config.collisionPop <= 0) return;
+      if (this.activeSawVoices >= MAX_CONCURRENT_SAW_VOICES) return;
+      if (nowMs - this.lastSawSliceMs < SAW_SLICE_COOLDOWN_MS) return;
+      this.lastSawSliceMs = nowMs;
+      const osc = synthesizeCue(
+        this.ctx,
+        this.chain.input,
+        { type: 'sawSlice' },
+        this.config,
+        this.ctx.currentTime,
+        this.noiseBuffer ?? undefined,
+      );
+      if (osc) {
+        this.activeSawVoices += 1;
+        osc.onended = () => {
+          this.activeSawVoices = Math.max(0, this.activeSawVoices - 1);
         };
       }
       return;
@@ -428,6 +456,32 @@ export class ProceduralAudioEngine {
         this.activeLaserVoices = Math.max(0, this.activeLaserVoices - 1);
       };
     }
+  }
+
+  playSawDeploy(): void {
+    if (
+      this.disposed ||
+      !this.enabled ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      (this.config.collisionPop <= 0 && this.config.lowRumble <= 0)
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastSawDeployMs < SAW_DEPLOY_COOLDOWN_MS) return;
+    this.lastSawDeployMs = nowMs;
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'sawDeploy' },
+      this.config,
+      this.ctx.currentTime,
+      this.noiseBuffer ?? undefined,
+    );
   }
 
   playStageChanged(stage: number): void {

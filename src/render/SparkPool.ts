@@ -427,6 +427,68 @@ export class SparkPool {
     }
   }
 
+  /**
+   * Emits high-velocity tangential metallic gold sparks + orb-colored shred droplets
+   * when an orb is shredded by a Circular Sawblade (reuses 120-slot pool, zero allocations).
+   */
+  emitSawSlice(worldX: number, worldY: number, colorHex: number, tickSalt: number): void {
+    if (this.pool.length === 0) return;
+    const px = worldX * PPM;
+    const py = worldY * PPM;
+    const burstCount = 12;
+    const baseHash = hashUint32(
+      Math.imul(tickSalt + 131, 2654435761) ^
+        Math.imul(Math.round(px), 374761393) ^
+        Math.imul(Math.round(py), 668265263),
+    );
+    // Base tangential spray axis deterministic from world coords & tickSalt
+    const baseTangent = ((baseHash & 0xff) / 255) * Math.PI * 2;
+
+    for (let i = 0; i < burstCount; i++) {
+      const slot = this.pool[this.nextSlot] as SparkSlot;
+      this.nextSlot = (this.nextSlot + 1) % SPARK_POOL_SIZE;
+
+      const h1 = hashUint32(baseHash + i * 7919) / 4294967296;
+      const h2 = hashUint32(baseHash + i * 15485863 + 31) / 4294967296;
+      const h3 = hashUint32(baseHash + i * 32452843 + 59) / 4294967296;
+
+      // 7 tight tangential metallic sparks + 5 wider orb-colored shred droplets
+      const isMetalSpark = i < 7;
+      const side = i % 2 === 0 ? 0 : Math.PI;
+      const angle = isMetalSpark
+        ? baseTangent + side + (h1 - 0.5) * 0.55
+        : (i / burstCount) * Math.PI * 2 + (h1 - 0.5) * 0.6;
+      const spd = isMetalSpark ? 260 + h2 * 340 : 170 + h2 * 250;
+
+      slot.active = true;
+      slot.x = px + (h3 - 0.5) * 12;
+      slot.y = py + (h1 - 0.5) * 12;
+      slot.vx = Math.cos(angle) * spd;
+      slot.vy = Math.sin(angle) * spd;
+      slot.age = 0;
+      slot.life = isMetalSpark ? 0.19 + h3 * 0.17 : 0.24 + h3 * 0.2;
+      slot.baseScale = isMetalSpark ? 0.78 + h2 * 0.72 : 0.72 + h2 * 0.65;
+
+      slot.sprite.tint = isMetalSpark
+        ? i === 0
+          ? 0xffffff
+          : i % 2 === 0
+            ? THEME.sparkCore
+            : THEME.amber
+        : i === 7
+          ? THEME.lava
+          : colorHex;
+      slot.sprite.position.set(slot.x, slot.y);
+      slot.sprite.rotation = Math.atan2(slot.vy, slot.vx);
+      slot.sprite.scale.set(
+        slot.baseScale * (isMetalSpark ? 1.35 : 0.95),
+        slot.baseScale * (isMetalSpark ? 0.72 : 0.95),
+      );
+      slot.sprite.alpha = 1;
+      slot.sprite.visible = true;
+    }
+  }
+
   sync(dtRenderSec = FIXED_DT): void {
     const dt = Math.min(0.05, Math.max(0.004, dtRenderSec));
     for (const s of this.pool) {

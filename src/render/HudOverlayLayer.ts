@@ -352,7 +352,9 @@ export class HudOverlayLayer {
             ? 'crushed by Hydraulic Press!'
             : reason === 'laser'
               ? 'vaporized by Laser Sweeper!'
-              : 'crushed by Gate!';
+              : reason === 'sawblade'
+                ? 'shredded by Circular Saw!'
+                : 'crushed by Gate!';
     this.killFeedEntries.unshift({
       text: `${name} ${cause}`,
       colorHex,

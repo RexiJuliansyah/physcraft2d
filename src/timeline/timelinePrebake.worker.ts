@@ -18,7 +18,9 @@ import {
   SCRUB_SAMPLE_STRIDE_TICKS,
   ScrubChunkBuilder,
   collectChunkTransferables,
+  extractSawbladeMeta,
   type ScrubCacheChunk,
+  type ScrubSawbladeMeta,
 } from './ScrubCache';
 
 export interface PrebakeStartRequest {
@@ -44,6 +46,8 @@ export type PrebakeWorkerResponse =
       readonly entityCount: number;
       readonly kinematicCount: number;
       readonly pistonCount: number;
+      readonly sawbladeCount: number;
+      readonly sawbladeMeta: readonly ScrubSawbladeMeta[];
       readonly survivalRanking: boolean;
     }
   | {
@@ -95,6 +99,8 @@ export async function runPrebakeJob(
     const entityCount = engine.entities.length;
     const kinematicCount = engine.arena.kinematics.length;
     const pistonCount = engine.arena.pistons.length;
+    const sawbladeMeta = extractSawbladeMeta(engine.sawblades);
+    const sawbladeCount = sawbladeMeta.length;
     const survivalRanking =
       engine.config.rules.find((r) => r.id === 'rising-lava')?.enabled ?? false;
 
@@ -105,6 +111,8 @@ export async function runPrebakeJob(
       entityCount,
       kinematicCount,
       pistonCount,
+      sawbladeCount,
+      sawbladeMeta,
       survivalRanking,
     });
 
@@ -113,6 +121,7 @@ export async function runPrebakeJob(
       kinematicCount,
       SCRUB_CHUNK_FRAMES,
       pistonCount,
+      sawbladeCount,
     );
 
     const flushBuilder = (): void => {

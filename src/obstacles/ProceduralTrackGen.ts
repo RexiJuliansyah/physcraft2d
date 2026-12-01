@@ -1,4 +1,5 @@
 import { COLLISION_MASK } from '../engine/CollisionGroups';
+import { stepSawbladePose } from '../rules/SawbladesRule';
 import type {
   Arena,
   ArenaBuildParams,
@@ -8,6 +9,7 @@ import type {
   KinematicObstacle,
   PistonMotionProfile,
   PistonObstacle,
+  SawbladeObstacle,
   StaticObstacleShape,
   Vec2,
 } from '../engine/types';
@@ -120,6 +122,7 @@ interface TrackBuilder {
   readonly spinners: SpinnerRuntime[];
   readonly pistons: PistonRuntime[];
   readonly boostPads: BoostPadObstacle[];
+  readonly sawblades: SawbladeObstacle[];
   addBox(
     kind: StaticObstacleShape['kind'],
     cx: number,
@@ -176,6 +179,7 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
   const spinners: SpinnerRuntime[] = [];
   const pistons: PistonRuntime[] = [];
   const boostPads: BoostPadObstacle[] = [];
+  const sawblades: SawbladeObstacle[] = [];
   let nextId = 0;
 
   const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
@@ -386,6 +390,7 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
     spinners,
     pistons,
     boostPads,
+    sawblades,
     addBox,
     addSegment,
     addPolygon,
@@ -771,6 +776,10 @@ function createArenaPreStep(b: TrackBuilder): Arena['preStep'] {
         o.inCrushWindow = false;
       }
     }
+    for (let si = 0; si < b.sawblades.length; si++) {
+      const saw = b.sawblades[si] as SawbladeObstacle;
+      stepSawbladePose(saw, nextSimTime, false);
+    }
   };
 }
 
@@ -944,6 +953,7 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
     kinematics: b.spinners.map((sp) => sp.obstacle),
     pistons: b.pistons.map((ps) => ps.obstacle),
     boostPads: b.boostPads,
+    sawblades: b.sawblades,
     preStep: createArenaPreStep(b),
   };
 }
@@ -1021,6 +1031,7 @@ export const buildProceduralTrack: ArenaFactory = (params: ArenaBuildParams): Ar
     kinematics: b.spinners.map((sp) => sp.obstacle),
     pistons: b.pistons.map((ps) => ps.obstacle),
     boostPads: b.boostPads,
+    sawblades: b.sawblades,
     preStep: createArenaPreStep(b),
   };
 };
