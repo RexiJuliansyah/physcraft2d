@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
-import { Crosshair, X } from 'lucide-react';
+import { Crosshair, Eye, RotateCcw, X } from 'lucide-react';
 import { studioController } from '../controller/StudioController';
 import { clamp } from '../engine/constants';
 import { useStageEditorStore } from '../store/stageEditorStore';
@@ -24,9 +24,14 @@ export function ViewportShell() {
   const aspectRatio = useStudioStore((s) => s.aspectRatio);
   const isDrawingZoomBox = useStudioStore((s) => s.isDrawingZoomBox);
   const editingKeyframeId = useStudioStore((s) => s.editingKeyframeId);
+  const isExporting = useStudioStore((s) => s.isExporting);
+  const isExploreCameraActive = useStudioStore((s) => s.isExploreCameraActive);
+  const exploreZoomPct = useStudioStore((s) => s.exploreZoomPct);
   const stageRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const canvasHostRef = useRef<HTMLDivElement>(null);
+  const simPanRef = useRef<{ pointerId: number; lastX: number; lastY: number } | null>(null);
+  const [isSimPanning, setIsSimPanning] = useState(false);
   const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [dragBox, setDragBox] = useState<DragBoxState | null>(null);
 
@@ -72,6 +77,75 @@ export function ViewportShell() {
       ro.disconnect();
     };
   }, [aspectRatio]);
+
+  // Shared non-passive native wheel listener for BOTH SIMULATE and STAGE EDITOR modes
+  // Blocks browser pinch/Ctrl+Scroll page zoom and routes Figma-style 2-finger pan, pinch-zoom & mouse wheel
+  useEffect(() => {
+    const frame = frameRef.current;
+    const stage = stageRef.current;
+    if (!frame || !stage) return;
+
+    const onFrameWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.deltaX === 0 && e.deltaY === 0) return;
+
+      const studio = useStudioStore.getState();
+      if (studio.isExporting) return;
+
+      const isEditor = useStageEditorStore.getState().studioMode === 'editor';
+      const canvas = studioController.getCanvasElement();
+      const rect = (canvas ?? frame).getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const cssX = e.clientX - rect.left;
+      const cssY = e.clientY - rect.top;
+
+      const rawDeltaY =
+        e.deltaMode === 1
+          ? e.deltaY * 16
+          : e.deltaMode === 2
+            ? e.deltaY * rect.height
+            : e.deltaY;
+
+      // 1. Trackpad Pinch-to-Zoom / Ctrl + Scroll (e.ctrlKey === true)
+      if (e.ctrlKey) {
+        if (rawDeltaY === 0) return;
+        const clampedExp = Math.max(-0.35, Math.min(0.35, -rawDeltaY * 0.01));
+        const factor = Math.exp(clampedExp);
+        if (isEditor) studioController.zoomEditorCamera(factor, cssX, cssY);
+        else studioController.zoomSimulateCamera(factor, cssX, cssY);
+        return;
+      }
+
+      // 2. Trackpad 2-Finger Pan (horizontal delta OR fine pixel-mode vertical delta < 50)
+      const isTrackpadPan =
+        Math.abs(e.deltaX) > 0 || (e.deltaMode === 0 && Math.abs(e.deltaY) < 50);
+      if (isTrackpadPan) {
+        if (isEditor) studioController.panEditorCamera(-e.deltaX, -e.deltaY);
+        else studioController.panSimulateCamera(-e.deltaX, -e.deltaY);
+        return;
+      }
+
+      // 3. Standard Stepped Mouse Wheel -> Zoom toward cursor
+      const clampedExp = Math.max(-0.35, Math.min(0.35, -rawDeltaY * 0.0014));
+      const factor = Math.exp(clampedExp);
+      if (isEditor) studioController.zoomEditorCamera(factor, cssX, cssY);
+      else studioController.zoomSimulateCamera(factor, cssX, cssY);
+    };
+
+    const onStageWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) {
+        e.preventDefault();
+      }
+    };
+
+    frame.addEventListener('wheel', onFrameWheel, { passive: false });
+    stage.addEventListener('wheel', onStageWheel, { passive: false });
+    return () => {
+      frame.removeEventListener('wheel', onFrameWheel);
+      stage.removeEventListener('wheel', onStageWheel);
+    };
+  }, []);
 
   const activeDragBox = isDrawingZoomBox ? dragBox : null;
 
@@ -182,6 +256,37 @@ export function ViewportShell() {
     }
   };
 
+  // SIMULATE mode drag-to-pan (Left-Click or Middle-Mouse when not in Draw Zoom Box)
+  const handleSimPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (studioMode !== 'simulate' || isDrawingZoomBox || isExporting) return;
+    if (e.button !== 0 && e.button !== 1) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    simPanRef.current = { pointerId: e.pointerId, lastX: e.clientX, lastY: e.clientY };
+    setIsSimPanning(true);
+  };
+
+  const handleSimPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const pan = simPanRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return;
+    const dx = e.clientX - pan.lastX;
+    const dy = e.clientY - pan.lastY;
+    pan.lastX = e.clientX;
+    pan.lastY = e.clientY;
+    studioController.panSimulateCamera(dx, dy);
+  };
+
+  const handleSimPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const pan = simPanRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    simPanRef.current = null;
+    setIsSimPanning(false);
+  };
+
   return (
     <main
       ref={stageRef}
@@ -190,16 +295,53 @@ export function ViewportShell() {
       <div
         ref={frameRef}
         data-testid="viewport-canvas-frame"
+        onPointerDown={handleSimPointerDown}
+        onPointerMove={handleSimPointerMove}
+        onPointerUp={handleSimPointerUp}
+        onPointerCancel={handleSimPointerUp}
         style={
           boxSize.w > 0 && boxSize.h > 0
             ? { width: `${boxSize.w}px`, height: `${boxSize.h}px` }
             : { width: '100%', height: '100%' }
         }
-        className={`relative overflow-hidden rounded-sm border bg-bg-arena shadow-[0_0_40px_rgba(0,0,0,0.7)] ${
-          isDrawingZoomBox ? 'border-accent-cyan/75 ring-1 ring-accent-cyan/40' : 'border-slate-400/20'
+        className={`relative touch-none overflow-hidden rounded-sm border bg-bg-arena shadow-[0_0_40px_rgba(0,0,0,0.7)] ${
+          isDrawingZoomBox
+            ? 'border-accent-cyan/75 ring-1 ring-accent-cyan/40'
+            : studioMode === 'simulate' && !isExporting
+              ? isSimPanning
+                ? 'cursor-grabbing border-accent-cyan/45'
+                : 'cursor-grab border-slate-400/20'
+              : 'border-slate-400/20'
         }`}
       >
         <div ref={canvasHostRef} className="h-full w-full" />
+
+        {/* SIMULATE Free Explore Camera Pill (React DOM — NEVER captured into MP4) */}
+        {studioMode === 'simulate' && isExploreCameraActive && !isDrawingZoomBox && !isExporting ? (
+          <div className="pointer-events-none absolute inset-x-0 top-2.5 z-20 flex justify-center px-2">
+            <div
+              data-testid="explore-camera-pill"
+              className="pointer-events-auto flex items-center gap-2 rounded-full border border-accent-cyan/55 bg-bg-header/92 px-3 py-1 text-[11px] font-medium text-cyan-200 shadow-lg backdrop-blur-sm"
+            >
+              <Eye className="h-3.5 w-3.5 text-accent-cyan" />
+              <span className="font-mono tabular-nums">FREE CAMERA • {exploreZoomPct}%</span>
+              <button
+                type="button"
+                data-testid="resume-auto-camera-btn"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                }}
+                onClick={() => {
+                  studioController.resetSimulateExploreCamera();
+                }}
+                className="flex items-center gap-1 rounded-full border border-accent-cyan/50 bg-accent-cyan/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 transition-colors hover:bg-accent-cyan/30 hover:text-white"
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+                <span>Resume Auto-Director</span>
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {/* Stage Editor Interactive SVG Overlay (Guardrail #1: anchored strictly to <canvas> frameRef) */}
         {studioMode === 'editor' ? <StageEditorOverlay /> : null}

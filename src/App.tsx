@@ -43,8 +43,49 @@ export function App() {
         isHuntingSeeds,
         isDrawingZoomBox,
         selectedKeyframeId,
+        isExploreCameraActive,
       } = useStudioStore.getState();
       const editor = useStageEditorStore.getState();
+
+      // Intercept browser zoom shortcuts (Ctrl/Cmd + '+', '-', '0') in BOTH SIMULATE and STAGE EDITOR modes
+      const mod = e.ctrlKey || e.metaKey;
+      if (
+        mod &&
+        !editor.jsonModalOpen &&
+        !exportModalOpen &&
+        !isExporting &&
+        !seedHunterModalOpen &&
+        !isHuntingSeeds
+      ) {
+        if (
+          e.key === '+' ||
+          e.key === '=' ||
+          e.code === 'Equal' ||
+          e.code === 'NumpadAdd'
+        ) {
+          e.preventDefault();
+          if (editor.studioMode === 'editor') studioController.zoomEditorCamera(1.2);
+          else studioController.zoomSimulateCamera(1.2);
+          return;
+        }
+        if (
+          e.key === '-' ||
+          e.key === '_' ||
+          e.code === 'Minus' ||
+          e.code === 'NumpadSubtract'
+        ) {
+          e.preventDefault();
+          if (editor.studioMode === 'editor') studioController.zoomEditorCamera(1 / 1.2);
+          else studioController.zoomSimulateCamera(1 / 1.2);
+          return;
+        }
+        if (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0') {
+          e.preventDefault();
+          if (editor.studioMode === 'editor') studioController.fitEditorCamera();
+          else studioController.resetSimulateExploreCamera();
+          return;
+        }
+      }
 
       // ---- Stage Editor Mode Shortcuts (Input-Guarded, Guardrail #5) ----
       if (editor.studioMode === 'editor') {
@@ -58,7 +99,6 @@ export function App() {
         if (exportModalOpen || isExporting || seedHunterModalOpen || isHuntingSeeds) return;
         if (isEditableTarget(e.target)) return;
 
-        const mod = e.ctrlKey || e.metaKey;
         if (mod && (e.key === 'z' || e.key === 'Z')) {
           e.preventDefault();
           if (e.shiftKey) editor.redo();
@@ -117,8 +157,8 @@ export function App() {
         return;
       }
 
-      // ---- SIMULATE Mode Shortcuts (100% unchanged) ----
-      // Escape cancels Draw Zoom Box or closes keyframe editor popover cleanly
+      // ---- SIMULATE Mode Shortcuts (100% unchanged + Esc resumes Auto-Director if exploring) ----
+      // Escape cancels Draw Zoom Box, closes keyframe editor popover, or exits Free Explore camera
       if (e.key === 'Escape') {
         if (isDrawingZoomBox) {
           e.preventDefault();
@@ -128,6 +168,11 @@ export function App() {
         if (selectedKeyframeId !== null && !exportModalOpen && !seedHunterModalOpen) {
           e.preventDefault();
           useStudioStore.getState().setSelectedKeyframeId(null);
+          return;
+        }
+        if (isExploreCameraActive && !exportModalOpen && !seedHunterModalOpen) {
+          e.preventDefault();
+          studioController.resetSimulateExploreCamera();
           return;
         }
       }

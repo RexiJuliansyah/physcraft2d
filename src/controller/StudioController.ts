@@ -122,6 +122,7 @@ class StudioControllerImpl {
   private unsubscribeEditorStore: (() => void) | null = null;
   private unsubscribeEngineEvents: (() => void)[] = [];
   private editorPreviewView: SimulationView | null = null;
+  private exploreCamera: { panX: number; panY: number; zoom: number } | null = null;
   private hasFittedEditorOnce = false;
   private rafId: number | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -243,6 +244,9 @@ class StudioControllerImpl {
         this.scheduleDebouncedPrebake();
       }
       if (curr.camera !== prev.camera) {
+        if (curr.camera.mode !== prev.camera.mode && this.exploreCamera !== null) {
+          this.resetSimulateExploreCamera();
+        }
         this.camera.setConfig(curr.camera);
         const activeView = this.getActiveView();
         if (this.runState !== 'running' && activeView) {
@@ -465,6 +469,8 @@ class StudioControllerImpl {
 
   reset(autoPlay = false): void {
     if (!this.engine || !this.renderer || this.exportAbort !== null) return;
+    this.exploreCamera = null;
+    useStudioStore.getState().setExploreCameraState(false, 100);
     this.cancelActiveSeek(true);
     this.scrubScratch = null;
     this.scrubScratchCache = null;
@@ -667,6 +673,9 @@ class StudioControllerImpl {
     if (!this.engine || !this.renderer || this.exportAbort !== null || this.huntAbort !== null) {
       return;
     }
+    if (this.exploreCamera !== null) {
+      this.resetSimulateExploreCamera();
+    }
     // Pause live playback so orbs stay steady while dragging the framing box
     if (this.runState === 'running') {
       this.pause();
@@ -816,6 +825,11 @@ class StudioControllerImpl {
     if (editorStore.studioMode === mode) return;
 
     if (mode === 'editor') {
+      if (this.exploreCamera !== null) {
+        this.exploreCamera = null;
+        this.renderer?.setExploreCamera(null);
+        useStudioStore.getState().setExploreCameraState(false, 100);
+      }
       this.pause();
       this.cancelActiveSeek(true);
       this.scrubPreviewView = null;
@@ -941,6 +955,111 @@ class StudioControllerImpl {
     editorStore.setEditorCamera(nextPanX, nextPanY, nextZoom);
   }
 
+  /**
+   * Smoothly pans the Editor Camera by `(dxScreen, dyScreen)` CSS pixels
+   * (positive values shift the canvas content right/down, matching drag & Figma 2-finger pan).
+   */
+  panEditorCamera(dxScreen: number, dyScreen: number): void {
+    if (!Number.isFinite(dxScreen) || !Number.isFinite(dyScreen)) return;
+    if (dxScreen === 0 && dyScreen === 0) return;
+    const editorStore = useStageEditorStore.getState();
+    const tf = this.renderer?.getWorldToScreenTransform();
+    const cssPerWorldPx =
+      tf && tf.scale > 0
+        ? Math.max(1e-4, tf.scale / PIXELS_PER_METER)
+        : Math.max(1e-4, editorStore.editorZoom);
+    editorStore.setEditorCamera(
+      editorStore.editorPanX - dxScreen / cssPerWorldPx,
+      editorStore.editorPanY - dyScreen / cssPerWorldPx,
+      editorStore.editorZoom,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // SIMULATE Mode Free Explore Camera (Layer 3/4 only — never alters AutoDirector or MP4 export)
+  // ---------------------------------------------------------------------------
+  private ensureExploreCameraInitialized(): { panX: number; panY: number; zoom: number } | null {
+    if (!this.renderer) return null;
+    if (this.exploreCamera) return this.exploreCamera;
+    const zoom = clamp(this.camera.zoom, 0.2, 4.0);
+    const optY = this.camera.getOpticalCenterY(this.renderer.width, this.renderer.height);
+    // Exact zero-jump optical-center compensation across 16:9 and 9:16 Shorts
+    const panX = this.camera.x;
+    const panY = this.camera.y + (this.renderer.height * 0.5 - optY) / Math.max(1e-4, zoom);
+    this.exploreCamera = { panX, panY, zoom };
+    this.renderer.setExploreCamera({ enabled: true, panX, panY, zoom });
+    useStudioStore.getState().setExploreCameraState(true, Math.round(zoom * 100));
+    return this.exploreCamera;
+  }
+
+  /** Smoothly pans the SIMULATE Free Explore camera by `(dxScreen, dyScreen)` CSS pixels. */
+  panSimulateCamera(dxScreen: number, dyScreen: number): void {
+    if (!this.renderer || this.exportAbort !== null) return;
+    if (!Number.isFinite(dxScreen) || !Number.isFinite(dyScreen)) return;
+    if (dxScreen === 0 && dyScreen === 0) return;
+
+    const cam = this.ensureExploreCameraInitialized();
+    if (!cam) return;
+    const tf = this.renderer.getWorldToScreenTransform();
+    const cssPerWorldPx =
+      tf.scale > 0 ? Math.max(1e-4, tf.scale / PIXELS_PER_METER) : Math.max(1e-4, cam.zoom);
+    cam.panX -= dxScreen / cssPerWorldPx;
+    cam.panY -= dyScreen / cssPerWorldPx;
+
+    this.renderer.setExploreCamera({ enabled: true, ...cam });
+    if (this.runState !== 'running') {
+      this.renderActiveView();
+    }
+  }
+
+  /** Smoothly zooms the SIMULATE Free Explore camera toward an optional `<canvas>` CSS-pixel anchor. */
+  zoomSimulateCamera(factor: number, anchorCssX?: number, anchorCssY?: number): void {
+    if (!this.renderer || this.exportAbort !== null) return;
+    if (!Number.isFinite(factor) || factor <= 0) return;
+
+    const cam = this.ensureExploreCameraInitialized();
+    if (!cam) return;
+    const oldZoom = cam.zoom;
+    const nextZoom = clamp(oldZoom * factor, 0.2, 4.0);
+    if (Math.abs(nextZoom - oldZoom) < 1e-5) return;
+
+    let nextPanX = cam.panX;
+    let nextPanY = cam.panY;
+
+    if (anchorCssX !== undefined && anchorCssY !== undefined) {
+      const tf = this.renderer.getWorldToScreenTransform();
+      if (tf.width > 0 && tf.height > 0 && tf.scale > 0) {
+        const worldM_X = (anchorCssX - tf.offsetX) / tf.scale;
+        const worldM_Y = (anchorCssY - tf.offsetY) / tf.scale;
+        const canvasAnchorX = (anchorCssX / tf.width) * tf.canvasWidth;
+        const canvasAnchorY = (anchorCssY / tf.height) * tf.canvasHeight;
+        nextPanX = worldM_X * PIXELS_PER_METER - (canvasAnchorX - tf.canvasWidth * 0.5) / nextZoom;
+        nextPanY = worldM_Y * PIXELS_PER_METER - (canvasAnchorY - tf.canvasHeight * 0.5) / nextZoom;
+      }
+    }
+
+    cam.panX = nextPanX;
+    cam.panY = nextPanY;
+    cam.zoom = nextZoom;
+
+    this.renderer.setExploreCamera({ enabled: true, ...cam });
+    useStudioStore.getState().setExploreCameraState(true, Math.round(nextZoom * 100));
+    if (this.runState !== 'running') {
+      this.renderActiveView();
+    }
+  }
+
+  /** Resumes Auto-Director Camera cleanly, clearing any SIMULATE Free Explore override. */
+  resetSimulateExploreCamera(): void {
+    const wasActive = this.exploreCamera !== null;
+    this.exploreCamera = null;
+    this.renderer?.setExploreCamera(null);
+    useStudioStore.getState().setExploreCameraState(false, 100);
+    if (wasActive && this.renderer && this.runState !== 'running') {
+      this.renderActiveView();
+    }
+  }
+
   getWorldToScreenTransform(): WorldToScreenTransform | null {
     return this.renderer ? this.renderer.getWorldToScreenTransform() : null;
   }
@@ -995,6 +1114,9 @@ class StudioControllerImpl {
   openExportModal(): void {
     const store = useStudioStore.getState();
     if (store.isHuntingSeeds) return;
+    if (this.exploreCamera !== null) {
+      this.resetSimulateExploreCamera();
+    }
     // Guardrail #4: cleanly exit editor mode & restore HUD before opening export modal
     if (useStageEditorStore.getState().studioMode === 'editor') {
       const editorStore = useStageEditorStore.getState();

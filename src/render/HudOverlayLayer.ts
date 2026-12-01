@@ -1,5 +1,4 @@
 import { Container, Graphics, Text } from 'pixi.js';
-import type { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
 import {
   DEFAULT_BRANDING_CONFIG,
   PIXELS_PER_METER,
@@ -15,6 +14,13 @@ const MAX_KILL_ROWS = 3;
 export interface HudFxFlags {
   readonly showRanksAndNames: boolean;
   readonly killFeedOverlay: boolean;
+}
+
+/** Active world-pixel -> canvas-pixel transform from `worldContainer` (covers AutoDirector + Free Explore). */
+export interface HudWorldTransform {
+  readonly offsetX: number;
+  readonly offsetY: number;
+  readonly scale: number;
 }
 
 interface KillFeedEntry {
@@ -455,14 +461,12 @@ export class HudOverlayLayer {
 
   sync(
     view: SimulationView,
-    camera: AutoDirectorCamera,
+    worldTransform: HudWorldTransform,
     alpha: number,
     fx: HudFxFlags,
-    shakeX = 0,
-    shakeY = 0,
   ): void {
     const ranking = view.getRanking();
-    this.syncTrackingReticle(view, ranking, camera, alpha, fx.showRanksAndNames, shakeX, shakeY);
+    this.syncTrackingReticle(view, ranking, worldTransform, alpha, fx.showRanksAndNames);
     this.syncLiveSurvivors(view, ranking);
     this.syncKillFeed(view, fx.killFeedOverlay);
     this.syncHazardBanner(view);
@@ -473,11 +477,9 @@ export class HudOverlayLayer {
   private syncTrackingReticle(
     view: SimulationView,
     ranking: readonly number[],
-    camera: AutoDirectorCamera,
+    worldTransform: HudWorldTransform,
     alpha: number,
     enabled: boolean,
-    shakeX: number,
-    shakeY: number,
   ): void {
     if (!enabled || ranking.length === 0 || view.winner !== null) {
       this.reticleRoot.visible = false;
@@ -491,18 +493,19 @@ export class HudOverlayLayer {
       return;
     }
 
-    // Guardrail #2: interpolate world position by `alpha` so reticle glides at 60 FPS during 0.25x Slow-Mo.
+    // Guardrail #2: interpolate world position by `alpha` and project via active `worldContainer` transform
+    // so the reticle locks 1:1 onto #1 across AutoDirector (with shake) AND Free Explore pan/zoom.
     const lx = (leader.prevX + (leader.x - leader.prevX) * alpha) * PPM;
     const ly = (leader.prevY + (leader.y - leader.prevY) * alpha) * PPM;
-    const screen = camera.worldToScreen(lx, ly, this.width, this.height);
-    const rx = screen.x + shakeX;
-    const ry = screen.y + shakeY;
+    const activeScale = worldTransform.scale;
+    const rx = lx * activeScale + worldTransform.offsetX;
+    const ry = ly * activeScale + worldTransform.offsetY;
 
     const s = this.scale;
-    const boxHalf = Math.max(22 * s, leader.radius * PPM * camera.zoom + 10 * s);
+    const boxHalf = Math.max(22 * s, leader.radius * PPM * activeScale + 10 * s);
     const corner = Math.max(8 * s, boxHalf * 0.36);
 
-    // Keep reticle inside canvas bounds
+    // Hide cleanly when the #1 orb is panned completely outside the visible canvas bounds
     if (
       rx < -boxHalf ||
       rx > this.width + boxHalf ||

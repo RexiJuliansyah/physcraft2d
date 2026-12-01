@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   DragEvent as ReactDragEvent,
   PointerEvent as ReactPointerEvent,
-  WheelEvent as ReactWheelEvent,
 } from 'react';
 import { studioController, type WorldToScreenTransform } from '../controller/StudioController';
 import {
@@ -380,13 +379,6 @@ export function StageEditorOverlay() {
     setCursorWorldPos(null);
   };
 
-  const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const pt = clientToWorld(e.clientX, e.clientY);
-    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-    studioController.zoomEditorCamera(factor, pt.cssX, pt.cssY);
-  };
-
   const handleDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
@@ -452,10 +444,9 @@ export function StageEditorOverlay() {
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onPointerLeave={handlePointerLeave}
-      onWheel={handleWheel}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
-      className={`absolute inset-0 z-20 overflow-hidden select-none ${
+      className={`absolute inset-0 z-20 touch-none overflow-hidden select-none ${
         spacePressed
           ? 'cursor-grab active:cursor-grabbing'
           : hoveredRef

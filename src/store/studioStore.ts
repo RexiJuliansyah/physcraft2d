@@ -196,6 +196,10 @@ export interface StudioState {
   scrubTimeSec: number | null;
   isSeeking: boolean;
 
+  // ---- SIMULATE Free Explore Camera UI Slice (strictly Layer 3/4, cleared on export/reset) ----
+  isExploreCameraActive: boolean;
+  exploreZoomPct: number;
+
   // ---- Telemetry Slice (updated at <= 10 Hz by StudioController) ----
   telemetry: TelemetrySnapshot;
   perfSamples: number[];
@@ -243,6 +247,7 @@ export interface StudioState {
   clearCameraKeyframes: () => void;
   setZoomBoxMode: (active: boolean, editingKeyframeId?: string | null) => void;
   setSelectedKeyframeId: (id: string | null) => void;
+  setExploreCameraState: (active: boolean, zoomPct?: number) => void;
   setAutoRestartOnWinner: (enabled: boolean) => void;
 
   // ---- Export UI Actions ----
@@ -323,6 +328,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   isScrubbing: false,
   scrubTimeSec: null,
   isSeeking: false,
+
+  isExploreCameraActive: false,
+  exploreZoomPct: 100,
 
   telemetry: {
     ...INITIAL_TELEMETRY,
@@ -650,6 +658,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   setSelectedKeyframeId: (selectedKeyframeId) => {
     set({ selectedKeyframeId });
+  },
+
+  setExploreCameraState: (isExploreCameraActive, zoomPct) => {
+    set((s) => ({
+      isExploreCameraActive,
+      exploreZoomPct: zoomPct !== undefined ? zoomPct : isExploreCameraActive ? s.exploreZoomPct : 100,
+    }));
   },
 
   setAutoRestartOnWinner: (autoRestartOnWinner) => {

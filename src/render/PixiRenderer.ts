@@ -107,6 +107,7 @@ export class PixiRenderer {
   };
   private branding: BrandingConfig = { ...DEFAULT_BRANDING_CONFIG };
   private editorCamera: EditorCameraState | null = null;
+  private exploreCamera: EditorCameraState | null = null;
   private editorPreviewView: SimulationView | null = null;
   private editorModeActive = false;
 
@@ -193,6 +194,7 @@ export class PixiRenderer {
   /** Bind a fresh simulation run (after engine reset). Always restores HUD & creatures cleanly. */
   setScene(scene: SimulationView, camera: AutoDirectorCamera): void {
     this.exitEditorScene();
+    this.exploreCamera = null;
     this.scene = scene;
     this.camera = camera;
     this.shake.reset();
@@ -231,6 +233,18 @@ export class PixiRenderer {
     this.hazards.setArena(previewView.arena);
 
     this.renderEditorFrame(previewView);
+  }
+
+  /** Updates the SIMULATE Free Explore Camera override (strictly Layer 3, cleared on export/reset). */
+  setExploreCamera(state: EditorCameraState | null): void {
+    this.exploreCamera = state && state.enabled ? { ...state } : null;
+    if (!this.initialized || this.disposed || this.editorModeActive) return;
+    this.applyCamera();
+    if (this.exploreCamera) {
+      this.backdrop.sync({ x: this.exploreCamera.panX, y: this.exploreCamera.panY });
+    } else if (this.camera) {
+      this.backdrop.sync(this.camera);
+    }
   }
 
   /** Updates the explicit Editor Camera override and re-renders if editor mode is active. */
@@ -291,12 +305,17 @@ export class PixiRenderer {
     const cssRatioX = cssW / Math.max(1, canvasWidth);
     const cssRatioY = cssH / Math.max(1, canvasHeight);
 
-    if (this.editorCamera?.enabled) {
-      const z = this.editorCamera.zoom;
+    const activeOverride = this.editorCamera?.enabled
+      ? this.editorCamera
+      : this.exploreCamera?.enabled
+        ? this.exploreCamera
+        : null;
+    if (activeOverride) {
+      const z = activeOverride.zoom;
       return {
         scale: PIXELS_PER_METER * z * cssRatioX,
-        offsetX: (canvasWidth * 0.5 - this.editorCamera.panX * z) * cssRatioX,
-        offsetY: (canvasHeight * 0.5 - this.editorCamera.panY * z) * cssRatioY,
+        offsetX: (canvasWidth * 0.5 - activeOverride.panX * z) * cssRatioX,
+        offsetY: (canvasHeight * 0.5 - activeOverride.panY * z) * cssRatioY,
         width: cssW,
         height: cssH,
         canvasWidth,
@@ -568,13 +587,26 @@ export class PixiRenderer {
     const camera = this.camera;
     if (camera) {
       this.applyCamera();
-      this.backdrop.sync(camera);
+      this.backdrop.sync(
+        this.exploreCamera?.enabled
+          ? { x: this.exploreCamera.panX, y: this.exploreCamera.panY }
+          : camera,
+      );
       this.backdrop.updateConveyor(previewView.simTime);
       this.obstacles.sync(previewView, 0, 1, previewView.simTime);
       this.creatures.sync(previewView, 1);
       this.sparks.sync(0);
       this.hazards.sync(previewView, 1, 0);
-      this.hud.sync(previewView, camera, 1, this.fx, 0, 0);
+      this.hud.sync(
+        previewView,
+        {
+          offsetX: this.worldContainer.x,
+          offsetY: this.worldContainer.y,
+          scale: this.worldContainer.scale.x,
+        },
+        1,
+        this.fx,
+      );
     }
     this.app.renderer.render(this.app.stage);
   }
@@ -590,16 +622,29 @@ export class PixiRenderer {
         camera.update(scene, this.width, this.height, FIXED_DT, alpha);
       }
       const visualSimTime = Math.max(0, scene.simTime + (alpha - 1) * FIXED_DT);
-      const shakeOffset = this.shake.step(dtRenderSec, this.width, this.height);
+      this.shake.step(dtRenderSec, this.width, this.height);
       this.applyCamera();
-      this.backdrop.sync(camera);
+      this.backdrop.sync(
+        this.exploreCamera?.enabled
+          ? { x: this.exploreCamera.panX, y: this.exploreCamera.panY }
+          : camera,
+      );
       this.backdrop.updateConveyor(visualSimTime);
       this.obstacles.sync(scene, dtRenderSec, alpha, visualSimTime);
       this.trails.sync(scene, alpha);
       this.creatures.sync(scene, alpha);
       this.sparks.sync(dtRenderSec);
       this.hazards.sync(scene, alpha, dtRenderSec);
-      this.hud.sync(scene, camera, alpha, this.fx, shakeOffset.x, shakeOffset.y);
+      this.hud.sync(
+        scene,
+        {
+          offsetX: this.worldContainer.x,
+          offsetY: this.worldContainer.y,
+          scale: this.worldContainer.scale.x,
+        },
+        alpha,
+        this.fx,
+      );
     }
     this.app.renderer.render(this.app.stage);
   }
@@ -629,8 +674,13 @@ export class PixiRenderer {
   }
 
   private applyCamera(): void {
-    if (this.editorCamera?.enabled) {
-      const { panX, panY, zoom } = this.editorCamera;
+    const activeOverride = this.editorCamera?.enabled
+      ? this.editorCamera
+      : this.exploreCamera?.enabled
+        ? this.exploreCamera
+        : null;
+    if (activeOverride) {
+      const { panX, panY, zoom } = activeOverride;
       this.worldContainer.scale.set(zoom);
       this.worldContainer.position.set(
         this.width * 0.5 - panX * zoom,
