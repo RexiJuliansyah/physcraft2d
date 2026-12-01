@@ -349,7 +349,7 @@ export class SimulationEngine implements SimulationView {
       const dvx = targetVx - v.x;
       if (Math.abs(dvx) < 0.04) continue;
       const mass = body.mass();
-      const stepDv = clamp(dvx * 0.16, -0.22, 0.48);
+      const stepDv = clamp(dvx * 0.22, -0.45, 0.38);
       body.applyImpulse({ x: stepDv * mass, y: 0 }, true);
     }
   }

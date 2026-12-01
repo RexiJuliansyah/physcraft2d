@@ -266,12 +266,17 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
     expect(evalCrusherProfile(0.55)).toBe(0); // Top hold
     expect(evalCrusherProfile(0.8)).toBe(1); // Bottom crush dwell
 
-    // 2. Check min (35px) and max (120px) Obstacle Spacing bounds, exact tick-0 pose, vertical slam & zero tunneling
-    for (const spacingPx of [35, 120]) {
+    // 2. Check 108m 12-press 3-sector gauntlet across min/max spacing, default Seed #9421 & second seed (#4242)
+    for (const [seed, count, spacingPx] of [
+      [9421, 60, 65],
+      [4242, 80, 65],
+      [9421, 60, 35],
+      [9421, 60, 120],
+    ] as const) {
       const cfg: SimConfig = {
         ...DEFAULT_SIM_CONFIG,
-        seed: 9421,
-        count: 60,
+        seed,
+        count,
         baseRadiusPx: 14,
         presetId: 'hydraulic-crusher',
         obstacleSpacingPx: spacingPx,
@@ -280,15 +285,18 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
       };
       const eng = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
       expect(eng.arena.orientation).toBe('horizontal');
-      expect(eng.arena.conveyorSpeed).toBeGreaterThan(3.5);
+      expect(eng.arena.conveyorSpeed).toBeCloseTo(2.65, 2);
       expect(eng.arena.finishLineX).not.toBeNull();
-      expect(eng.pistons.length).toBeGreaterThanOrEqual(7);
+      expect(eng.arena.finishLineX ?? 0).toBeGreaterThanOrEqual(100);
+      expect(eng.pistons.length).toBe(12);
 
       for (const p of eng.pistons) {
         expect(p.motionProfile).toBe('crusher');
         expect(p.crushesOrbs).toBe(true);
         expect(p.axisX).toBe(0);
         expect(p.axisY).toBe(1);
+        expect(p.anvilY).toBe(18);
+        expect(p.originX + p.width * 0.5).toBeLessThan(eng.arena.finishLineX ?? 0);
         const expectedPhase01 = computePistonPhase01(0, p.speedRadPerSec, p.phaseOffset);
         const expectedExt = evalCrusherProfile(expectedPhase01) * p.travel;
         expect(p.x).toBeCloseTo(p.originX, 5);
@@ -314,11 +322,16 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
         if (ev.reason === 'crushed') crushedCount += 1;
       });
 
-      // Run up to 35s with zero extra elimination rules -> must slam, crush orbs, and crown winner cleanly!
-      eng.fastForwardTo(35);
-      expect(slamEvents).toBeGreaterThan(5);
-      expect(crushedCount).toBeGreaterThan(0);
+      // Run up to 75s with zero extra elimination rules -> must slam, crush multiple orbs, and finish in 22s–58s Shorts window!
+      eng.fastForwardTo(75);
+      expect(slamEvents).toBeGreaterThan(20);
+      expect(crushedCount).toBeGreaterThanOrEqual(3);
       expect(eng.winner).not.toBeNull();
+      const finishTime = eng.winner?.timeSec ?? 0;
+      if (spacingPx === 65) {
+        expect(finishTime).toBeGreaterThanOrEqual(22);
+        expect(finishTime).toBeLessThanOrEqual(58);
+      }
 
       // Guardrail #2: zero NaN and zero floor/wall tunneling on all alive orbs
       const { bounds } = eng.arena;
@@ -332,6 +345,25 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
         expect(e.y).toBeLessThanOrEqual(bounds.maxY + 0.15);
       }
       eng.dispose();
+    }
+
+    // 2b. Default studio config (Seed #9421, 250 Legged Marbles + default rules) also lands in 22s–58s Shorts window
+    {
+      const uiCfg: SimConfig = {
+        ...DEFAULT_SIM_CONFIG,
+        presetId: 'hydraulic-crusher',
+      };
+      const uiEng = await SimulationEngine.create(buildProceduralTrack, uiCfg, new RuleRegistry());
+      let uiCrushes = 0;
+      uiEng.events.on('eliminated', (ev) => {
+        if (ev.reason === 'crushed') uiCrushes += 1;
+      });
+      uiEng.fastForwardTo(75);
+      expect(uiCrushes).toBeGreaterThanOrEqual(5);
+      expect(uiEng.winner).not.toBeNull();
+      expect(uiEng.winner?.timeSec ?? 0).toBeGreaterThanOrEqual(22);
+      expect(uiEng.winner?.timeSec ?? 0).toBeLessThanOrEqual(58);
+      uiEng.dispose();
     }
 
     // 3. Guardrail #5: Full 1x vs 8x bit-identical determinism stacked with Rising Lava, Black Hole & Gravity Flip

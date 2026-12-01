@@ -609,39 +609,39 @@ function createArenaPreStep(b: TrackBuilder): Arena['preStep'] {
 }
 
 /**
- * Preset 4: Hydraulic Crusher — Horizontal Industrial Gauntlet (~60m x 19m at default spacing).
- * Orbs drop from a left entry hopper onto a conveyor-driven steel floor and race left-to-right
- * beneath 7 heavy ceiling-mounted vertical hydraulic presses that slam flush onto floor anvils.
+ * Preset 4: Hydraulic Crusher — Extended 3-Sector Horizontal Industrial Gauntlet (~108m x 19m).
+ * Orbs drop from a left entry hopper onto a 2.65 m/s conveyor-driven steel floor (y = 18.0m)
+ * and race left-to-right beneath 12 ceiling-mounted vertical hydraulic presses across 3 escalating
+ * sectors toward the FINISH gate (x = 100.0m), tuned for the 28–48s YouTube Shorts sweet spot.
  */
 function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string): Arena {
   const b = createBuilder(params);
   const s = b.s;
-  const topY = 0;
-  const floorY = 19.0; // 760 world px
+  const topY = 1.0; // interior ceiling surface (0..1m solid ceiling slab)
+  const floorY = 18.0; // interior steel conveyor floor surface (18..19m solid floor slab)
   const wt = P.wallThickness;
 
-  // Dynamic left entry hopper width so spawnCount up to 200 at max radius always fits cleanly
+  // Dynamic left entry hopper width so spawnCount up to 250 always fits cleanly
   const cell = spawnCell(b.r);
-  const spawnMinY = 1.2;
-  const spawnMaxY = 13.4;
+  const spawnMinY = topY + 0.8;
+  const spawnMaxY = 12.8;
   const spawnRows = Math.max(1, Math.floor((spawnMaxY - spawnMinY) / cell));
   const requiredCols = Math.ceil(params.spawnCount / spawnRows);
   const spawnMinX = 1.0;
-  const spawnW = Math.max(7.6, requiredCols * cell + 0.45);
+  const spawnW = Math.max(8.4, requiredCols * cell + 0.45);
   const spawnMaxX = spawnMinX + spawnW;
   const spawn: Bounds = { minX: spawnMinX, maxX: spawnMaxX, minY: spawnMinY, maxY: spawnMaxY };
 
   // Gentle left entry chute below spawn region feeding orbs smoothly rightward onto conveyor floor
-  b.addSegment('funnel', 0, 14.3, Math.min(spawnMaxX - 0.6, 8.0), floorY - 0.65, 0.35);
+  b.addSegment('funnel', 0, 13.7, Math.min(spawnMaxX - 0.6, 8.6), floorY - 0.65, 0.28);
 
-  // Spacing adjustment around default 2.25m (90px) keeps corridor proportions clean across slider range
-  const gapScale = Math.max(0.75, Math.min(1.45, 1 + (s - 2.25) * 0.16));
+  // Spacing adjustment around default 1.625m (65px) keeps 3-sector proportions clean across slider bounds
+  const gapScale = Math.max(0.8, Math.min(1.25, 1 + (s - 1.625) * 0.12));
 
-  // 7 staggered vertical hydraulic presses mounted beneath an armored overhead press gantry (y = 6.0m)
-  // so orbs pour from the full-height left intake hopper into the press tunnel and cannot fly over presses.
-  const gantryBottomY = 6.0;
-  const pressRamH = 3.6;
-  const pressOriginY = gantryBottomY + pressRamH * 0.5 + 0.45; // retracted top tucked right below gantry
+  // 12 vertical hydraulic presses mounted beneath an armored overhead steel gantry (y = 1.0..5.8m)
+  const gantryBottomY = 5.8;
+  const pressRamH = 3.4;
+  const pressOriginY = gantryBottomY + pressRamH * 0.5 + 0.35; // tucked crisply right beneath gantry
   const slamToleranceM = 0.02;
   const pressTravel = floorY - pressRamH * 0.5 - pressOriginY - slamToleranceM;
 
@@ -652,25 +652,32 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
     readonly phaseFrac: number;
     readonly floorBumpAfter?: boolean;
     readonly overheadPegAfter?: boolean;
+    readonly bumperClusterAfter?: boolean;
   }
 
   const pressSpecs: readonly PressSpec[] = [
-    // Bay 1 & 2: Alternating opening wave pair (anti-phase)
-    { gapBefore: 2.8, width: 3.4, speed: 2.15, phaseFrac: 0.24, floorBumpAfter: true },
-    { gapBefore: 2.8, width: 3.4, speed: 2.15, phaseFrac: 0.74, overheadPegAfter: true },
-    // Bay 3: Wide heavy industrial hammer
-    { gapBefore: 2.8, width: 4.2, speed: 1.85, phaseFrac: 0.12, floorBumpAfter: true },
-    // Bay 4: Fast mid-gauntlet rhythm breaker
-    { gapBefore: 2.9, width: 3.2, speed: 2.45, phaseFrac: 0.56, floorBumpAfter: true, overheadPegAfter: true },
-    // Bay 5 & 6: Rapid twin-press chokepoint
-    { gapBefore: 2.7, width: 2.9, speed: 2.85, phaseFrac: 0.06 },
-    { gapBefore: 1.5, width: 2.9, speed: 2.85, phaseFrac: 0.54, floorBumpAfter: true },
-    // Bay 7: Final giant boss press directly before the finish gate
-    { gapBefore: 3.1, width: 4.6, speed: 1.98, phaseFrac: 0.36 },
+    // Sector 1 — Entry & Wave Rhythm (x ≈ 14m–38m, 4 presses)
+    { gapBefore: 1.4, width: 2.9, speed: 1.95, phaseFrac: 0.2, floorBumpAfter: true },
+    { gapBefore: 3.4, width: 3.1, speed: 1.95, phaseFrac: 0.7, overheadPegAfter: true },
+    { gapBefore: 3.5, width: 3.2, speed: 2.1, phaseFrac: 0.35, floorBumpAfter: true },
+    { gapBefore: 3.5, width: 3.0, speed: 2.1, phaseFrac: 0.85, bumperClusterAfter: true },
+
+    // Sector 2 — Bumper Chokepoint & Twin Crushers (x ≈ 42m–70m, 4 presses)
+    { gapBefore: 6.8, width: 3.4, speed: 2.25, phaseFrac: 0.15, floorBumpAfter: true },
+    { gapBefore: 3.8, width: 3.2, speed: 2.4, phaseFrac: 0.62, bumperClusterAfter: true },
+    { gapBefore: 6.6, width: 3.0, speed: 2.65, phaseFrac: 0.08 },
+    { gapBefore: 1.6, width: 3.0, speed: 2.65, phaseFrac: 0.56, floorBumpAfter: true },
+
+    // Sector 3 — High-Speed Gauntlet & Final Colossus (x ≈ 74m–96m, 4 presses)
+    { gapBefore: 4.0, width: 3.1, speed: 2.85, phaseFrac: 0.28, overheadPegAfter: true },
+    { gapBefore: 3.4, width: 3.2, speed: 3.05, phaseFrac: 0.76, floorBumpAfter: true },
+    { gapBefore: 3.3, width: 3.4, speed: 3.15, phaseFrac: 0.18, overheadPegAfter: true },
+    { gapBefore: 3.4, width: 4.8, speed: 2.35, phaseFrac: 0.5 },
   ];
 
-  const gantryStartX = spawnMaxX + 1.2;
-  let cursorX = spawnMaxX + 1.4;
+  const baseStartX = Math.max(12.0, spawnMaxX + 1.4);
+  const gantryStartX = baseStartX - 0.2;
+  let cursorX = baseStartX;
   const pressCenters: { readonly x: number; readonly halfW: number }[] = [];
 
   for (let i = 0; i < pressSpecs.length; i++) {
@@ -689,7 +696,7 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
       travel: pressTravel,
       speedRadPerSec: spec.speed,
       phaseOffset: spec.phaseFrac * TWO_PI,
-      restitution: 0.25,
+      restitution: 0.22,
       motionProfile: 'crusher',
       crushesOrbs: true,
       anvilY: floorY,
@@ -698,15 +705,24 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
     cursorX = cx + spec.width * 0.5;
   }
 
-  const finishLineX = cursorX + 3.4;
-  const corridorW = Math.max(60.0, finishLineX + 4.8);
+  const finishLineX = Math.max(100.0, cursorX + 4.0);
+  const corridorW = Math.max(106.5, finishLineX + 6.5);
 
-  // Overhead armored press gantry beam spanning all 7 press bays (prevents orbs cheesing over presses)
+  // Overhead armored steel press gantry spanning all 12 press bays (y = 1.0..5.8m)
   const gantryEndX = cursorX + 1.6;
   const gantryW = gantryEndX - gantryStartX;
-  b.addBox('wall', gantryStartX + gantryW * 0.5, gantryBottomY * 0.5, gantryW * 0.5, gantryBottomY * 0.5, 0, 0.2);
+  const gantryH = gantryBottomY - topY;
+  b.addBox(
+    'wall',
+    gantryStartX + gantryW * 0.5,
+    topY + gantryH * 0.5,
+    gantryW * 0.5,
+    gantryH * 0.5,
+    0,
+    0.2,
+  );
 
-  // Low-profile floor rumble bumps & mid-corridor deflectors between press bays
+  // Inter-bay floor speed-bumps, overhead deflectors & Sector 2 staggered rebound bumper clusters
   for (let i = 0; i < pressSpecs.length - 1; i++) {
     const spec = pressSpecs[i] as PressSpec;
     const leftPress = pressCenters[i] as { readonly x: number; readonly halfW: number };
@@ -716,20 +732,31 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
     const bayGap = rightEdge - leftEdge;
     if (bayGap < 1.8) continue;
     const midX = (leftEdge + rightEdge) * 0.5;
-    if (spec.floorBumpAfter) {
-      // Low-profile floor bump lifts rolling orbs slightly so packs jostle without stalling
-      b.addPeg(midX, floorY - 0.08, 0.38, 0.45);
-    }
-    if (spec.overheadPegAfter) {
-      // Mid-corridor overhead deflector keeps bouncing flyers inside the press zone
-      b.addPeg(midX, 12.6, 0.56, 0.55);
+
+    if (spec.bumperClusterAfter && bayGap >= 4.4) {
+      // Staggered rebound bumper cluster slows runaway leaders & bunches rivals for overtakes
+      const cx1 = leftEdge + bayGap * 0.32;
+      const cx2 = leftEdge + bayGap * 0.68;
+      b.addPeg(cx1, floorY - 3.6, 0.52, 0.62);
+      b.addPeg(midX, floorY - 1.65, 0.48, 0.58);
+      b.addPeg(cx2, floorY - 3.4, 0.52, 0.62);
+      b.addPeg(midX, floorY - 5.6, 0.54, 0.55);
+    } else {
+      if (spec.floorBumpAfter) {
+        // Low-profile floor speed-bump keeps orbs jostling without trapping them
+        b.addPeg(midX, floorY - 0.06, 0.34, 0.42);
+      }
+      if (spec.overheadPegAfter) {
+        // Mid-corridor deflector keeps airborne bounces inside the press tunnel
+        b.addPeg(midX, 11.8, 0.54, 0.52);
+      }
     }
   }
 
-  // Solid steel conveyor floor, ceiling, left hopper wall & right catch wall
-  const floorHalfH = 1.5;
-  b.addBox('basin', corridorW / 2, floorY + floorHalfH, corridorW / 2 + wt, floorHalfH, 0, 0.18);
-  const ceilingHalfH = 0.75;
+  // Solid steel conveyor floor (y = 18..20m), ceiling slab (y = 0..1m), left & right catch walls
+  const floorHalfH = 1.0;
+  b.addBox('basin', corridorW / 2, floorY + floorHalfH, corridorW / 2 + wt, floorHalfH, 0, 0.16);
+  const ceilingHalfH = 0.5;
   b.addBox('wall', corridorW / 2, topY - ceilingHalfH, corridorW / 2 + wt, ceilingHalfH, 0);
   const wallTop = topY - 2 * ceilingHalfH;
   const wallBottom = floorY + 2 * floorHalfH;
@@ -742,11 +769,11 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
     presetId: params.presetId,
     label,
     orientation: 'horizontal',
-    conveyorSpeed: 4.1,
+    conveyorSpeed: 2.65,
     finishLineX,
     bounds: { minX: 0, minY: topY, maxX: corridorW, maxY: floorY },
     spawn,
-    gateZoneY: floorY * 0.55,
+    gateZoneY: (topY + floorY) * 0.55,
     statics: b.statics,
     kinematics: b.spinners.map((sp) => sp.obstacle),
     pistons: b.pistons.map((ps) => ps.obstacle),

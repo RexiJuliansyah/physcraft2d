@@ -710,13 +710,15 @@ export class BackdropLayer {
       ).fill({ color: i % 2 === 0 ? 0x38bdf8 : 0xf59e0b, alpha: 0.032 });
     }
 
-    // 4. World-locked horizontal distance stencils & sector title
+    // 4. World-locked horizontal distance stencils & 3-sector labels
     const stG = this.stencilG.clear();
     const oldChildren = this.stencilTexts.removeChildren();
     for (const ch of oldChildren) ch.destroy();
 
     const totalLenM = Math.max(1, Math.round(b.maxX - b.minX));
-    for (let distM = 0; distM <= totalLenM; distM += 10) {
+    const finishM = arena.finishLineX !== null ? Math.round(arena.finishLineX - b.minX) : totalLenM;
+    const distStepM = totalLenM >= 80 ? 20 : 10;
+    for (let distM = 0; distM < finishM - 6; distM += distStepM) {
       const wx = (b.minX + distM) * PPM;
       stG
         .moveTo(wx, minY + 10)
@@ -729,29 +731,29 @@ export class BackdropLayer {
         text: `${String(distM).padStart(2, '0')}m`,
         style: {
           fontFamily: 'JetBrains Mono, monospace',
-          fontSize: 15,
+          fontSize: 16,
           fontWeight: '700',
           fill: THEME.cyan,
         },
       });
-      tickText.alpha = 0.26;
+      tickText.alpha = 0.28;
       tickText.anchor.set(0.5, 0);
-      tickText.position.set(wx, minY + 42);
+      tickText.position.set(wx, maxY - 62);
       this.stencilTexts.addChild(tickText);
     }
 
-    const bannerCenters = [0.22, 0.54, 0.84];
+    const bannerCenters = [0.24, 0.54, 0.83];
     const bannerLabels = [
-      'BAY 01 // CONVEYOR INTAKE',
-      'BAY 02 // HYDRAULIC CRUSHER LINE',
-      'BAY 03 // FINAL PRESS GAUNTLET',
+      'SECTOR 01 // WAVE RHYTHM',
+      'SECTOR 02 // BUMPER CHOKEPOINT',
+      'SECTOR 03 // FINAL COLOSSUS',
     ];
     for (let i = 0; i < bannerLabels.length; i++) {
       const lbl = new Text({
         text: bannerLabels[i] as string,
         style: {
           fontFamily: 'Space Grotesk, Inter, sans-serif',
-          fontSize: 26,
+          fontSize: 28,
           fontWeight: '700',
           letterSpacing: 3.5,
           fill: THEME.textSecondary,
@@ -759,7 +761,7 @@ export class BackdropLayer {
       });
       lbl.anchor.set(0.5);
       lbl.alpha = 0.16;
-      lbl.position.set(minX + corrW * (bannerCenters[i] ?? 0.5), minY + corrH * 0.5);
+      lbl.position.set(minX + corrW * (bannerCenters[i] ?? 0.5), minY + corrH * 0.62);
       this.stencilTexts.addChild(lbl);
     }
 

@@ -420,6 +420,8 @@ export class ObstacleLayer {
         this.drawPeg25D(shape, sh, g);
       } else if (shape.kind === 'splitter') {
         this.drawSplitter25D(shape, sh, g, add);
+      } else if (this.isOverheadGantryBeam(arena, shape)) {
+        this.drawOverheadGantry25D(arena, shape, sh, g, add);
       } else {
         this.drawStructural25D(shape, sh, g, add);
       }
@@ -1020,6 +1022,172 @@ export class ObstacleLayer {
     label.position.set(fx, topY + 23);
 
     this.finishGateContainer.addChild(g, beacon, label);
+  }
+
+  /** Detects the wide overhead hydraulic press gantry beam on horizontal press arenas. */
+  private isOverheadGantryBeam(arena: Arena, shape: StaticObstacleShape): boolean {
+    if (arena.orientation !== 'horizontal' || shape.kind !== 'wall' || shape.points.length < 4) {
+      return false;
+    }
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const pt of shape.points) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const w = maxX - minX;
+    const h = maxY - minY;
+    return w > 24 && h >= 2.5 && minY <= arena.bounds.minY + 0.5;
+  }
+
+  /**
+   * Renders the solid overhead press mounting beam in `2.5D Sci-Fi` as segmented beveled
+   * industrial steel girder plates with subtle rivets, plate seams, diagonal truss ribs,
+   * an armored lower I-beam flange, and recessed bottom hydraulic mounting brackets.
+   * Pre-built once per arena build — zero per-frame redraws or allocations.
+   */
+  private drawOverheadGantry25D(
+    arena: Arena,
+    shape: StaticObstacleShape,
+    sh: Graphics,
+    g: Graphics,
+    add: Graphics,
+  ): void {
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const pt of shape.points) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const x0 = minX * PPM;
+    const y0 = minY * PPM;
+    const w = (maxX - minX) * PPM;
+    const h = (maxY - minY) * PPM;
+    const yBot = y0 + h;
+
+    // 1. Deep drop shadow cast onto rear corridor wall
+    sh.rect(x0 + SHADOW_DX, y0 + SHADOW_DY, w, h + 6).fill({
+      color: THEME.shadowColor,
+      alpha: 0.65,
+    });
+
+    // 2. Main armored gunmetal girder backing + recessed inner web channel
+    g.rect(x0, y0, w, h)
+      .fill({ color: 0x111827, alpha: 0.99 })
+      .stroke({ width: 2.2, color: THEME.bulkheadBevel, alpha: 0.92 });
+
+    const flangeH = 18;
+    const webTop = y0 + flangeH;
+    const webH = Math.max(24, h - flangeH * 2);
+    g.rect(x0 + 4, webTop, w - 8, webH).fill({ color: 0x0b1220, alpha: 0.96 });
+
+    // 3. Segmented beveled steel girder plates (~6m = 240px per plate) with rivets, seams & truss relief
+    const segW = 6 * PPM;
+    for (let sx = x0; sx < x0 + w; sx += segW) {
+      const sw = Math.min(segW, x0 + w - sx);
+      if (sw < 32) continue;
+
+      // Plate beveled panel inset
+      const px = sx + 6;
+      const py = webTop + 6;
+      const pw = sw - 12;
+      const ph = webH - 12;
+      g.rect(px, py, pw, ph)
+        .fill({ color: THEME.bulkheadPlate, alpha: 0.92 })
+        .stroke({ width: 1.5, color: THEME.bulkheadBevel, alpha: 0.72 });
+
+      // Inner recessed chamfered cavity
+      if (pw > 36 && ph > 24) {
+        g.rect(px + 10, py + 10, pw - 20, ph - 20)
+          .fill({ color: 0x0d1526, alpha: 0.95 })
+          .stroke({ width: 1.2, color: 0x334155, alpha: 0.65 });
+
+        // Subtle diagonal X-brace web truss relief inside plate cavity
+        g.moveTo(px + 12, py + 12)
+          .lineTo(px + pw - 12, py + ph - 12)
+          .moveTo(px + pw - 12, py + 12)
+          .lineTo(px + 12, py + ph - 12)
+          .stroke({ width: 2.2, color: 0x1e293b, alpha: 0.85 });
+      }
+
+      // Corner & mid steel rivets
+      const inset = 6;
+      const rxL = px + inset;
+      const rxR = px + pw - inset;
+      const ryT = py + inset;
+      const ryB = py + ph - inset;
+      g.circle(rxL, ryT, 2.3)
+        .fill({ color: 0x94a3b8, alpha: 0.85 })
+        .circle(rxR, ryT, 2.3)
+        .fill({ color: 0x94a3b8, alpha: 0.85 })
+        .circle(rxL, ryB, 2.3)
+        .fill({ color: 0x94a3b8, alpha: 0.85 })
+        .circle(rxR, ryB, 2.3)
+        .fill({ color: 0x94a3b8, alpha: 0.85 });
+      if (pw > 120) {
+        const rxM = px + pw * 0.5;
+        g.circle(rxM, ryT, 2.1)
+          .fill({ color: 0x64748b, alpha: 0.8 })
+          .circle(rxM, ryB, 2.1)
+          .fill({ color: 0x64748b, alpha: 0.8 });
+      }
+
+      // Vertical plate seam groove between segments
+      if (sx > x0) {
+        g.moveTo(sx, y0 + 2)
+          .lineTo(sx, yBot - 2)
+          .stroke({ width: 2.2, color: 0x04070d, alpha: 0.95 })
+          .moveTo(sx + 2, y0 + 2)
+          .lineTo(sx + 2, yBot - 2)
+          .stroke({ width: 1.1, color: THEME.bulkheadBevel, alpha: 0.5 });
+      }
+    }
+
+    // 4. Heavy upper & lower steel I-beam flanges + crisp cyan industrial edge highlight
+    g.rect(x0, y0, w, flangeH)
+      .fill({ color: THEME.bulkheadPanel, alpha: 0.98 })
+      .stroke({ width: 1.5, color: THEME.bulkheadBevel, alpha: 0.85 });
+    g.rect(x0, yBot - flangeH, w, flangeH)
+      .fill({ color: THEME.bulkheadPanel, alpha: 0.98 })
+      .stroke({ width: 1.8, color: THEME.bulkheadBevel, alpha: 0.95 });
+    g.moveTo(x0 + 2, yBot - flangeH + 2)
+      .lineTo(x0 + w - 2, yBot - flangeH + 2)
+      .stroke({ width: 1.6, color: THEME.specularEdge, alpha: 0.7 });
+    add
+      .moveTo(x0 + 2, yBot - 1)
+      .lineTo(x0 + w - 2, yBot - 1)
+      .stroke({ width: 2.2, color: THEME.cyan, alpha: 0.32 });
+
+    // 5. Heavy bottom hydraulic mounting gusset brackets aligned directly over each press
+    for (const p of arena.pistons) {
+      if (!p.crushesOrbs) continue;
+      const cx = p.originX * PPM;
+      if (cx < x0 || cx > x0 + w) continue;
+      const bracketW = p.width * PPM * 0.92;
+      const bx = cx - bracketW * 0.5;
+      const by = yBot - flangeH - 12;
+      // Stepped gusset collar + amber status indicator bar
+      g.rect(bx, by, bracketW, flangeH + 14)
+        .fill({ color: 0x1e293b, alpha: 1 })
+        .stroke({ width: 2, color: THEME.bulkheadBevel, alpha: 0.95 })
+        .rect(bx + 8, by + 5, bracketW - 16, 6)
+        .fill({ color: 0x090d14, alpha: 0.95 })
+        .rect(cx - 18, by + 6, 36, 4)
+        .fill({ color: THEME.amber, alpha: 0.88 });
+      // Gusset corner bolts
+      g.circle(bx + 10, yBot - 6, 2.5)
+        .fill({ color: 0x94a3b8, alpha: 0.92 })
+        .circle(bx + bracketW - 10, yBot - 6, 2.5)
+        .fill({ color: 0x94a3b8, alpha: 0.92 });
+    }
   }
 
   private drawStructural25D(
