@@ -540,6 +540,69 @@ export class SparkPool {
     }
   }
 
+  /**
+   * Emits orb-colored crush splat & crimson/metallic sparks when a Closing Wall eliminates an orb
+   * (handles both `'closingWall'` crush and `'closingWallSpiked'` impale; reuses 120-slot pool).
+   */
+  emitClosingWallCrush(
+    worldX: number,
+    worldY: number,
+    colorHex: number,
+    spiked: boolean,
+    tickSalt: number,
+  ): void {
+    if (this.pool.length === 0) return;
+    const px = worldX * PPM;
+    const py = worldY * PPM;
+    const burstCount = spiked ? 10 : 8;
+    const baseHash = hashUint32(
+      Math.imul(tickSalt + 211, 2654435761) ^
+        Math.imul(Math.round(px), 374761393) ^
+        Math.imul(Math.round(py), 668265263) ^
+        colorHex,
+    );
+
+    for (let i = 0; i < burstCount; i++) {
+      const slot = this.pool[this.nextSlot] as SparkSlot;
+      this.nextSlot = (this.nextSlot + 1) % SPARK_POOL_SIZE;
+
+      const h1 = hashUint32(baseHash + i * 7919) / 4294967296;
+      const h2 = hashUint32(baseHash + i * 15485863 + 23) / 4294967296;
+      const h3 = hashUint32(baseHash + i * 32452843 + 47) / 4294967296;
+
+      const angle = (i / burstCount) * Math.PI * 2 + (h1 - 0.5) * 0.45;
+      const spd = (spiked ? 220 : 170) + h2 * 280;
+      const isAccentSpark = i % 3 === 0;
+
+      slot.active = true;
+      slot.x = px + (h3 - 0.5) * 12;
+      slot.y = py + (h1 - 0.5) * 12;
+      slot.vx = Math.cos(angle) * spd;
+      slot.vy = Math.sin(angle) * spd - 45;
+      slot.age = 0;
+      slot.life = 0.22 + h3 * 0.2;
+      slot.baseScale = isAccentSpark ? 0.8 + h2 * 0.65 : 0.72 + h2 * 0.6;
+
+      slot.sprite.tint = isAccentSpark
+        ? spiked
+          ? i === 0
+            ? 0xffffff
+            : 0xe11d48
+          : i === 0
+            ? THEME.sparkCore
+            : THEME.amber
+        : colorHex;
+      slot.sprite.position.set(slot.x, slot.y);
+      slot.sprite.rotation = Math.atan2(slot.vy, slot.vx);
+      slot.sprite.scale.set(
+        slot.baseScale * (isAccentSpark ? 1.3 : 1.0),
+        slot.baseScale * (isAccentSpark ? 0.7 : 0.9),
+      );
+      slot.sprite.alpha = 1;
+      slot.sprite.visible = true;
+    }
+  }
+
   sync(dtRenderSec = FIXED_DT): void {
     const dt = Math.min(0.05, Math.max(0.004, dtRenderSec));
     for (const s of this.pool) {

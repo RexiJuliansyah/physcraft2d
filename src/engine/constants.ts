@@ -15,6 +15,11 @@ import type {
   CameraKeyframeTransition,
   CameraKeyframeType,
   CameraMode,
+  ClosingWallAxisCode,
+  ClosingWallAxisSetting,
+  ClosingWallMode,
+  ClosingWallModeCode,
+  ClosingWallsRuleParams,
   FollowWeightKey,
   GravityFlipRuleParams,
   GravityShiftDirection,
@@ -48,6 +53,8 @@ export const MAX_ENTITIES = 500;
 export const MAX_SAWBLADES = 16;
 /** Hard pool ceiling for unified stage-placed + rule-spawned Wind / Air Jet Zones. */
 export const MAX_WIND_ZONES = 12;
+/** Hard pool ceiling for unified stage-placed + rule-spawned Closing / Shrinking Walls. */
+export const MAX_CLOSING_WALLS = 8;
 
 /** Maximum ticks allowed in a single fast-forward call (safety cap: 5 simulated minutes). */
 export const MAX_FAST_FORWARD_TICKS = 60 * 300;
@@ -612,6 +619,98 @@ export function decodeWindZonesParams(
   return { count, onsetTime, strength, direction, pulseSec, jetSpan };
 }
 
+/** Bounds for Rule Plugin #10: Closing / Shrinking Walls (`closingWalls`). */
+export const CLOSING_WALLS_LIMITS = {
+  onsetTime: { min: 0, max: 120, step: 1 },
+  closeSpeedPx: { min: 10, max: 120, step: 2 },
+  minGapRatio: { min: 0.0, max: 0.5, step: 0.02 },
+  axis: { min: 0, max: 3, step: 1 },
+  mode: { min: 0, max: 1, step: 1 },
+} as const;
+
+export const DEFAULT_CLOSING_WALLS_PARAMS: Readonly<ClosingWallsRuleParams> = {
+  onsetTime: 8,
+  closeSpeedPx: 36,
+  minGapRatio: 0.12,
+  axis: 0,
+  mode: 0,
+};
+
+export function encodeClosingWallAxis(setting: ClosingWallAxisSetting): ClosingWallAxisCode {
+  switch (setting) {
+    case 'horizontal':
+      return 1;
+    case 'vertical':
+      return 2;
+    case 'both':
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+export function decodeClosingWallAxis(raw: number | undefined): ClosingWallAxisSetting {
+  if (raw === undefined || !Number.isFinite(raw)) return 'auto';
+  const code = Math.round(raw);
+  if (code === 1) return 'horizontal';
+  if (code === 2) return 'vertical';
+  if (code === 3) return 'both';
+  return 'auto';
+}
+
+export function decodeClosingWallAxisCode(raw: number | undefined): ClosingWallAxisCode {
+  if (raw === undefined || !Number.isFinite(raw)) return 0;
+  const code = Math.round(raw);
+  if (code === 1) return 1;
+  if (code === 2) return 2;
+  if (code === 3) return 3;
+  return 0;
+}
+
+export function encodeClosingWallMode(mode: ClosingWallMode): ClosingWallModeCode {
+  return mode === 'spiked' ? 1 : 0;
+}
+
+export function decodeClosingWallMode(raw: number | undefined): ClosingWallMode {
+  return raw !== undefined && Number.isFinite(raw) && Math.round(raw) === 1 ? 'spiked' : 'crush';
+}
+
+export function decodeClosingWallModeCode(raw: number | undefined): ClosingWallModeCode {
+  return raw !== undefined && Number.isFinite(raw) && Math.round(raw) === 1 ? 1 : 0;
+}
+
+export function decodeClosingWallsParams(
+  params: Readonly<Record<string, number>> | undefined,
+): ClosingWallsRuleParams {
+  const L = CLOSING_WALLS_LIMITS;
+  const readNum = (key: string, fallback: number): number => {
+    const v = params?.[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  };
+  const onsetTime = clamp(
+    readNum('onsetTime', DEFAULT_CLOSING_WALLS_PARAMS.onsetTime),
+    L.onsetTime.min,
+    L.onsetTime.max,
+  );
+  const closeSpeedPx = clamp(
+    readNum('closeSpeedPx', DEFAULT_CLOSING_WALLS_PARAMS.closeSpeedPx),
+    L.closeSpeedPx.min,
+    L.closeSpeedPx.max,
+  );
+  const minGapRatio =
+    Math.round(
+      clamp(
+        readNum('minGapRatio', DEFAULT_CLOSING_WALLS_PARAMS.minGapRatio),
+        L.minGapRatio.min,
+        L.minGapRatio.max,
+      ) * 100,
+    ) / 100;
+  const axis = decodeClosingWallAxisCode(params?.['axis']);
+  const mode = decodeClosingWallModeCode(params?.['mode']);
+
+  return { onsetTime, closeSpeedPx, minGapRatio, axis, mode };
+}
+
 export const RULE_CATALOG: readonly RuleMetadata[] = [
   {
     id: 'rising-lava',
@@ -733,6 +832,19 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'direction', label: 'Dir', min: 0, max: 4, step: 1, defaultValue: 0, unit: '' },
       { key: 'pulseSec', label: 'Pulse', min: 0, max: 12, step: 0.5, defaultValue: 0, unit: 's' },
       { key: 'jetSpan', label: 'Span', min: 0.25, max: 0.75, step: 0.05, defaultValue: 0.45, unit: '' },
+    ],
+  },
+  {
+    id: 'closingWalls',
+    label: 'Closing Walls',
+    accentHex: '#E11D48',
+    defaultEnabled: false,
+    params: [
+      { key: 'onsetTime', label: 'Onset', min: 0, max: 120, step: 1, defaultValue: 8, unit: 's' },
+      { key: 'closeSpeedPx', label: 'Speed', min: 10, max: 120, step: 2, defaultValue: 36, unit: 'px/s' },
+      { key: 'minGapRatio', label: 'Min Gap', min: 0.0, max: 0.5, step: 0.02, defaultValue: 0.12, unit: '' },
+      { key: 'axis', label: 'Axis', min: 0, max: 3, step: 1, defaultValue: 0, unit: '' },
+      { key: 'mode', label: 'Mode', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
     ],
   },
 ];
@@ -889,6 +1001,13 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
       params['direction'] = decoded.direction;
       params['pulseSec'] = decoded.pulseSec;
       params['jetSpan'] = decoded.jetSpan;
+    } else if (entry.id === 'closingWalls') {
+      const decoded = decodeClosingWallsParams(params);
+      params['onsetTime'] = decoded.onsetTime;
+      params['closeSpeedPx'] = decoded.closeSpeedPx;
+      params['minGapRatio'] = decoded.minGapRatio;
+      params['axis'] = decoded.axis;
+      params['mode'] = decoded.mode;
     }
   }
   return { id: entry.id, enabled: entry.enabled, params };

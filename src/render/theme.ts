@@ -45,6 +45,7 @@ export const OBSTACLE_COLORS = {
   boostPad: 0x10b981,
   sawblade: 0xf97316,
   windZone: 0x38bdf8,
+  closingWall: 0xe11d48,
 } as const;
 
 export interface AspectResolution {

@@ -6,6 +6,8 @@ import {
   createDefaultRuleEntry,
   createDefaultRuleStack,
   encodeBlackHoleMode,
+  encodeClosingWallAxis,
+  encodeClosingWallMode,
   encodeGravityShiftDir,
   encodeLaserMountSetting,
   encodeLaserSweeperMode,
@@ -20,6 +22,7 @@ import {
 } from '../src/rules/LaserSweeperRule';
 import { evaluateSawbladeState, stepSawbladePose } from '../src/rules/SawbladesRule';
 import { evaluateWindZoneIntensity } from '../src/rules/WindZonesRule';
+import { evaluateClosingWallStep } from '../src/rules/ClosingWallsRule';
 import { RuleRegistry } from '../src/rules/RulePlugin';
 import type { RuleId, SawbladeObstacle, SimConfig } from '../src/engine/types';
 
@@ -120,6 +123,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         boostPads: [],
         sawblades: [],
         windZones: [],
+        closingWalls: [],
         preStep() {},
       };
     };
@@ -206,6 +210,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         boostPads: [],
         sawblades: [],
         windZones: [],
+        closingWalls: [],
         preStep() {},
       };
     };
@@ -302,6 +307,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         boostPads: [],
         sawblades: [],
         windZones: [],
+        closingWalls: [],
         preStep() {},
       };
     };
@@ -395,6 +401,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         boostPads: [],
         sawblades: [],
         windZones: [],
+        closingWalls: [],
         preStep() {},
       };
     };
@@ -495,6 +502,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         boostPads: [],
         sawblades: [],
         windZones: [],
+        closingWalls: [],
         preStep() {},
       };
     };
@@ -911,6 +919,7 @@ describe('Modular Rule Stack (AC-2)', () => {
         boostPads: [],
         sawblades: [],
         windZones: [],
+        closingWalls: [],
         preStep() {},
       };
     };
@@ -1378,6 +1387,7 @@ describe('Modular Rule Stack (AC-2)', () => {
             intensity: 1,
           },
         ],
+        closingWalls: [],
         preStep() {},
       };
     };
@@ -1488,5 +1498,129 @@ describe('Modular Rule Stack (AC-2)', () => {
         }
       }
     }
+  });
+
+  it('ClosingWallsRule handles warning/closing/holding lifecycle, Auto/H/V/Box axes, Crush & Spiked elimination reasons, zero wall inversion/tunneling, and zero-impulse live toggle/axis switch', async () => {
+    // 1. Pure lifecycle evaluator (including onsetTime === 0)
+    expect(evaluateClosingWallStep(0, 4, 2, 10)).toEqual({ state: 'inactive', travel: 0 });
+    expect(evaluateClosingWallStep(2.7, 4, 2, 10)).toEqual({ state: 'inactive', travel: 0 });
+    expect(evaluateClosingWallStep(2.9, 4, 2, 10)).toEqual({ state: 'warning', travel: 0 });
+    expect(evaluateClosingWallStep(6.0, 4, 2, 10)).toEqual({ state: 'closing', travel: 4 });
+    expect(evaluateClosingWallStep(12.0, 4, 2, 10)).toEqual({ state: 'holding', travel: 10 });
+    expect(evaluateClosingWallStep(0, 0, 2, 10)).toEqual({ state: 'closing', travel: 0 });
+
+    // 2. Axis resolution: Auto -> H (2 walls) on vertical gravity-chamber, V (2 walls) on horizontal hydraulic-crusher, Box -> 4 walls
+    const autoVertCfg = makeConfig(
+      ['closingWalls'],
+      { count: 16, presetId: 'gravity-chamber', appendages: { legged: false, miniWheel: false, wings: false } },
+      { closingWalls: { onsetTime: 2, closeSpeedPx: 40, minGapRatio: 0.12, axis: encodeClosingWallAxis('auto'), mode: encodeClosingWallMode('crush') } },
+    );
+    const vEng = await SimulationEngine.create(buildProceduralTrack, autoVertCfg, new RuleRegistry());
+    expect(vEng.closingWalls).toHaveLength(2);
+    expect(vEng.closingWalls.every((w) => Math.abs(w.axisX) === 1 && w.axisY === 0)).toBe(true);
+    // Live switch to 4-way Box -> 4 walls cleanly (Guardrail #1 zero-impulse setTranslation)
+    vEng.syncRules(
+      autoVertCfg.rules.map((r) =>
+        r.id === 'closingWalls' ? { ...r, params: { ...r.params, axis: encodeClosingWallAxis('both') } } : r,
+      ),
+    );
+    expect(vEng.closingWalls).toHaveLength(4);
+    // Live toggle OFF -> immediately clears active walls
+    vEng.syncRules(
+      autoVertCfg.rules.map((r) => (r.id === 'closingWalls' ? { ...r, enabled: false } : r)),
+    );
+    expect(vEng.closingWalls).toHaveLength(0);
+    vEng.dispose();
+
+    const autoHorizCfg = makeConfig(
+      ['closingWalls'],
+      { count: 16, presetId: 'hydraulic-crusher', appendages: { legged: false, miniWheel: false, wings: false } },
+      { closingWalls: { onsetTime: 2, closeSpeedPx: 40, minGapRatio: 0.12, axis: encodeClosingWallAxis('auto'), mode: encodeClosingWallMode('crush') } },
+    );
+    const hEng = await SimulationEngine.create(buildProceduralTrack, autoHorizCfg, new RuleRegistry());
+    expect(hEng.closingWalls).toHaveLength(2);
+    expect(hEng.closingWalls.every((w) => w.axisX === 0 && Math.abs(w.axisY) === 1)).toBe(true);
+    hEng.dispose();
+
+    // 3. Flush Crush mode (minGapRatio === 0) on vertical shaft: emits closingWallsEngaged once,
+    //    eliminates orbs with reason === 'closingWall', never inverts walls past center, zero tunneling/NaN, crowns winner!
+    const crushCfg = makeConfig(
+      ['closingWalls'],
+      { count: 30, seed: 303, presetId: 'gravity-chamber', appendages: { legged: false, miniWheel: false, wings: false } },
+      {
+        closingWalls: {
+          onsetTime: 2,
+          closeSpeedPx: 120, // 3.0 m/s
+          minGapRatio: 0.0,
+          axis: encodeClosingWallAxis('horizontal'),
+          mode: encodeClosingWallMode('crush'),
+        },
+      },
+    );
+    const crushReg = new RuleRegistry();
+    const crushEng = await SimulationEngine.create(buildProceduralTrack, crushCfg, crushReg);
+    expect(crushReg.hasEliminationRule()).toBe(true);
+    let engagedCount = 0;
+    const banners: string[] = [];
+    const crushReasons: string[] = [];
+    crushEng.events.on('closingWallsEngaged', () => {
+      engagedCount += 1;
+    });
+    crushEng.events.on('stageChanged', (ev) => banners.push(ev.label));
+    crushEng.events.on('eliminated', (ev) => crushReasons.push(ev.reason));
+
+    // Warning telegraph at t = 1.4s: walls sit flush at outer edge, 0 eliminations
+    crushEng.fastForwardTo(1.4);
+    expect(crushEng.closingWalls.every((w) => w.state === 'warning' && w.travel === 0)).toBe(true);
+    expect(engagedCount).toBe(0);
+    expect(crushReasons).toHaveLength(0);
+
+    // Run until full closure & winner
+    crushEng.fastForwardTo(12.0);
+    expect(engagedCount).toBe(1);
+    expect(banners).toContain('CLOSING WALLS ENGAGED');
+    expect(crushReasons.length).toBeGreaterThanOrEqual(28);
+    expect(crushReasons.every((r) => r === 'closingWall')).toBe(true);
+    expect(crushEng.winner).not.toBeNull();
+
+    // Guardrail #3: Left leading face never crosses Right leading face
+    const leftW = crushEng.closingWalls.find((w) => w.axisX === 1);
+    const rightW = crushEng.closingWalls.find((w) => w.axisX === -1);
+    expect(leftW).toBeDefined();
+    expect(rightW).toBeDefined();
+    if (leftW && rightW) {
+      expect(leftW.x + leftW.width * 0.5).toBeLessThanOrEqual(rightW.x - rightW.width * 0.5 + 1e-4);
+    }
+    for (const e of crushEng.entities) {
+      expect(Number.isFinite(e.x)).toBe(true);
+      expect(Number.isFinite(e.y)).toBe(true);
+      if (e.alive) {
+        expect(e.x).toBeGreaterThanOrEqual(crushEng.arena.bounds.minX - 0.15);
+        expect(e.x).toBeLessThanOrEqual(crushEng.arena.bounds.maxX + 0.15);
+      }
+    }
+    crushEng.dispose();
+
+    // 4. Guardrail #4: Spiked mode emits distinct reason === 'closingWallSpiked' immediately on contact
+    const spikedCfg = makeConfig(
+      ['closingWalls'],
+      { count: 30, seed: 404, presetId: 'gravity-chamber', appendages: { legged: false, miniWheel: false, wings: false } },
+      {
+        closingWalls: {
+          onsetTime: 0,
+          closeSpeedPx: 80,
+          minGapRatio: 0.3,
+          axis: encodeClosingWallAxis('horizontal'),
+          mode: encodeClosingWallMode('spiked'),
+        },
+      },
+    );
+    const spikedEng = await SimulationEngine.create(buildProceduralTrack, spikedCfg, new RuleRegistry());
+    const spikedReasons: string[] = [];
+    spikedEng.events.on('eliminated', (ev) => spikedReasons.push(ev.reason));
+    spikedEng.fastForwardTo(6.0);
+    expect(spikedReasons.length).toBeGreaterThan(0);
+    expect(spikedReasons.every((r) => r === 'closingWallSpiked')).toBe(true);
+    spikedEng.dispose();
   });
 });

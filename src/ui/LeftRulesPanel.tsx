@@ -13,6 +13,9 @@ import {
   CONFIG_LIMITS,
   RULE_CATALOG,
   decodeBlackHoleParams,
+  decodeClosingWallAxis,
+  decodeClosingWallMode,
+  decodeClosingWallsParams,
   decodeGravityFlipParams,
   decodeLaserSweeperParams,
   decodeLavaDirectionSetting,
@@ -21,6 +24,8 @@ import {
   decodeWindDirection,
   decodeWindZonesParams,
   encodeBlackHoleMode,
+  encodeClosingWallAxis,
+  encodeClosingWallMode,
   encodeGravityShiftDir,
   encodeLaserMountSetting,
   encodeLaserSweeperMode,
@@ -33,6 +38,7 @@ import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
 import { useStudioStore } from '../store/studioStore';
 import { SectionCard, SliderControl, ToggleRow } from './controls';
 import type {
+  ClosingWallAxisSetting,
   GravityShiftDirection,
   LaserMountSetting,
   LavaDirectionSetting,
@@ -102,6 +108,17 @@ const WIND_DIR_OPTIONS: readonly {
   { id: 'down', label: 'D', full: 'Down' },
 ];
 
+const CLOSING_WALL_AXIS_OPTIONS: readonly {
+  readonly id: ClosingWallAxisSetting;
+  readonly label: string;
+  readonly full: string;
+}[] = [
+  { id: 'auto', label: 'Auto', full: 'Auto' },
+  { id: 'horizontal', label: 'H', full: 'Horizontal' },
+  { id: 'vertical', label: 'V', full: 'Vertical' },
+  { id: 'both', label: 'Box', full: '4-Way Box' },
+];
+
 function formatRuleSummary(entry: RuleConfigEntry): string {
   switch (entry.id) {
     case 'rising-lava': {
@@ -145,6 +162,13 @@ function formatRuleSummary(entry: RuleConfigEntry): string {
       const dirOpt = WIND_DIR_OPTIONS.find((d) => d.id === dir);
       const pulseLabel = wz.pulseSec <= 0.01 ? 'Steady' : `Pulse ${wz.pulseSec.toFixed(1)}s`;
       return `${wz.count}× • @${Math.round(wz.onsetTime)}s • ${Math.round(wz.strength)} m/s² • ${pulseLabel} • ${dirOpt?.full ?? 'Auto'}`;
+    }
+    case 'closingWalls': {
+      const cw = decodeClosingWallsParams(entry.params);
+      const axis = decodeClosingWallAxis(cw.axis);
+      const axisOpt = CLOSING_WALL_AXIS_OPTIONS.find((a) => a.id === axis);
+      const modeLabel = decodeClosingWallMode(cw.mode) === 'spiked' ? 'Spiked' : 'Crush';
+      return `${modeLabel} • @${Math.round(cw.onsetTime)}s • ${Math.round(cw.closeSpeedPx)} px/s • Gap ${Math.round(cw.minGapRatio * 100)}% • ${axisOpt?.label ?? 'Auto'}`;
     }
   }
 }
@@ -779,6 +803,129 @@ function RuleRow({
                             : p.step < 1
                               ? `${val.toFixed(1)}${p.unit ? ` ${p.unit}` : ''}`
                               : `${Math.round(val)}${p.unit}`;
+                    return (
+                      <SliderControl
+                        key={p.key}
+                        label={p.label}
+                        value={val}
+                        min={p.min}
+                        max={p.max}
+                        step={p.step}
+                        displayValue={formatted}
+                        onChange={(next) => {
+                          onUpdateParam(p.key, next);
+                        }}
+                        live={!p.structural}
+                      />
+                    );
+                  })}
+                </>
+              );
+            })()
+          ) : entry.id === 'closingWalls' ? (
+            (() => {
+              const cw = decodeClosingWallsParams(entry.params);
+              const axis = decodeClosingWallAxis(cw.axis);
+              const mode = decodeClosingWallMode(cw.mode);
+              const sliderParams = meta.params.filter((p) => p.key !== 'axis' && p.key !== 'mode');
+              return (
+                <>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Axis</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Closing Wall Axis"
+                      className="grid grid-cols-4 gap-0.5 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      {CLOSING_WALL_AXIS_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-label={`Closing Wall Axis ${opt.full}`}
+                          aria-pressed={axis === opt.id}
+                          onClick={() => {
+                            onUpdateParam('axis', encodeClosingWallAxis(opt.id));
+                          }}
+                          className={`rounded px-1 py-1 text-[10px] font-medium transition-colors ${
+                            axis === opt.id
+                              ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/60'
+                              : 'text-text-secondary hover:text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Mode</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Closing Wall Mode"
+                      className="grid grid-cols-2 gap-1 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={mode === 'crush'}
+                        onClick={() => {
+                          onUpdateParam('mode', encodeClosingWallMode('crush'));
+                        }}
+                        className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                          mode === 'crush'
+                            ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/60'
+                            : 'text-text-secondary hover:text-slate-200'
+                        }`}
+                      >
+                        Crush
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={mode === 'spiked'}
+                        onClick={() => {
+                          onUpdateParam('mode', encodeClosingWallMode('spiked'));
+                        }}
+                        className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                          mode === 'spiked'
+                            ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/60'
+                            : 'text-text-secondary hover:text-slate-200'
+                        }`}
+                      >
+                        Spiked
+                      </button>
+                    </div>
+                  </div>
+
+                  {sliderParams.map((p) => {
+                    const val = entry.params[p.key] ?? p.defaultValue;
+                    const formatted =
+                      p.key === 'minGapRatio'
+                        ? val <= 0.005
+                          ? '0% (Flush)'
+                          : `${Math.round(val * 100)}%`
+                        : p.key === 'closeSpeedPx'
+                          ? `${Math.round(val)} px/s`
+                          : `${Math.round(val)}${p.unit}`;
                     return (
                       <SliderControl
                         key={p.key}

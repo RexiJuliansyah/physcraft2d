@@ -36,6 +36,10 @@ const MAX_CONCURRENT_SAW_VOICES = 4;
 const WIND_GUST_COOLDOWN_SEC = 0.075;
 const WIND_VOICE_DURATION_SEC = 0.16;
 const MAX_CONCURRENT_WIND_VOICES = 3;
+const CLOSING_WALL_ENGAGE_COOLDOWN_SEC = 0.12;
+const CLOSING_WALL_CRUSH_COOLDOWN_SEC = 0.045;
+const CLOSING_WALL_VOICE_DURATION_SEC = 0.125;
+const MAX_CONCURRENT_CLOSING_WALL_VOICES = 4;
 
 /**
  * Records exact output-video-timeline audio cues during offline WebCodecs export.
@@ -51,6 +55,7 @@ export class AudioCueRecorder {
   private readonly activeLaserVoiceEnds: number[] = [];
   private readonly activeSawVoiceEnds: number[] = [];
   private readonly activeWindVoiceEnds: number[] = [];
+  private readonly activeClosingWallVoiceEnds: number[] = [];
   private lastElimTimeSec = -1;
   private lastBlackHoleSlingshotTimeSec = -1;
   private lastBlackHoleElimTimeSec = -1;
@@ -64,6 +69,8 @@ export class AudioCueRecorder {
   private lastSawDeployTimeSec = -1;
   private lastSawSliceTimeSec = -1;
   private lastWindGustTimeSec = -1;
+  private lastClosingWallEngageTimeSec = -1;
+  private lastClosingWallCrushTimeSec = -1;
   private lastRumbleSampleSec = -1;
 
   constructor() {
@@ -79,6 +86,7 @@ export class AudioCueRecorder {
     this.activeLaserVoiceEnds.length = 0;
     this.activeSawVoiceEnds.length = 0;
     this.activeWindVoiceEnds.length = 0;
+    this.activeClosingWallVoiceEnds.length = 0;
     this.lastElimTimeSec = -1;
     this.lastBlackHoleSlingshotTimeSec = -1;
     this.lastBlackHoleElimTimeSec = -1;
@@ -92,6 +100,8 @@ export class AudioCueRecorder {
     this.lastSawDeployTimeSec = -1;
     this.lastSawSliceTimeSec = -1;
     this.lastWindGustTimeSec = -1;
+    this.lastClosingWallEngageTimeSec = -1;
+    this.lastClosingWallCrushTimeSec = -1;
     this.lastRumbleSampleSec = -1;
   }
 
@@ -204,6 +214,30 @@ export class AudioCueRecorder {
       this.recordedCues.push({
         timeSec: outputTimeSec,
         cue: { type: 'sawSlice' },
+      });
+      return true;
+    }
+
+    if (reason === 'closingWall' || reason === 'closingWallSpiked') {
+      if (
+        this.lastClosingWallCrushTimeSec >= 0 &&
+        outputTimeSec - this.lastClosingWallCrushTimeSec < CLOSING_WALL_CRUSH_COOLDOWN_SEC
+      ) {
+        return false;
+      }
+      for (let i = this.activeClosingWallVoiceEnds.length - 1; i >= 0; i--) {
+        if ((this.activeClosingWallVoiceEnds[i] ?? 0) <= outputTimeSec) {
+          this.activeClosingWallVoiceEnds.splice(i, 1);
+        }
+      }
+      if (this.activeClosingWallVoiceEnds.length >= MAX_CONCURRENT_CLOSING_WALL_VOICES) {
+        return false;
+      }
+      this.lastClosingWallCrushTimeSec = outputTimeSec;
+      this.activeClosingWallVoiceEnds.push(outputTimeSec + CLOSING_WALL_VOICE_DURATION_SEC);
+      this.recordedCues.push({
+        timeSec: outputTimeSec,
+        cue: { type: 'closingWallCrush' },
       });
       return true;
     }
@@ -386,6 +420,21 @@ export class AudioCueRecorder {
     this.recordedCues.push({
       timeSec: outputTimeSec,
       cue: { type: 'windGust' },
+    });
+    return true;
+  }
+
+  recordClosingWallEngage(outputTimeSec: number): boolean {
+    if (
+      this.lastClosingWallEngageTimeSec >= 0 &&
+      outputTimeSec - this.lastClosingWallEngageTimeSec < CLOSING_WALL_ENGAGE_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    this.lastClosingWallEngageTimeSec = outputTimeSec;
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'closingWallEngage' },
     });
     return true;
   }

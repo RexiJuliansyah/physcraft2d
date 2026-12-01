@@ -7,9 +7,16 @@ import { GravityFlipRule } from './GravityFlipRule';
 import { LaserSweeperRule } from './LaserSweeperRule';
 import { SawbladesRule } from './SawbladesRule';
 import { WindZonesRule } from './WindZonesRule';
-import { decodeBlackHoleMode, decodeLaserSweeperMode } from '../engine/constants';
+import { ClosingWallsRule } from './ClosingWallsRule';
+import {
+  decodeBlackHoleMode,
+  decodeClosingWallMode,
+  decodeClosingWallsParams,
+  decodeLaserSweeperMode,
+} from '../engine/constants';
 import type {
   BlackHoleViewState,
+  ClosingWallObstacle,
   GravityFlipViewState,
   HazardRenderState,
   LaserSweeperViewState,
@@ -45,6 +52,8 @@ export function createRulePlugin(entry: RuleConfigEntry): RulePlugin {
       return new SawbladesRule(entry.enabled, entry.params);
     case 'windZones':
       return new WindZonesRule(entry.enabled, entry.params);
+    case 'closingWalls':
+      return new ClosingWallsRule(entry.enabled, entry.params);
   }
 }
 
@@ -76,7 +85,17 @@ export class RuleRegistry {
       return true;
     }
     const ls = this.plugins.find((r) => r.id === 'laserSweeper');
-    return Boolean(ls?.enabled && decodeLaserSweeperMode(ls.params['mode']) === 'eliminate');
+    if (ls?.enabled && decodeLaserSweeperMode(ls.params['mode']) === 'eliminate') {
+      return true;
+    }
+    const cw = this.plugins.find((r) => r.id === 'closingWalls');
+    if (cw?.enabled) {
+      const cwParams = decodeClosingWallsParams(cw.params);
+      if (decodeClosingWallMode(cwParams.mode) === 'spiked' || cwParams.minGapRatio <= 0.15) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Apply live toggle/parameter changes without resetting the physics world. */
@@ -142,6 +161,7 @@ export class RuleRegistry {
     let laserSweeper: LaserSweeperViewState | null = null;
     let sawblades: readonly SawbladeObstacle[] | undefined;
     let windZones: readonly WindZoneObstacle[] | undefined;
+    let closingWalls: readonly ClosingWallObstacle[] | undefined;
 
     for (const p of this.plugins) {
       const info = p.getHazardLevel?.();
@@ -165,6 +185,8 @@ export class RuleRegistry {
         sawblades = info.sawblades;
       } else if (p.id === 'windZones') {
         windZones = info.windZones;
+      } else if (p.id === 'closingWalls') {
+        closingWalls = info.closingWalls;
       }
     }
 
@@ -181,6 +203,7 @@ export class RuleRegistry {
       laserSweeper,
       ...(sawblades && sawblades.length > 0 ? { sawblades } : {}),
       ...(windZones && windZones.length > 0 ? { windZones } : {}),
+      ...(closingWalls && closingWalls.length > 0 ? { closingWalls } : {}),
     };
   }
 }

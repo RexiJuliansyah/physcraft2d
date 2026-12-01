@@ -30,12 +30,26 @@ export type RuleId =
   | 'gravityFlip'
   | 'laserSweeper'
   | 'sawblades'
-  | 'windZones';
+  | 'windZones'
+  | 'closingWalls';
 export type SawbladeState = 'inactive' | 'deploying' | 'active';
 export type SawbladeOrientationCode = 0 | 1 | 2;
 export type SawbladeOrientationSetting = 'auto' | 'horizontal' | 'vertical';
 export type WindDirectionCode = 0 | 1 | 2 | 3 | 4;
 export type WindDirectionSetting = 'auto' | 'up' | 'left' | 'right' | 'down';
+export type ClosingWallAxisCode = 0 | 1 | 2 | 3;
+export type ClosingWallAxisSetting = 'auto' | 'horizontal' | 'vertical' | 'both';
+export type ClosingWallModeCode = 0 | 1;
+export type ClosingWallMode = 'crush' | 'spiked';
+export type ClosingWallState = 'inactive' | 'warning' | 'closing' | 'holding';
+
+export interface ClosingWallsRuleParams {
+  onsetTime: number; // 0–120 s
+  closeSpeedPx: number; // 10–120 world px/s
+  minGapRatio: number; // 0.0–0.5 fraction of arena span left open at full closure
+  axis: ClosingWallAxisCode; // 0 = auto, 1 = horizontal, 2 = vertical, 3 = both
+  mode: ClosingWallModeCode; // 0 = crush, 1 = spiked
+}
 
 export interface WindZonesRuleParams {
   count: number; // 1–6
@@ -311,6 +325,7 @@ export interface HazardRenderState {
   readonly laserSweeper: LaserSweeperViewState | null;
   readonly sawblades?: readonly SawbladeObstacle[];
   readonly windZones?: readonly WindZoneObstacle[];
+  readonly closingWalls?: readonly ClosingWallObstacle[];
 }
 
 export type RunState = 'running' | 'paused' | 'winner' | 'exporting';
@@ -378,6 +393,7 @@ export interface RuleHazardInfo {
   readonly laserSweeper?: LaserSweeperViewState | null;
   readonly sawblades?: readonly SawbladeObstacle[];
   readonly windZones?: readonly WindZoneObstacle[];
+  readonly closingWalls?: readonly ClosingWallObstacle[];
 }
 
 export interface RulePlugin {
@@ -409,7 +425,8 @@ export type ObstacleKind =
   | 'piston'
   | 'boostPad'
   | 'sawblade'
-  | 'windZone';
+  | 'windZone'
+  | 'closingWall';
 
 export interface Bounds {
   minX: number;
@@ -421,7 +438,10 @@ export interface Bounds {
 /** Static obstacle polygon in world meters (closed, convex). */
 export interface StaticObstacleShape {
   readonly id: number;
-  readonly kind: Exclude<ObstacleKind, 'spinner' | 'piston' | 'boostPad' | 'sawblade' | 'windZone'>;
+  readonly kind: Exclude<
+    ObstacleKind,
+    'spinner' | 'piston' | 'boostPad' | 'sawblade' | 'windZone' | 'closingWall'
+  >;
   readonly points: readonly Vec2[];
 }
 
@@ -553,6 +573,38 @@ export interface WindZoneObstacle {
   intensity: number;
 }
 
+/**
+ * Stage-Editor-ready multi-instance armored hydraulic Closing / Shrinking Wall (world meters).
+ * Fully JSON-serializable; advances inward along `(axisX, axisY)` from `(originX, originY)`.
+ */
+export interface ClosingWallObstacle {
+  readonly id: number;
+  readonly kind: 'closingWall';
+  /** Initial wall center X/Y at rest flush against outer arena edge (world meters). */
+  readonly originX: number;
+  readonly originY: number;
+  /** Full slab dimensions in world meters (`width` = X extent, `height` = Y extent). */
+  readonly width: number;
+  readonly height: number;
+  /** Normalized inward advance direction unit vector: `(1,0)`, `(-1,0)`, `(0,1)`, or `(0,-1)`. */
+  readonly axisX: number;
+  readonly axisY: number;
+  /** Maximum inward displacement in world meters (`>= 0`). */
+  readonly maxTravel: number;
+  /** Advance speed in world m/s. */
+  readonly closeSpeed: number;
+  /** `false` = `'crush'` push + pinch elimination; `true` = `'spiked'` lethal leading face. */
+  readonly lethalOnTouch: boolean;
+  // Runtime kinematic state (world meters)
+  x: number;
+  y: number;
+  prevX: number;
+  prevY: number;
+  travel: number;
+  prevTravel: number;
+  state: ClosingWallState;
+}
+
 export interface Arena {
   readonly presetId: ObstaclePresetId;
   readonly label: string;
@@ -574,6 +626,7 @@ export interface Arena {
   readonly boostPads: readonly BoostPadObstacle[];
   readonly sawblades: readonly SawbladeObstacle[];
   readonly windZones: readonly WindZoneObstacle[];
+  readonly closingWalls: readonly ClosingWallObstacle[];
   /** Drive kinematic bodies toward their pose at `nextSimTime` (called before world.step). */
   preStep(nextSimTime: number, onPistonSlam?: (piston: PistonObstacle) => void): void;
 }
@@ -598,6 +651,7 @@ export interface SimulationView {
   readonly boostPads: readonly BoostPadObstacle[];
   readonly sawblades: readonly SawbladeObstacle[];
   readonly windZones: readonly WindZoneObstacle[];
+  readonly closingWalls: readonly ClosingWallObstacle[];
   readonly tick: number;
   readonly simTime: number;
   readonly seed: number;

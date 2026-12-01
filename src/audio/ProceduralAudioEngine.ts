@@ -13,6 +13,7 @@ const MAX_CONCURRENT_BOOST_VOICES = 4;
 const MAX_CONCURRENT_LASER_VOICES = 4;
 const MAX_CONCURRENT_SAW_VOICES = 4;
 const MAX_CONCURRENT_WIND_VOICES = 3;
+const MAX_CONCURRENT_CLOSING_WALL_VOICES = 4;
 const PITCH_BAND_COOLDOWN_MS = 25;
 const MIN_COLLISION_IMPULSE = 1.6;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_MS = 45;
@@ -27,6 +28,8 @@ const LASER_DEFLECT_COOLDOWN_MS = 40;
 const SAW_DEPLOY_COOLDOWN_MS = 120;
 const SAW_SLICE_COOLDOWN_MS = 45;
 const WIND_GUST_COOLDOWN_MS = 75;
+const CLOSING_WALL_ENGAGE_COOLDOWN_MS = 120;
+const CLOSING_WALL_CRUSH_COOLDOWN_MS = 45;
 
 /**
  * Live Web Audio API procedural sound engine.
@@ -52,6 +55,7 @@ export class ProceduralAudioEngine {
   private activeLaserVoices = 0;
   private activeSawVoices = 0;
   private activeWindVoices = 0;
+  private activeClosingWallVoices = 0;
   private readonly bandLastPlayedMs = new Float64Array(8);
   private lastElimSoundMs = 0;
   private lastBlackHoleSlingshotMs = 0;
@@ -66,6 +70,8 @@ export class ProceduralAudioEngine {
   private lastSawDeployMs = 0;
   private lastSawSliceMs = 0;
   private lastWindGustMs = 0;
+  private lastClosingWallEngageMs = 0;
+  private lastClosingWallCrushMs = 0;
   private disposed = false;
 
   private readonly onVisibilityChange = (): void => {
@@ -261,6 +267,28 @@ export class ProceduralAudioEngine {
         this.activeSawVoices += 1;
         osc.onended = () => {
           this.activeSawVoices = Math.max(0, this.activeSawVoices - 1);
+        };
+      }
+      return;
+    }
+
+    if (reason === 'closingWall' || reason === 'closingWallSpiked') {
+      if (this.config.collisionPop <= 0) return;
+      if (this.activeClosingWallVoices >= MAX_CONCURRENT_CLOSING_WALL_VOICES) return;
+      if (nowMs - this.lastClosingWallCrushMs < CLOSING_WALL_CRUSH_COOLDOWN_MS) return;
+      this.lastClosingWallCrushMs = nowMs;
+      const osc = synthesizeCue(
+        this.ctx,
+        this.chain.input,
+        { type: 'closingWallCrush' },
+        this.config,
+        this.ctx.currentTime,
+        this.noiseBuffer ?? undefined,
+      );
+      if (osc) {
+        this.activeClosingWallVoices += 1;
+        osc.onended = () => {
+          this.activeClosingWallVoices = Math.max(0, this.activeClosingWallVoices - 1);
         };
       }
       return;
@@ -520,6 +548,32 @@ export class ProceduralAudioEngine {
         this.activeWindVoices = Math.max(0, this.activeWindVoices - 1);
       };
     }
+  }
+
+  playClosingWallEngage(): void {
+    if (
+      this.disposed ||
+      !this.enabled ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      (this.config.collisionPop <= 0 && this.config.lowRumble <= 0)
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastClosingWallEngageMs < CLOSING_WALL_ENGAGE_COOLDOWN_MS) return;
+    this.lastClosingWallEngageMs = nowMs;
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'closingWallEngage' },
+      this.config,
+      this.ctx.currentTime,
+      this.noiseBuffer ?? undefined,
+    );
   }
 
   playStageChanged(stage: number): void {

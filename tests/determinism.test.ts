@@ -4,6 +4,8 @@ import {
   DEFAULT_SIM_CONFIG,
   createDefaultRuleStack,
   encodeBlackHoleMode,
+  encodeClosingWallAxis,
+  encodeClosingWallMode,
   encodeGravityShiftDir,
   encodeLaserMountSetting,
   encodeLaserSweeperMode,
@@ -824,6 +826,54 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
         a.dispose();
         b.dispose();
       }
+    }
+  });
+
+  it('replays Closing / Shrinking Walls (Crush & Spiked) bit-identically at 1x vs 8x on both vertical (4-way Box) and horizontal (Auto ceiling/floor) arenas', async () => {
+    const cases = [
+      { presetId: 'gravity-chamber' as const, axis: 'both' as const, mode: 'crush' as const, minGapRatio: 0.0 },
+      { presetId: 'gravity-chamber' as const, axis: 'horizontal' as const, mode: 'spiked' as const, minGapRatio: 0.2 },
+      { presetId: 'hydraulic-crusher' as const, axis: 'auto' as const, mode: 'crush' as const, minGapRatio: 0.1 },
+    ];
+    for (const c of cases) {
+      const cfg: SimConfig = {
+        ...DEFAULT_SIM_CONFIG,
+        seed: 7742,
+        count: 50,
+        presetId: c.presetId,
+        appendages: { legged: false, miniWheel: false, wings: false },
+        rules: createDefaultRuleStack().map((r) =>
+          r.id === 'closingWalls'
+            ? {
+                ...r,
+                enabled: true,
+                params: {
+                  onsetTime: 1,
+                  closeSpeedPx: 80,
+                  minGapRatio: c.minGapRatio,
+                  axis: encodeClosingWallAxis(c.axis),
+                  mode: encodeClosingWallMode(c.mode),
+                },
+              }
+            : { ...r, enabled: false },
+        ),
+      };
+
+      const a = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+      const b = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+      const elimsA: string[] = [];
+      const elimsB: string[] = [];
+      a.events.on('eliminated', (ev) => elimsA.push(`${ev.tick}:${ev.entityId}:${ev.reason}`));
+      b.events.on('eliminated', (ev) => elimsB.push(`${ev.tick}:${ev.entityId}:${ev.reason}`));
+
+      runAtSpeed(a, 420, 1);
+      runAtSpeed(b, 420, 8);
+      expect(a.closingWalls.length).toBe(c.axis === 'both' ? 4 : 2);
+      expect(elimsB).toEqual(elimsA);
+      expect(b.closingWalls).toEqual(a.closingWalls);
+      expect(fingerprint(b)).toEqual(fingerprint(a));
+      a.dispose();
+      b.dispose();
     }
   });
 });

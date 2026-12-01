@@ -18,9 +18,11 @@ import {
   SCRUB_SAMPLE_STRIDE_TICKS,
   ScrubChunkBuilder,
   collectChunkTransferables,
+  extractClosingWallMeta,
   extractSawbladeMeta,
   extractWindZoneMeta,
   type ScrubCacheChunk,
+  type ScrubClosingWallMeta,
   type ScrubSawbladeMeta,
   type ScrubWindZoneMeta,
 } from './ScrubCache';
@@ -52,6 +54,8 @@ export type PrebakeWorkerResponse =
       readonly sawbladeMeta: readonly ScrubSawbladeMeta[];
       readonly windZoneCount: number;
       readonly windZoneMeta: readonly ScrubWindZoneMeta[];
+      readonly closingWallCount: number;
+      readonly closingWallMeta: readonly ScrubClosingWallMeta[];
       readonly survivalRanking: boolean;
     }
   | {
@@ -107,6 +111,8 @@ export async function runPrebakeJob(
     const sawbladeCount = sawbladeMeta.length;
     const windZoneMeta = extractWindZoneMeta(engine.windZones);
     const windZoneCount = windZoneMeta.length;
+    const closingWallMeta = extractClosingWallMeta(engine.closingWalls);
+    const closingWallCount = closingWallMeta.length;
     const survivalRanking =
       engine.config.rules.find((r) => r.id === 'rising-lava')?.enabled ?? false;
 
@@ -121,6 +127,8 @@ export async function runPrebakeJob(
       sawbladeMeta,
       windZoneCount,
       windZoneMeta,
+      closingWallCount,
+      closingWallMeta,
       survivalRanking,
     });
 
@@ -131,6 +139,7 @@ export async function runPrebakeJob(
       pistonCount,
       sawbladeCount,
       windZoneCount,
+      closingWallCount,
     );
 
     const flushBuilder = (): void => {

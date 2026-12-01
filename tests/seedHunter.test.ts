@@ -131,6 +131,31 @@ describe('DramaScorer (Headless 0–100 Scoring, Fingerprinting & Guardrails)', 
     expect(
       hasEliminationRuleEnabled({ ...noElimCfg, presetId: 'hydraulic-crusher' }),
     ).toBe(true);
+
+    // Closing Walls elimination eligibility: spiked OR minGapRatio <= 0.15 -> true; wide crush gap -> false
+    const cwSpikedCfg: SimConfig = {
+      ...noElimCfg,
+      rules: noElimCfg.rules.map((r) =>
+        r.id === 'closingWalls' ? { ...r, enabled: true, params: { ...r.params, mode: 1, minGapRatio: 0.4 } } : r,
+      ),
+    };
+    expect(hasEliminationRuleEnabled(cwSpikedCfg)).toBe(true);
+
+    const cwTightCrushCfg: SimConfig = {
+      ...noElimCfg,
+      rules: noElimCfg.rules.map((r) =>
+        r.id === 'closingWalls' ? { ...r, enabled: true, params: { ...r.params, mode: 0, minGapRatio: 0.12 } } : r,
+      ),
+    };
+    expect(hasEliminationRuleEnabled(cwTightCrushCfg)).toBe(true);
+
+    const cwWideCrushCfg: SimConfig = {
+      ...noElimCfg,
+      rules: noElimCfg.rules.map((r) =>
+        r.id === 'closingWalls' ? { ...r, enabled: true, params: { ...r.params, mode: 0, minGapRatio: 0.4 } } : r,
+      ),
+    };
+    expect(hasEliminationRuleEnabled(cwWideCrushCfg)).toBe(false);
   });
 
   it('matches live SimulationEngine winner & duration 1:1 and handles non-lava runs without NaN', async () => {

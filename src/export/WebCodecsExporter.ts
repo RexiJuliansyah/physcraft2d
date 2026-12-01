@@ -441,6 +441,11 @@ export async function runWebCodecsExport(
         cueRecorder.recordWindGust(currentOutputTimeSec);
       }
     }),
+    exportEngine.events.on('closingWallsEngaged', () => {
+      if (hasAudio) {
+        cueRecorder.recordClosingWallEngage(currentOutputTimeSec);
+      }
+    }),
     exportEngine.events.on('eliminated', (ev) => {
       renderer.notifyElimination(
         ev.entityId,

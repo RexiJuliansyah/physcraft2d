@@ -28,6 +28,12 @@ const SLOW_MO_DURATION_FRAMES = 150;
 const SAWBLADE_SLOW_MO_COOLDOWN_FRAMES = 600;
 /** Leader-to-active-sawblade proximity margin (meters) that triggers Auto Slow-Mo on Hazard. */
 const SAWBLADE_SLOW_MO_MARGIN_M = 1.6;
+/** 10-second deterministic cooldown between closing-wall squeeze slow-mo beats. */
+const CLOSING_WALL_SLOW_MO_COOLDOWN_FRAMES = 600;
+/** Leader-to-closing-wall face proximity margin (meters) for Auto Slow-Mo on Hazard. */
+const CLOSING_WALL_SLOW_MO_MARGIN_M = 1.6;
+/** Tight remaining-gap threshold (meters) for crush-mode closing wall slow-mo. */
+const CLOSING_WALL_TIGHT_GAP_M = 4.0;
 /** +14% dramatic zoom punch while 0.25x Auto Slow-Mo is active. */
 const SLOW_MO_ZOOM_PUNCH = 1.14;
 /** 1.5 seconds at 60 FPS render frames for non-slow-mo milestone beat pull-back. */
@@ -129,6 +135,7 @@ export class AutoDirectorCamera {
   private keyframes: CameraKeyframe[] = [];
   private slowMoFramesRemaining = 0;
   private sawbladeSlowMoCooldownFrames = 0;
+  private closingWallSlowMoCooldownFrames = 0;
   private triggeredFinalThree = false;
   private milestonePullbackFrames = 0;
 
@@ -206,6 +213,7 @@ export class AutoDirectorCamera {
   reset(view: SimulationView, canvasW: number, canvasH: number): void {
     this.slowMoFramesRemaining = 0;
     this.sawbladeSlowMoCooldownFrames = 0;
+    this.closingWallSlowMoCooldownFrames = 0;
     this.triggeredFinalThree = false;
     this.milestonePullbackFrames = 0;
     this.lockedLeaderId = null;
@@ -282,6 +290,9 @@ export class AutoDirectorCamera {
     if (this.sawbladeSlowMoCooldownFrames > 0) {
       this.sawbladeSlowMoCooldownFrames -= 1;
     }
+    if (this.closingWallSlowMoCooldownFrames > 0) {
+      this.closingWallSlowMoCooldownFrames -= 1;
+    }
 
     // Auto-trigger slow-mo once when alive count drops into final 3 showdown (2..3 alive).
     if (
@@ -313,6 +324,65 @@ export class AutoDirectorCamera {
           const dy = lead.y - saw.y;
           if (dx * dx + dy * dy <= thresh * thresh) {
             this.sawbladeSlowMoCooldownFrames = SAWBLADE_SLOW_MO_COOLDOWN_FRAMES;
+            this.triggerSlowMo();
+            break;
+          }
+        }
+      }
+    } else if (
+      this.config.autoSlowMo &&
+      !this.isSlowMoActive &&
+      this.closingWallSlowMoCooldownFrames === 0 &&
+      view.winner === null &&
+      view.closingWalls.length > 0
+    ) {
+      // Auto Slow-Mo on Hazard: trigger when #1 leader brushes a spiked closing wall or tight squeeze
+      const ranking = view.getRanking();
+      const leadId = ranking[0];
+      const lead = leadId !== undefined ? view.entities[leadId] : undefined;
+      if (lead?.alive) {
+        const b = view.arena.bounds;
+        for (let ci = 0; ci < view.closingWalls.length; ci++) {
+          const w = view.closingWalls[ci];
+          if (!w || (w.state !== 'closing' && w.state !== 'holding')) continue;
+          const halfDepth = Math.abs(w.axisX) * w.width * 0.5 + Math.abs(w.axisY) * w.height * 0.5;
+          const halfSpan = Math.abs(w.axisY) * w.width * 0.5 + Math.abs(w.axisX) * w.height * 0.5;
+          const dx = lead.x - w.x;
+          const dy = lead.y - w.y;
+          const trans = Math.abs(-dx * w.axisY + dy * w.axisX);
+          if (trans > halfSpan + lead.radius) continue;
+          const signedDist = dx * w.axisX + dy * w.axisY - halfDepth;
+          if (signedDist > lead.radius + CLOSING_WALL_SLOW_MO_MARGIN_M) continue;
+
+          if (w.lethalOnTouch) {
+            this.closingWallSlowMoCooldownFrames = CLOSING_WALL_SLOW_MO_COOLDOWN_FRAMES;
+            this.triggerSlowMo();
+            break;
+          }
+
+          // Crush mode: trigger only when remaining gap is genuinely tight
+          const leadingFacePos = w.x * w.axisX + w.y * w.axisY + halfDepth;
+          let opposingPos =
+            w.axisX > 0.5
+              ? b.maxX
+              : w.axisX < -0.5
+                ? -b.minX
+                : w.axisY > 0.5
+                  ? b.maxY
+                  : -b.minY;
+          for (let oi = 0; oi < view.closingWalls.length; oi++) {
+            if (oi === ci) continue;
+            const other = view.closingWalls[oi];
+            if (!other || (other.state !== 'closing' && other.state !== 'holding')) continue;
+            if (other.axisX * w.axisX + other.axisY * w.axisY >= -0.5) continue;
+            const oHalfDepth =
+              Math.abs(other.axisX) * other.width * 0.5 +
+              Math.abs(other.axisY) * other.height * 0.5;
+            const oFace = other.x * w.axisX + other.y * w.axisY - oHalfDepth;
+            if (oFace < opposingPos) opposingPos = oFace;
+          }
+          if (opposingPos - leadingFacePos <= CLOSING_WALL_TIGHT_GAP_M) {
+            this.closingWallSlowMoCooldownFrames = CLOSING_WALL_SLOW_MO_COOLDOWN_FRAMES;
             this.triggerSlowMo();
             break;
           }

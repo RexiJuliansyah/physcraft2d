@@ -354,7 +354,11 @@ export class HudOverlayLayer {
               ? 'vaporized by Laser Sweeper!'
               : reason === 'sawblade'
                 ? 'shredded by Circular Saw!'
-                : 'crushed by Gate!';
+                : reason === 'closingWallSpiked'
+                  ? 'impaled by Closing Walls!'
+                  : reason === 'closingWall'
+                    ? 'crushed by Closing Walls!'
+                    : 'crushed by Gate!';
     this.killFeedEntries.unshift({
       text: `${name} ${cause}`,
       colorHex,
@@ -687,7 +691,7 @@ export class HudOverlayLayer {
     const bh = 44 * s;
     const accent = this.cachedBannerText.includes('BLACK HOLE')
       ? THEME.violet
-      : this.cachedBannerText.includes('LASER')
+      : this.cachedBannerText.includes('LASER') || this.cachedBannerText.includes('CLOSING WALLS')
         ? THEME.crimson
         : this.cachedBannerText.includes('GRAVITY FLIP')
           ? THEME.amber

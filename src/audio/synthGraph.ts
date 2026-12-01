@@ -18,6 +18,8 @@ export type AudioCue =
   | { readonly type: 'sawDeploy' }
   | { readonly type: 'sawSlice' }
   | { readonly type: 'windGust' }
+  | { readonly type: 'closingWallEngage' }
+  | { readonly type: 'closingWallCrush' }
   | { readonly type: 'stageChanged'; readonly stage: number }
   | { readonly type: 'winnerFound' };
 
@@ -762,6 +764,107 @@ export function synthesizeCue(
       }
 
       return osc;
+    }
+
+    case 'closingWallEngage': {
+      const rumbleLevel = Math.max(0, Math.min(1, volumes.lowRumble / 100));
+      const level = Math.max(popLevel * 0.9, rumbleLevel);
+      if (level <= 0.001) return null;
+
+      // 1. Heavy industrial hydraulic lock/groan (115 Hz -> 42 Hz low-passed sawtooth)
+      const groanOsc = ctx.createOscillator();
+      const lp = ctx.createBiquadFilter();
+      const groanGain = ctx.createGain();
+      groanOsc.type = 'sawtooth';
+      groanOsc.frequency.setValueAtTime(115, startTime);
+      groanOsc.frequency.exponentialRampToValueAtTime(42, startTime + 0.36);
+
+      lp.type = 'lowpass';
+      lp.Q.setValueAtTime(3.2, startTime);
+      lp.frequency.setValueAtTime(480, startTime);
+      lp.frequency.exponentialRampToValueAtTime(140, startTime + 0.36);
+
+      groanGain.gain.setValueAtTime(0.0001, startTime);
+      groanGain.gain.linearRampToValueAtTime(level * 0.26, startTime + 0.02);
+      groanGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.39);
+
+      groanOsc.connect(lp);
+      lp.connect(groanGain);
+      groanGain.connect(destination);
+      groanOsc.start(startTime);
+      groanOsc.stop(startTime + 0.4);
+
+      // 2. Heavy pneumatic valve clank transient
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.Q.setValueAtTime(3.0, startTime);
+        bp.frequency.setValueAtTime(920, startTime);
+        bp.frequency.exponentialRampToValueAtTime(360, startTime + 0.14);
+
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(level * 0.18, startTime + 0.006);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.16);
+
+        src.connect(bp);
+        bp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.17);
+      }
+
+      return groanOsc;
+    }
+
+    case 'closingWallCrush': {
+      if (popLevel <= 0.001) return null;
+
+      // 1. Punchy metallic bulkhead crunch/impact (560 Hz -> 95 Hz)
+      const crunchOsc = ctx.createOscillator();
+      const lp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      crunchOsc.type = 'square';
+      crunchOsc.frequency.setValueAtTime(560, startTime);
+      crunchOsc.frequency.exponentialRampToValueAtTime(95, startTime + 0.1);
+
+      lp.type = 'lowpass';
+      lp.Q.setValueAtTime(2.6, startTime);
+      lp.frequency.setValueAtTime(1950, startTime);
+      lp.frequency.exponentialRampToValueAtTime(340, startTime + 0.11);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.21, startTime + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.12);
+
+      crunchOsc.connect(lp);
+      lp.connect(gain);
+      gain.connect(destination);
+      crunchOsc.start(startTime);
+      crunchOsc.stop(startTime + 0.125);
+
+      // 2. Crisp steel-grate crunch burst
+      if (noiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuffer;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.Q.setValueAtTime(2.2, startTime);
+        bp.frequency.setValueAtTime(2100, startTime);
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.0001, startTime);
+        ng.gain.linearRampToValueAtTime(popLevel * 0.22, startTime + 0.004);
+        ng.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.095);
+        src.connect(bp);
+        bp.connect(ng);
+        ng.connect(destination);
+        src.start(startTime);
+        src.stop(startTime + 0.105);
+      }
+
+      return crunchOsc;
     }
 
     case 'stageChanged': {

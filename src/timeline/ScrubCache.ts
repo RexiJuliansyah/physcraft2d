@@ -9,6 +9,7 @@
  */
 import {
   FIXED_DT,
+  MAX_CLOSING_WALLS,
   MAX_SAWBLADES,
   MAX_WIND_ZONES,
   clamp,
@@ -19,6 +20,8 @@ import { computePistonPhase01, isCrusherInCrushWindow } from '../obstacles/Proce
 import type {
   Arena,
   BlackHoleViewState,
+  ClosingWallObstacle,
+  ClosingWallState,
   EntityRecord,
   GravityFlipPhase,
   GravityFlipViewState,
@@ -61,6 +64,22 @@ export const SCRUB_LASER_STRIDE = 10;
 export const SCRUB_PISTON_STRIDE = 2;
 /** Sawblade floats per frame per sawblade: [x, y, monotonicAngle]. */
 export const SCRUB_SAWBLADE_STRIDE = 3;
+/** Closing Wall floats per frame per wall: [x, y]. */
+export const SCRUB_CLOSING_WALL_STRIDE = 2;
+
+function encodeClosingWallStateCode(state: ClosingWallState | undefined): number {
+  if (state === 'warning') return 1;
+  if (state === 'closing') return 2;
+  if (state === 'holding') return 3;
+  return 0;
+}
+
+function decodeClosingWallStateCode(code: number | undefined): ClosingWallState {
+  if (code === 1) return 'warning';
+  if (code === 2) return 'closing';
+  if (code === 3) return 'holding';
+  return 'inactive';
+}
 
 function encodeSawbladeStateCode(state: SawbladeState | undefined): number {
   if (state === 'deploying') return 1;
@@ -184,6 +203,20 @@ export interface ScrubWindZoneMeta {
   readonly phaseOffset: number;
 }
 
+/** Static per-closing-wall geometry metadata (stored once per cache/chunk). */
+export interface ScrubClosingWallMeta {
+  readonly id: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly axisX: number;
+  readonly axisY: number;
+  readonly maxTravel: number;
+  readonly closeSpeed: number;
+  readonly lethalOnTouch: boolean;
+}
+
 /** Zero-copy transferable frame chunk produced by the pre-bake worker. */
 export interface ScrubCacheChunk {
   readonly frameCount: number;
@@ -194,6 +227,8 @@ export interface ScrubCacheChunk {
   readonly sawbladeMeta: readonly ScrubSawbladeMeta[];
   readonly windZoneCount: number;
   readonly windZoneMeta: readonly ScrubWindZoneMeta[];
+  readonly closingWallCount: number;
+  readonly closingWallMeta: readonly ScrubClosingWallMeta[];
   readonly ticks: Int32Array;
   readonly simTimes: Float32Array;
   readonly entityData: Float32Array;
@@ -202,6 +237,8 @@ export interface ScrubCacheChunk {
   readonly sawbladeState: Uint8Array;
   readonly sawbladePos: Float32Array;
   readonly windZoneIntensity: Uint8Array;
+  readonly closingWallState: Uint8Array;
+  readonly closingWallPos: Float32Array;
   readonly gateData: Float32Array;
   readonly blackHoleData: Float32Array;
   readonly blackHoleMode: Uint8Array;
@@ -229,6 +266,8 @@ export interface ScrubCacheInit {
   readonly sawbladeMeta?: readonly ScrubSawbladeMeta[];
   readonly windZoneCount?: number;
   readonly windZoneMeta?: readonly ScrubWindZoneMeta[];
+  readonly closingWallCount?: number;
+  readonly closingWallMeta?: readonly ScrubClosingWallMeta[];
   readonly survivalRanking: boolean;
 }
 
@@ -239,6 +278,7 @@ export interface ScrubViewScratch {
   readonly pistons: PistonObstacle[];
   readonly sawblades: SawbladeObstacle[];
   readonly windZones: WindZoneObstacle[];
+  readonly closingWalls: ClosingWallObstacle[];
   readonly arena: Arena;
   readonly ranking: number[];
   readonly seenTop: Uint8Array;
@@ -329,6 +369,29 @@ export function extractWindZoneMeta(
   return meta;
 }
 
+export function extractClosingWallMeta(
+  closingWalls: readonly ClosingWallObstacle[],
+): ScrubClosingWallMeta[] {
+  const n = Math.min(MAX_CLOSING_WALLS, closingWalls.length);
+  const meta: ScrubClosingWallMeta[] = new Array<ScrubClosingWallMeta>(n);
+  for (let i = 0; i < n; i++) {
+    const w = closingWalls[i] as ClosingWallObstacle;
+    meta[i] = {
+      id: w.id,
+      originX: w.originX,
+      originY: w.originY,
+      width: w.width,
+      height: w.height,
+      axisX: w.axisX,
+      axisY: w.axisY,
+      maxTravel: w.maxTravel,
+      closeSpeed: w.closeSpeed,
+      lethalOnTouch: w.lethalOnTouch,
+    };
+  }
+  return meta;
+}
+
 /** Returns underlying ArrayBuffers of a chunk for zero-copy `postMessage(..., transfer)`. */
 export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[] {
   const buffers: ArrayBuffer[] = [
@@ -369,6 +432,13 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
   if (chunk.windZoneIntensity.byteLength > 0) {
     buffers.push(chunk.windZoneIntensity.buffer as ArrayBuffer);
   }
+  // Skip zero-byte closingWall buffers when closingWallCount === 0
+  if (chunk.closingWallState.byteLength > 0) {
+    buffers.push(chunk.closingWallState.buffer as ArrayBuffer);
+  }
+  if (chunk.closingWallPos.byteLength > 0) {
+    buffers.push(chunk.closingWallPos.buffer as ArrayBuffer);
+  }
   return buffers;
 }
 
@@ -382,11 +452,13 @@ export class ScrubChunkBuilder {
   private readonly pistonCount: number;
   private readonly sawbladeCount: number;
   private readonly windZoneCount: number;
+  private readonly closingWallCount: number;
   private readonly capacity: number;
   private count = 0;
 
   private sawbladeMeta: ScrubSawbladeMeta[] = [];
   private windZoneMeta: ScrubWindZoneMeta[] = [];
+  private closingWallMeta: ScrubClosingWallMeta[] = [];
   private ticks: Int32Array;
   private simTimes: Float32Array;
   private entityData: Float32Array;
@@ -395,6 +467,8 @@ export class ScrubChunkBuilder {
   private sawbladeState: Uint8Array;
   private sawbladePos: Float32Array;
   private windZoneIntensity: Uint8Array;
+  private closingWallState: Uint8Array;
+  private closingWallPos: Float32Array;
   private gateData: Float32Array;
   private blackHoleData: Float32Array;
   private blackHoleMode: Uint8Array;
@@ -420,12 +494,14 @@ export class ScrubChunkBuilder {
     pistonCount = 0,
     sawbladeCount = 0,
     windZoneCount = 0,
+    closingWallCount = 0,
   ) {
     this.entityCount = Math.max(0, entityCount);
     this.kinematicCount = Math.max(0, kinematicCount);
     this.pistonCount = Math.max(0, pistonCount);
     this.sawbladeCount = clamp(Math.round(sawbladeCount), 0, MAX_SAWBLADES);
     this.windZoneCount = clamp(Math.round(windZoneCount), 0, MAX_WIND_ZONES);
+    this.closingWallCount = clamp(Math.round(closingWallCount), 0, MAX_CLOSING_WALLS);
     this.capacity = Math.max(1, capacity);
 
     this.ticks = new Int32Array(this.capacity);
@@ -438,6 +514,10 @@ export class ScrubChunkBuilder {
       this.capacity * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE,
     );
     this.windZoneIntensity = new Uint8Array(this.capacity * this.windZoneCount);
+    this.closingWallState = new Uint8Array(this.capacity * this.closingWallCount);
+    this.closingWallPos = new Float32Array(
+      this.capacity * this.closingWallCount * SCRUB_CLOSING_WALL_STRIDE,
+    );
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
@@ -543,6 +623,32 @@ export class ScrubChunkBuilder {
       const wBase = f * this.windZoneCount;
       for (let i = 0; i < this.windZoneCount; i++) {
         this.windZoneIntensity[wBase + i] = encodeWindZoneByte(i < nWind ? zones[i] : undefined);
+      }
+    }
+
+    if (this.closingWallCount > 0) {
+      const walls = view.closingWalls;
+      const nWall = Math.min(this.closingWallCount, walls.length);
+      if (this.closingWallMeta.length === 0 && nWall > 0) {
+        this.closingWallMeta = extractClosingWallMeta(walls).slice(0, this.closingWallCount);
+      }
+      const stBase = f * this.closingWallCount;
+      const posBase = f * this.closingWallCount * SCRUB_CLOSING_WALL_STRIDE;
+      for (let i = 0; i < this.closingWallCount; i++) {
+        const wall = i < nWall ? walls[i] : undefined;
+        const off = posBase + i * SCRUB_CLOSING_WALL_STRIDE;
+        if (wall) {
+          const code = encodeClosingWallStateCode(wall.state);
+          this.closingWallState[stBase + i] = code;
+          // Guardrail #5: store park-free (originX, originY) when inactive (state === 0)
+          this.closingWallPos[off] = code === 0 ? wall.originX : wall.x;
+          this.closingWallPos[off + 1] = code === 0 ? wall.originY : wall.y;
+        } else {
+          const meta = this.closingWallMeta[i];
+          this.closingWallState[stBase + i] = 0;
+          this.closingWallPos[off] = meta ? meta.originX : 0;
+          this.closingWallPos[off + 1] = meta ? meta.originY : 0;
+        }
       }
     }
 
@@ -680,6 +786,8 @@ export class ScrubChunkBuilder {
       sawbladeMeta: this.sawbladeCount > 0 ? this.sawbladeMeta.slice() : [],
       windZoneCount: this.windZoneCount,
       windZoneMeta: this.windZoneCount > 0 ? this.windZoneMeta.slice() : [],
+      closingWallCount: this.closingWallCount,
+      closingWallMeta: this.closingWallCount > 0 ? this.closingWallMeta.slice() : [],
       ticks: exact ? this.ticks : this.ticks.slice(0, n),
       simTimes: exact ? this.simTimes : this.simTimes.slice(0, n),
       entityData: exact
@@ -700,6 +808,12 @@ export class ScrubChunkBuilder {
       windZoneIntensity: exact
         ? this.windZoneIntensity
         : this.windZoneIntensity.slice(0, n * this.windZoneCount),
+      closingWallState: exact
+        ? this.closingWallState
+        : this.closingWallState.slice(0, n * this.closingWallCount),
+      closingWallPos: exact
+        ? this.closingWallPos
+        : this.closingWallPos.slice(0, n * this.closingWallCount * SCRUB_CLOSING_WALL_STRIDE),
       gateData: exact ? this.gateData : this.gateData.slice(0, n * SCRUB_GATE_STRIDE),
       blackHoleData: exact
         ? this.blackHoleData
@@ -734,6 +848,10 @@ export class ScrubChunkBuilder {
       this.capacity * this.sawbladeCount * SCRUB_SAWBLADE_STRIDE,
     );
     this.windZoneIntensity = new Uint8Array(this.capacity * this.windZoneCount);
+    this.closingWallState = new Uint8Array(this.capacity * this.closingWallCount);
+    this.closingWallPos = new Float32Array(
+      this.capacity * this.closingWallCount * SCRUB_CLOSING_WALL_STRIDE,
+    );
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
@@ -776,10 +894,12 @@ export class ScrubCache {
   readonly pistonCount: number;
   readonly sawbladeCount: number;
   readonly windZoneCount: number;
+  readonly closingWallCount: number;
   readonly survivalRanking: boolean;
 
   private sawbladeMeta: ScrubSawbladeMeta[];
   private windZoneMeta: ScrubWindZoneMeta[];
+  private closingWallMeta: ScrubClosingWallMeta[];
   private readonly chunks: ScrubCacheChunk[] = [];
   private readonly chunkStartIndex: number[] = [];
   private totalFrames = 0;
@@ -798,6 +918,10 @@ export class ScrubCache {
     this.sawbladeMeta = init.sawbladeMeta ? init.sawbladeMeta.slice(0, this.sawbladeCount) : [];
     this.windZoneCount = clamp(Math.round(init.windZoneCount ?? 0), 0, MAX_WIND_ZONES);
     this.windZoneMeta = init.windZoneMeta ? init.windZoneMeta.slice(0, this.windZoneCount) : [];
+    this.closingWallCount = clamp(Math.round(init.closingWallCount ?? 0), 0, MAX_CLOSING_WALLS);
+    this.closingWallMeta = init.closingWallMeta
+      ? init.closingWallMeta.slice(0, this.closingWallCount)
+      : [];
     this.survivalRanking = init.survivalRanking;
   }
 
@@ -842,6 +966,12 @@ export class ScrubCache {
     if (this.windZoneMeta.length === 0 && chunk.windZoneMeta.length > 0) {
       this.windZoneMeta = chunk.windZoneMeta.slice(0, Math.max(this.windZoneCount, chunk.windZoneCount));
     }
+    if (this.closingWallMeta.length === 0 && chunk.closingWallMeta.length > 0) {
+      this.closingWallMeta = chunk.closingWallMeta.slice(
+        0,
+        Math.max(this.closingWallCount, chunk.closingWallCount),
+      );
+    }
 
     this.totalBytes +=
       chunk.ticks.byteLength +
@@ -852,6 +982,8 @@ export class ScrubCache {
       chunk.sawbladeState.byteLength +
       chunk.sawbladePos.byteLength +
       chunk.windZoneIntensity.byteLength +
+      chunk.closingWallState.byteLength +
+      chunk.closingWallPos.byteLength +
       chunk.gateData.byteLength +
       chunk.blackHoleData.byteLength +
       chunk.blackHoleMode.byteLength +
@@ -972,6 +1104,27 @@ export class ScrubCache {
       intensity: 0,
     }));
 
+    const closingWalls: ClosingWallObstacle[] = this.closingWallMeta.map((m) => ({
+      id: m.id,
+      kind: 'closingWall',
+      originX: m.originX,
+      originY: m.originY,
+      width: m.width,
+      height: m.height,
+      axisX: m.axisX,
+      axisY: m.axisY,
+      maxTravel: m.maxTravel,
+      closeSpeed: m.closeSpeed,
+      lethalOnTouch: m.lethalOnTouch,
+      x: m.originX,
+      y: m.originY,
+      prevX: m.originX,
+      prevY: m.originY,
+      travel: 0,
+      prevTravel: 0,
+      state: 'inactive',
+    }));
+
     const clonedArena: Arena = {
       presetId: arena.presetId,
       label: arena.label,
@@ -987,6 +1140,7 @@ export class ScrubCache {
       boostPads: arena.boostPads,
       sawblades: arena.sawblades,
       windZones: arena.windZones,
+      closingWalls: arena.closingWalls,
       preStep: () => {
         // Read-only visual preview arena
       },
@@ -1003,6 +1157,7 @@ export class ScrubCache {
       boostPads: arena.boostPads,
       sawblades,
       windZones,
+      closingWalls,
       tick: 0,
       simTime: 0,
       seed: this.seed,
@@ -1034,6 +1189,7 @@ export class ScrubCache {
       pistons,
       sawblades,
       windZones,
+      closingWalls,
       arena: clonedArena,
       ranking,
       seenTop,
@@ -1332,6 +1488,94 @@ export class ScrubCache {
           zone.deployed = disc.deployed;
           zone.intensity = disc.intensity;
         }
+      }
+    }
+
+    // 2.7. Closing Walls (Guardrail #5: park-free origin coords, linear lerp across active states,
+    //      clean snap across 0 <-> >=1 boundary, exact travel recomputed for hydraulic struts)
+    const activeWallCount = Math.min(c0.chunk.closingWallCount, c1.chunk.closingWallCount);
+    if (activeWallCount > 0) {
+      while (
+        scratch.closingWalls.length < activeWallCount &&
+        scratch.closingWalls.length < this.closingWallMeta.length
+      ) {
+        const m = this.closingWallMeta[scratch.closingWalls.length] as ScrubClosingWallMeta;
+        scratch.closingWalls.push({
+          id: m.id,
+          kind: 'closingWall',
+          originX: m.originX,
+          originY: m.originY,
+          width: m.width,
+          height: m.height,
+          axisX: m.axisX,
+          axisY: m.axisY,
+          maxTravel: m.maxTravel,
+          closeSpeed: m.closeSpeed,
+          lethalOnTouch: m.lethalOnTouch,
+          x: m.originX,
+          y: m.originY,
+          prevX: m.originX,
+          prevY: m.originY,
+          travel: 0,
+          prevTravel: 0,
+          state: 'inactive',
+        });
+      }
+
+      const nWall = Math.min(activeWallCount, scratch.closingWalls.length);
+      const st0Base = c0.localIdx * c0.chunk.closingWallCount;
+      const st1Base = c1.localIdx * c1.chunk.closingWallCount;
+      const pos0Base = c0.localIdx * c0.chunk.closingWallCount * SCRUB_CLOSING_WALL_STRIDE;
+      const pos1Base = c1.localIdx * c1.chunk.closingWallCount * SCRUB_CLOSING_WALL_STRIDE;
+      const wSt0 = c0.chunk.closingWallState;
+      const wSt1 = c1.chunk.closingWallState;
+      const wPos0 = c0.chunk.closingWallPos;
+      const wPos1 = c1.chunk.closingWallPos;
+
+      for (let i = 0; i < nWall; i++) {
+        const wall = scratch.closingWalls[i] as ClosingWallObstacle;
+        const code0 = wSt0[st0Base + i] ?? 0;
+        const code1 = wSt1[st1Base + i] ?? 0;
+        const off0 = pos0Base + i * SCRUB_CLOSING_WALL_STRIDE;
+        const off1 = pos1Base + i * SCRUB_CLOSING_WALL_STRIDE;
+
+        let wx: number;
+        let wy: number;
+        let stateCode: number;
+
+        if (code0 >= 1 && code1 >= 1 && idx0 !== idx1) {
+          const x0 = wPos0[off0] ?? wall.originX;
+          const y0 = wPos0[off0 + 1] ?? wall.originY;
+          const x1 = wPos1[off1] ?? x0;
+          const y1 = wPos1[off1 + 1] ?? y0;
+          wx = x0 + (x1 - x0) * u;
+          wy = y0 + (y1 - y0) * u;
+          stateCode = code0 === code1 ? code0 : useRightDiscrete ? code1 : code0;
+        } else {
+          // Guardrail #5: snap cleanly across 0 <-> >=1 state boundary
+          const srcPos = useRightDiscrete ? wPos1 : wPos0;
+          const srcOff = useRightDiscrete ? off1 : off0;
+          stateCode = useRightDiscrete ? code1 : code0;
+          if (stateCode === 0) {
+            wx = wall.originX;
+            wy = wall.originY;
+          } else {
+            wx = srcPos[srcOff] ?? wall.originX;
+            wy = srcPos[srcOff + 1] ?? wall.originY;
+          }
+        }
+
+        const travel =
+          stateCode === 0
+            ? 0
+            : Math.max(0, (wx - wall.originX) * wall.axisX + (wy - wall.originY) * wall.axisY);
+        wall.prevX = wx;
+        wall.prevY = wy;
+        wall.prevTravel = travel;
+        wall.x = wx;
+        wall.y = wy;
+        wall.travel = travel;
+        wall.state = decodeClosingWallStateCode(stateCode);
       }
     }
 

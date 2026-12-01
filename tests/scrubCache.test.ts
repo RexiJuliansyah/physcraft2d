@@ -384,6 +384,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         sawbladeMeta: [],
         windZoneCount: 0,
         windZoneMeta: [],
+        closingWallCount: 0,
+        closingWallMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
@@ -392,6 +394,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         sawbladeState: new Uint8Array(0),
         sawbladePos: new Float32Array(0),
         windZoneIntensity: new Uint8Array(0),
+        closingWallState: new Uint8Array(0),
+        closingWallPos: new Float32Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array([
           0, 0, 0, 0, 0, 0,
@@ -821,6 +825,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         sawbladeMeta: [],
         windZoneCount: 0,
         windZoneMeta: [],
+        closingWallCount: 0,
+        closingWallMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
@@ -829,6 +835,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         sawbladeState: new Uint8Array(0),
         sawbladePos: new Float32Array(0),
         windZoneIntensity: new Uint8Array(0),
+        closingWallState: new Uint8Array(0),
+        closingWallPos: new Float32Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array(2 * 6),
         blackHoleMode: new Uint8Array([0, 0]),
@@ -868,6 +876,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         sawbladeMeta: [],
         windZoneCount: 0,
         windZoneMeta: [],
+        closingWallCount: 0,
+        closingWallMeta: [],
         ticks: new Int32Array([0, 60]),
         simTimes: new Float32Array([0, 1]),
         entityData: new Float32Array(0),
@@ -876,6 +886,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         sawbladeState: new Uint8Array(0),
         sawbladePos: new Float32Array(0),
         windZoneIntensity: new Uint8Array(0),
+        closingWallState: new Uint8Array(0),
+        closingWallPos: new Float32Array(0),
         gateData: new Float32Array(2 * 10),
         blackHoleData: new Float32Array(2 * 6),
         blackHoleMode: new Uint8Array([0, 0]),
@@ -1182,6 +1194,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
             phaseOffset: 0,
           },
         ],
+        closingWallCount: 0,
+        closingWallMeta: [],
         ticks: new Int32Array([0, 60, 120]),
         simTimes: new Float32Array([0, 1, 2]),
         entityData: new Float32Array(0),
@@ -1190,6 +1204,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
         sawbladeState: new Uint8Array(0),
         sawbladePos: new Float32Array(0),
         windZoneIntensity: new Uint8Array([0, 1, 255]),
+        closingWallState: new Uint8Array(0),
+        closingWallPos: new Float32Array(0),
         gateData: new Float32Array(3 * 10),
         blackHoleData: new Float32Array(3 * 6),
         blackHoleMode: new Uint8Array([0, 0, 0]),
@@ -1219,6 +1235,145 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
       const at15 = synth.materializeSimulationView(1.5, sScratch);
       expect(at15?.windZones[0]?.deployed).toBe(true);
       expect(at15?.windZones[0]?.intensity).toBeCloseTo(0.5, 4);
+    } finally {
+      engOn.dispose();
+    }
+  });
+
+  it('incurs 0 extra bytes when closingWalls disabled, stores park-free origin coords when inactive, smoothly interpolates advancing walls, and snaps cleanly across 0 <-> >=1', async () => {
+    // 1. Disabled closingWalls -> 0 bytes allocated & skipped in collectChunkTransferables
+    const disabledCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 101,
+      count: 10,
+      appendages: { legged: false, miniWheel: false, wings: false },
+    };
+    const engOff = await SimulationEngine.create(buildProceduralTrack, disabledCfg, new RuleRegistry());
+    try {
+      const builderOff = new ScrubChunkBuilder(
+        engOff.entities.length,
+        engOff.arena.kinematics.length,
+        4,
+        0,
+        0,
+        0,
+        0,
+      );
+      builderOff.captureFrame(engOff);
+      const chunkOff = builderOff.flush();
+      expect(chunkOff).not.toBeNull();
+      if (!chunkOff) return;
+      expect(chunkOff.closingWallCount).toBe(0);
+      expect(chunkOff.closingWallState.byteLength).toBe(0);
+      expect(chunkOff.closingWallPos.byteLength).toBe(0);
+      const transfersOff = collectChunkTransferables(chunkOff);
+      expect(transfersOff).not.toContain(chunkOff.closingWallState.buffer);
+      expect(transfersOff).not.toContain(chunkOff.closingWallPos.buffer);
+    } finally {
+      engOff.dispose();
+    }
+
+    // 2. Enabled closingWalls -> prebake captures closingWallMeta, stores park-free origin coords when inactive,
+    //    smoothly interpolates closing (x, y, travel), and snaps cleanly across 0 <-> >=1 boundary (Guardrail #5).
+    const enabledCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 16,
+      presetId: 'gravity-chamber',
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) =>
+        r.id === 'closingWalls'
+          ? {
+              ...r,
+              enabled: true,
+              params: {
+                onsetTime: 2,
+                closeSpeedPx: 80,
+                minGapRatio: 0.1,
+                axis: 1, // horizontal (2 walls)
+                mode: 1, // spiked
+              },
+            }
+          : { ...r, enabled: false },
+      ),
+    };
+
+    const msgs: PrebakeWorkerResponse[] = [];
+    await runPrebakeJob(
+      { type: 'start', jobId: 99, simConfig: enabledCfg, maxTicks: 240, sampleStrideTicks: 12 },
+      (m) => msgs.push(m),
+    );
+    const initMsg = msgs.find((m) => m.type === 'init');
+    expect(initMsg?.type).toBe('init');
+    if (initMsg?.type !== 'init') return;
+    expect(initMsg.closingWallCount).toBe(2);
+    expect(initMsg.closingWallMeta).toHaveLength(2);
+
+    const cache = new ScrubCache({
+      seed: initMsg.seed,
+      entityCount: initMsg.entityCount,
+      kinematicCount: initMsg.kinematicCount,
+      pistonCount: initMsg.pistonCount,
+      sawbladeCount: initMsg.sawbladeCount,
+      sawbladeMeta: initMsg.sawbladeMeta,
+      windZoneCount: initMsg.windZoneCount,
+      windZoneMeta: initMsg.windZoneMeta,
+      closingWallCount: initMsg.closingWallCount,
+      closingWallMeta: initMsg.closingWallMeta,
+      survivalRanking: initMsg.survivalRanking,
+    });
+    let cwBytes = 0;
+    for (const m of msgs) {
+      if (m.type === 'chunk') {
+        cwBytes += m.chunk.closingWallState.byteLength + m.chunk.closingWallPos.byteLength;
+        const xfers = collectChunkTransferables(m.chunk);
+        expect(xfers).toContain(m.chunk.closingWallState.buffer);
+        expect(xfers).toContain(m.chunk.closingWallPos.buffer);
+        // Guardrail #5: zero parked (-200, -200) coordinates stored in closingWallPos
+        for (let k = 0; k < m.chunk.closingWallPos.length; k++) {
+          expect(m.chunk.closingWallPos[k]).toBeGreaterThan(-50);
+        }
+        cache.appendChunk(m.chunk);
+      }
+    }
+    expect(cwBytes).toBeGreaterThan(0);
+    expect(cache.estimatedBytes).toBeGreaterThanOrEqual(cwBytes);
+
+    const engOn = await SimulationEngine.create(buildProceduralTrack, enabledCfg, new RuleRegistry());
+    try {
+      const scratch = cache.createScratch(
+        engOn.arena,
+        extractEntityMeta(engOn.entities),
+        engOn.cloneTimelineEvents(),
+      );
+
+      // Inactive at t = 0.2s -> state 'inactive', x === originX, travel === 0
+      const pre = cache.materializeSimulationView(0.2, scratch);
+      expect(pre?.closingWalls).toHaveLength(2);
+      expect(pre?.closingWalls[0]?.state).toBe('inactive');
+      expect(pre?.closingWalls[0]?.x).toBeCloseTo(pre?.closingWalls[0]?.originX ?? 0, 5);
+      expect(pre?.closingWalls[0]?.travel).toBe(0);
+
+      // Warning at t = 1.4s -> state 'warning', travel === 0
+      const warn = cache.materializeSimulationView(1.4, scratch);
+      expect(warn?.closingWalls[0]?.state).toBe('warning');
+      expect(warn?.closingWalls[0]?.travel).toBe(0);
+
+      // Closing frames (t = 2.4s & t = 2.6s) -> midpoint 2.5s interpolates (x, y, travel) smoothly
+      const v0 = cache.materializeSimulationView(2.4, scratch);
+      const x0 = v0?.closingWalls[0]?.x ?? 0;
+      const tr0 = v0?.closingWalls[0]?.travel ?? 0;
+      const v1 = cache.materializeSimulationView(2.6, scratch);
+      const x1 = v1?.closingWalls[0]?.x ?? 0;
+      const tr1 = v1?.closingWalls[0]?.travel ?? 0;
+      const mid = cache.materializeSimulationView(2.5, scratch);
+      const midW = mid?.closingWalls[0];
+      expect(midW?.state).toBe('closing');
+      expect(midW?.x).toBeCloseTo((x0 + x1) * 0.5, 4);
+      expect(midW?.travel).toBeCloseTo((tr0 + tr1) * 0.5, 4);
+      expect(midW?.prevX).toBe(midW?.x);
+      expect(midW?.prevTravel).toBe(midW?.travel);
+      expect(tr1).toBeGreaterThan(tr0);
     } finally {
       engOn.dispose();
     }

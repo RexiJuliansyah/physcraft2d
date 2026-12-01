@@ -1,4 +1,5 @@
 import { COLLISION_MASK } from '../engine/CollisionGroups';
+import { stepClosingWallPose } from '../rules/ClosingWallsRule';
 import { stepSawbladePose } from '../rules/SawbladesRule';
 import { stepWindZoneState } from '../rules/WindZonesRule';
 import type {
@@ -7,6 +8,7 @@ import type {
   ArenaFactory,
   BoostPadObstacle,
   Bounds,
+  ClosingWallObstacle,
   KinematicObstacle,
   PistonMotionProfile,
   PistonObstacle,
@@ -126,6 +128,7 @@ interface TrackBuilder {
   readonly boostPads: BoostPadObstacle[];
   readonly sawblades: SawbladeObstacle[];
   readonly windZones: WindZoneObstacle[];
+  readonly closingWalls: ClosingWallObstacle[];
   addBox(
     kind: StaticObstacleShape['kind'],
     cx: number,
@@ -184,6 +187,7 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
   const boostPads: BoostPadObstacle[] = [];
   const sawblades: SawbladeObstacle[] = [];
   const windZones: WindZoneObstacle[] = [];
+  const closingWalls: ClosingWallObstacle[] = [];
   let nextId = 0;
 
   const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
@@ -396,6 +400,7 @@ function createBuilder(params: ArenaBuildParams): TrackBuilder {
     boostPads,
     sawblades,
     windZones,
+    closingWalls,
     addBox,
     addSegment,
     addPolygon,
@@ -789,6 +794,10 @@ function createArenaPreStep(b: TrackBuilder): Arena['preStep'] {
       const zone = b.windZones[wi] as WindZoneObstacle;
       stepWindZoneState(zone, nextSimTime, 0);
     }
+    for (let ci = 0; ci < b.closingWalls.length; ci++) {
+      const wall = b.closingWalls[ci] as ClosingWallObstacle;
+      stepClosingWallPose(wall, nextSimTime, 0, false);
+    }
   };
 }
 
@@ -964,6 +973,7 @@ function buildHorizontalHydraulicCrusher(params: ArenaBuildParams, label: string
     boostPads: b.boostPads,
     sawblades: b.sawblades,
     windZones: b.windZones,
+    closingWalls: b.closingWalls,
     preStep: createArenaPreStep(b),
   };
 }
@@ -1043,6 +1053,7 @@ export const buildProceduralTrack: ArenaFactory = (params: ArenaBuildParams): Ar
     boostPads: b.boostPads,
     sawblades: b.sawblades,
     windZones: b.windZones,
+    closingWalls: b.closingWalls,
     preStep: createArenaPreStep(b),
   };
 };

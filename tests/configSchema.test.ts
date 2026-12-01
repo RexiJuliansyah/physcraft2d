@@ -800,4 +800,61 @@ describe('Config JSON Portability & Schema Validation', () => {
       expect(legacy.bundle.simConfig.rules.some((r) => r.id === 'windZones')).toBe(false);
     }
   });
+
+  it('supports closingWalls rule round-trip, clamps bounds, coerces string axis & mode, and preserves legacy v1 JSON', () => {
+    const raw = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 55,
+        rules: [
+          {
+            id: 'closingWalls',
+            enabled: true,
+            params: {
+              onsetTime: -5, // clamps to 0
+              closeSpeedPx: 500, // clamps to 120
+              minGapRatio: 1.5, // clamps to 0.5
+              axis: 'both', // coerces to 3
+              mode: 'spiked', // coerces to 1
+            },
+          },
+        ],
+      },
+    });
+    const parsed = parseStudioConfigJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      const cw = parsed.bundle.simConfig.rules.find((r) => r.id === 'closingWalls');
+      expect(cw).toBeDefined();
+      expect(cw?.enabled).toBe(true);
+      expect(cw?.params).toEqual({
+        onsetTime: 0,
+        closeSpeedPx: 120,
+        minGapRatio: 0.5,
+        axis: 3,
+        mode: 1,
+      });
+
+      const reparsed = parseStudioConfigJson(serializeStudioConfig(parsed.bundle));
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.bundle.simConfig.rules).toEqual(parsed.bundle.simConfig.rules);
+      }
+    }
+
+    // Legacy v1 JSON without closingWalls parses cleanly
+    const legacy = parseStudioConfigJson(
+      JSON.stringify({
+        version: STUDIO_CONFIG_VERSION,
+        simConfig: {
+          seed: 9421,
+          rules: [{ id: 'rising-lava', enabled: true, params: { baseSpeed: 2.8, onsetTime: 25 } }],
+        },
+      }),
+    );
+    expect(legacy.ok).toBe(true);
+    if (legacy.ok) {
+      expect(legacy.bundle.simConfig.rules.some((r) => r.id === 'closingWalls')).toBe(false);
+    }
+  });
 });

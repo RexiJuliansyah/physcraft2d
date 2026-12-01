@@ -7,6 +7,8 @@ import {
   clamp,
   computeLavaDistanceM,
   decodeBlackHoleMode,
+  decodeClosingWallMode,
+  decodeClosingWallsParams,
   decodeLaserSweeperMode,
   sanitizeConfig,
 } from '../engine/constants';
@@ -128,7 +130,10 @@ export function hasEliminationRuleEnabled(cfg: SimConfig): boolean {
         r.id === 'sudden-death-gate' ||
         r.id === 'sawblades' ||
         (r.id === 'blackHole' && decodeBlackHoleMode(r.params['mode']) === 'eventHorizon') ||
-        (r.id === 'laserSweeper' && decodeLaserSweeperMode(r.params['mode']) === 'eliminate')),
+        (r.id === 'laserSweeper' && decodeLaserSweeperMode(r.params['mode']) === 'eliminate') ||
+        (r.id === 'closingWalls' &&
+          (decodeClosingWallMode(r.params['mode']) === 'spiked' ||
+            decodeClosingWallsParams(r.params).minGapRatio <= 0.15))),
   );
 }
 

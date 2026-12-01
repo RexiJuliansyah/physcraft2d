@@ -11,9 +11,16 @@ import {
   type Renderer,
   type Texture,
 } from 'pixi.js';
-import { FIXED_DT, MAX_SAWBLADES, MAX_WIND_ZONES, PIXELS_PER_METER } from '../engine/constants';
+import {
+  FIXED_DT,
+  MAX_CLOSING_WALLS,
+  MAX_SAWBLADES,
+  MAX_WIND_ZONES,
+  PIXELS_PER_METER,
+} from '../engine/constants';
 import type {
   Arena,
+  ClosingWallObstacle,
   LavaDirection,
   SawbladeObstacle,
   SimulationView,
@@ -32,6 +39,8 @@ const SAW_TOOTH_COUNT = 14;
 const WIND_STREAKS_PER_ZONE = 8;
 const WIND_BP_ARROWS_PER_ZONE = 4;
 const WIND_NOZZLE_THICKNESS_PX = 24;
+const CW_STRUTS_PER_WALL = 3;
+const CW_BP_ARROWS_PER_WALL = 3;
 const GF_STREAK_POOL_SIZE = 28;
 const GF_BP_ARROW_POOL_SIZE = 16;
 const GF_RAIL_WIDTH_PX = 52;
@@ -153,6 +162,34 @@ interface WindZoneVisualSlot {
   readonly bpNozzleGroup: Container;
   readonly bpNozzleBar: Sprite;
   readonly bpFan: Graphics;
+  readonly bpArrows: readonly Sprite[];
+}
+
+interface ClosingWallStrutSlot {
+  readonly rod: Sprite;
+  readonly collar: Graphics;
+  readonly anchor: Graphics;
+}
+
+interface ClosingWallVisualSlot {
+  // 2.5D Sci-Fi bulkhead + trailing hydraulic struts + caution strip + spiked teeth
+  readonly sciFiRoot: Container;
+  readonly struts: readonly ClosingWallStrutSlot[];
+  readonly slabTile: TilingSprite;
+  readonly slabShadow: Sprite;
+  readonly slabBackTrim: Sprite;
+  readonly slabFrontTrim: Sprite;
+  readonly cautionStrip: TilingSprite;
+  readonly leadGlow: Sprite;
+  readonly spikeTrim: TilingSprite;
+  // 2D Blueprint schematic bulkhead + hatched fill + inward arrows
+  readonly bpRoot: Container;
+  readonly bpHatch: TilingSprite;
+  readonly bpTopBorder: Sprite;
+  readonly bpBotBorder: Sprite;
+  readonly bpBackBorder: Sprite;
+  readonly bpLeadEdge: Sprite;
+  readonly bpSpikes: TilingSprite;
   readonly bpArrows: readonly Sprite[];
 }
 
@@ -330,6 +367,15 @@ export class HazardLayer {
   private windStreakTex: Texture | null = null;
   private windNozzleBarTex: Texture | null = null;
 
+  // Pre-allocated Closing / Shrinking Walls pool (MAX_CLOSING_WALLS = 8, zero per-frame redraws)
+  private readonly closingWallContainer = new Container();
+  private readonly closingWallSlots: ClosingWallVisualSlot[] = [];
+  private cwBulkheadTex: Texture | null = null;
+  private cwHazardStripeTex: Texture | null = null;
+  private cwSpikeTex: Texture | null = null;
+  private cwStrutTex: Texture | null = null;
+  private cwBpHatchTex: Texture | null = null;
+
   // Pre-allocated Industrial Laser Sweeper slots (max 2 emitters, zero per-frame redraws/allocations)
   private readonly laserSlots: LaserBeamVisualSlot[] = [];
   private laserBeamTex: Texture | null = null;
@@ -411,9 +457,11 @@ export class HazardLayer {
     this.bpLavaContainer.visible = false;
     this.sawbladeContainer.visible = false;
     this.sawbladeContainer.addChild(this.sawRailContainer, this.sawBladeContainer);
+    this.closingWallContainer.visible = false;
     this.laserContainer.visible = false;
     this.container.addChild(
       this.gateG,
+      this.closingWallContainer,
       this.bpLavaContainer,
       this.sawbladeContainer,
       this.laserContainer,
@@ -570,6 +618,9 @@ export class HazardLayer {
 
     // 10. Pre-build fixed 12-slot Wind / Air Jet Zone pool behind CreatureLayer (Guardrails #1 & #3)
     this.initWindZoneAssets(renderer);
+
+    // 11. Pre-build fixed 8-slot Closing / Shrinking Walls pool (Guardrail #2: canonical depthPx x spanPx)
+    this.initClosingWallAssets(renderer);
   }
 
   /**
@@ -1343,6 +1394,263 @@ export class HazardLayer {
     }
   }
 
+  /**
+   * Guardrail #2: Pre-allocates `MAX_CLOSING_WALLS = 8` armored bulkhead assemblies once using
+   * canonical local coordinates (`+X` = inward advance `depthPx`, `Y` = transverse `spanPx`) with
+   * tiling non-stretching bulkhead plates, caution strips, crimson spiked teeth & hydraulic struts.
+   */
+  private initClosingWallAssets(renderer: Renderer): void {
+    // 11a. Armored dark gunmetal riveted bulkhead tile (64x64)
+    const blkG = new Graphics()
+      .rect(0, 0, 64, 64)
+      .fill({ color: THEME.bulkheadPlate, alpha: 0.98 })
+      .rect(3, 3, 58, 58)
+      .fill({ color: THEME.bulkheadPanel, alpha: 0.96 })
+      .stroke({ width: 1.5, color: THEME.bulkheadBevel, alpha: 0.55 })
+      // Subtle recessed truss cross-seam
+      .moveTo(4, 32)
+      .lineTo(60, 32)
+      .stroke({ width: 1.5, color: THEME.girderDark, alpha: 0.75 })
+      .circle(10, 10, 2.2)
+      .circle(54, 10, 2.2)
+      .circle(10, 54, 2.2)
+      .circle(54, 54, 2.2)
+      .fill({ color: THEME.bulkheadBevel, alpha: 0.85 });
+    this.cwBulkheadTex = renderer.generateTexture({
+      target: blkG,
+      frame: new Rectangle(0, 0, 64, 64),
+      antialias: false,
+      resolution: 1,
+    });
+    blkG.destroy();
+
+    // 11b. Diagonal yellow/black industrial caution stripe strip (16x32, tiled along Y spanPx)
+    const hazG = new Graphics()
+      .rect(0, 0, 16, 32)
+      .fill({ color: 0x111827, alpha: 1 });
+    for (let y = -16; y <= 32; y += 16) {
+      hazG
+        .poly([0, y, 16, y + 10, 16, y + 18, 0, y + 8])
+        .fill({ color: 0xfacc15, alpha: 0.96 });
+    }
+    this.cwHazardStripeTex = renderer.generateTexture({
+      target: hazG,
+      frame: new Rectangle(0, 0, 16, 32),
+      antialias: true,
+      resolution: 1,
+    });
+    hazG.destroy();
+
+    // 11c. Energized crimson metallic saw-tooth spikes (18x28, pointing along +X, tiled along Y)
+    const spkG = new Graphics()
+      // Crimson emitter base rail
+      .rect(0, 0, 4, 28)
+      .fill({ color: 0xbe123c, alpha: 0.98 })
+      // Outer crimson glow tooth
+      .poly([3, 1, 17.5, 14, 3, 27])
+      .fill({ color: 0xe11d48, alpha: 0.96 })
+      // Bright white-rose energized cutting bevel
+      .poly([4, 6, 15, 14, 4, 22])
+      .fill({ color: 0xfda4af, alpha: 0.92 })
+      .moveTo(4, 14)
+      .lineTo(17, 14)
+      .stroke({ width: 1.6, color: 0xffffff, alpha: 0.9 });
+    this.cwSpikeTex = renderer.generateTexture({
+      target: spkG,
+      frame: new Rectangle(0, 0, 18, 28),
+      antialias: true,
+      resolution: 1,
+    });
+    spkG.destroy();
+
+    // 11d. Chrome hydraulic piston rod segment (32x18, stretched along X to travelPx)
+    const strG = new Graphics()
+      .rect(0, 0, 32, 18)
+      .fill({ color: 0x334155, alpha: 0.98 })
+      .rect(0, 2, 32, 14)
+      .fill({ color: 0x64748b, alpha: 0.98 })
+      .rect(0, 4, 32, 5)
+      .fill({ color: 0xcbd5e1, alpha: 0.95 })
+      .rect(0, 14, 32, 3)
+      .fill({ color: 0x1e293b, alpha: 0.98 });
+    this.cwStrutTex = renderer.generateTexture({
+      target: strG,
+      frame: new Rectangle(0, 0, 32, 18),
+      antialias: false,
+      resolution: 1,
+    });
+    strG.destroy();
+
+    // 11e. 2D Blueprint diagonal hatch tile (24x24)
+    const bpHG = new Graphics()
+      .moveTo(-4, 24)
+      .lineTo(24, -4)
+      .moveTo(8, 28)
+      .lineTo(28, 8)
+      .moveTo(-4, 12)
+      .lineTo(12, -4)
+      .stroke({ width: 1.6, color: 0xffffff, alpha: 0.85 });
+    this.cwBpHatchTex = renderer.generateTexture({
+      target: bpHG,
+      frame: new Rectangle(0, 0, 24, 24),
+      antialias: true,
+      resolution: 1,
+    });
+    bpHG.destroy();
+
+    const coreTex = this.laserCoreTex ?? this.cwStrutTex;
+    const glowTex = this.laserBeamTex ?? coreTex;
+    const arrowTex = this.gfArrowTex ?? coreTex;
+
+    const makeCollar = (): Graphics =>
+      new Graphics()
+        .roundRect(-12, -16, 16, 32, 3)
+        .fill({ color: THEME.bulkheadPanel, alpha: 1 })
+        .stroke({ width: 1.8, color: THEME.bulkheadBevel, alpha: 0.95 })
+        .rect(-6, -12, 4, 24)
+        .fill({ color: 0x94a3b8, alpha: 0.75 });
+
+    const makeAnchor = (): Graphics =>
+      new Graphics()
+        .roundRect(-6, -20, 14, 40, 3)
+        .fill({ color: THEME.bulkheadPlate, alpha: 1 })
+        .stroke({ width: 1.8, color: 0x64748b, alpha: 0.9 })
+        .circle(1, -12, 2.2)
+        .circle(1, 12, 2.2)
+        .fill({ color: 0xf43f5e, alpha: 0.85 });
+
+    for (let i = 0; i < MAX_CLOSING_WALLS; i++) {
+      // ---- 2.5D Sci-Fi Assembly ----
+      const sciFiRoot = new Container();
+      sciFiRoot.visible = false;
+
+      const struts: ClosingWallStrutSlot[] = [];
+      for (let s = 0; s < CW_STRUTS_PER_WALL; s++) {
+        const rod = new Sprite(this.cwStrutTex);
+        rod.anchor.set(1, 0.5); // extends backward (-X) from slab rear edge
+        rod.visible = false;
+        const collar = makeCollar();
+        collar.visible = false;
+        const anchor = makeAnchor();
+        anchor.visible = false;
+        sciFiRoot.addChild(rod, anchor, collar);
+        struts.push({ rod, collar, anchor });
+      }
+
+      const slabShadow = new Sprite(coreTex);
+      slabShadow.anchor.set(0.5);
+      slabShadow.tint = THEME.shadowColor;
+      slabShadow.alpha = 0.52;
+
+      const slabTile = new TilingSprite({
+        texture: this.cwBulkheadTex,
+        width: 96,
+        height: 400,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+
+      const slabBackTrim = new Sprite(coreTex);
+      slabBackTrim.anchor.set(0.5);
+      slabBackTrim.tint = THEME.bulkheadBevel;
+
+      const slabFrontTrim = new Sprite(coreTex);
+      slabFrontTrim.anchor.set(0.5);
+      slabFrontTrim.tint = 0xe11d48;
+
+      const cautionStrip = new TilingSprite({
+        texture: this.cwHazardStripeTex,
+        width: 16,
+        height: 400,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+
+      const leadGlow = new Sprite(glowTex);
+      leadGlow.anchor.set(0.5);
+      leadGlow.rotation = Math.PI * 0.5;
+      leadGlow.blendMode = 'add';
+
+      const spikeTrim = new TilingSprite({
+        texture: this.cwSpikeTex,
+        width: 18,
+        height: 400,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      spikeTrim.visible = false;
+
+      sciFiRoot.addChild(
+        slabShadow,
+        slabTile,
+        slabBackTrim,
+        cautionStrip,
+        slabFrontTrim,
+        leadGlow,
+        spikeTrim,
+      );
+
+      // ---- 2D Blueprint Assembly ----
+      const bpRoot = new Container();
+      bpRoot.visible = false;
+
+      const bpHatch = new TilingSprite({
+        texture: this.cwBpHatchTex,
+        width: 96,
+        height: 400,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      bpHatch.alpha = 0.26;
+
+      const bpTopBorder = new Sprite(coreTex);
+      bpTopBorder.anchor.set(0.5);
+      const bpBotBorder = new Sprite(coreTex);
+      bpBotBorder.anchor.set(0.5);
+      const bpBackBorder = new Sprite(coreTex);
+      bpBackBorder.anchor.set(0.5);
+      const bpLeadEdge = new Sprite(coreTex);
+      bpLeadEdge.anchor.set(0.5);
+
+      const bpSpikes = new TilingSprite({
+        texture: this.cwSpikeTex,
+        width: 18,
+        height: 400,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      bpSpikes.visible = false;
+
+      const bpArrows: Sprite[] = [];
+      for (let a = 0; a < CW_BP_ARROWS_PER_WALL; a++) {
+        const sp = new Sprite(arrowTex);
+        sp.anchor.set(0.5);
+        sp.rotation = Math.PI * 0.5; // points along +X inward advance
+        sp.visible = false;
+        bpRoot.addChild(sp);
+        bpArrows.push(sp);
+      }
+
+      bpRoot.addChild(bpHatch, bpTopBorder, bpBotBorder, bpBackBorder, bpLeadEdge, bpSpikes);
+      this.closingWallContainer.addChild(sciFiRoot, bpRoot);
+
+      this.closingWallSlots.push({
+        sciFiRoot,
+        struts,
+        slabTile,
+        slabShadow,
+        slabBackTrim,
+        slabFrontTrim,
+        cautionStrip,
+        leadGlow,
+        spikeTrim,
+        bpRoot,
+        bpHatch,
+        bpTopBorder,
+        bpBotBorder,
+        bpBackBorder,
+        bpLeadEdge,
+        bpSpikes,
+        bpArrows,
+      });
+    }
+  }
+
   private initBlackHoleAssets(renderer: Renderer): void {
     const R = BH_UNIT_RADIUS;
 
@@ -1489,6 +1797,12 @@ export class HazardLayer {
       slot.sciFiBladeRoot.visible = false;
       slot.bpRailRoot.visible = false;
       slot.bpBladeRoot.visible = false;
+    }
+    this.closingWallContainer.visible = false;
+    for (let i = 0; i < this.closingWallSlots.length; i++) {
+      const slot = this.closingWallSlots[i] as ClosingWallVisualSlot;
+      slot.sciFiRoot.visible = false;
+      slot.bpRoot.visible = false;
     }
     this.laserContainer.visible = false;
     this.bpLavaContainer.visible = false;
@@ -1870,6 +2184,9 @@ export class HazardLayer {
       this.emberContainer.visible = false;
     }
 
+    // 2.15. Closing / Shrinking Walls (Guardrail #2: canonical depthPx x spanPx, unstretched struts & spikes)
+    this.syncClosingWalls(view.closingWalls, alpha, visualSimTime, is25d);
+
     // 2.25. Circular Sawblades (Guardrails #1 & #5: canonical 40px ref scale, unstretched caps, instant hide)
     this.syncSawblades(view.sawblades, alpha, visualSimTime, is25d);
 
@@ -1950,6 +2267,26 @@ export class HazardLayer {
     if (this.windNozzleBarTex) {
       this.windNozzleBarTex.destroy(true);
       this.windNozzleBarTex = null;
+    }
+    if (this.cwBulkheadTex) {
+      this.cwBulkheadTex.destroy(true);
+      this.cwBulkheadTex = null;
+    }
+    if (this.cwHazardStripeTex) {
+      this.cwHazardStripeTex.destroy(true);
+      this.cwHazardStripeTex = null;
+    }
+    if (this.cwSpikeTex) {
+      this.cwSpikeTex.destroy(true);
+      this.cwSpikeTex = null;
+    }
+    if (this.cwStrutTex) {
+      this.cwStrutTex.destroy(true);
+      this.cwStrutTex = null;
+    }
+    if (this.cwBpHatchTex) {
+      this.cwBpHatchTex.destroy(true);
+      this.cwBpHatchTex = null;
     }
     if (this.particleTex) {
       this.particleTex.destroy(true);
@@ -2609,6 +2946,193 @@ export class HazardLayer {
       this.bpLavaFrontLine.width = heightPx;
       this.bpLavaFrontLine.tilePosition.x = -visualSimTime * 65;
     }
+  }
+
+  /**
+   * Guardrail #2: Synchronizes up to `MAX_CLOSING_WALLS = 8` armored bulkhead assemblies using
+   * canonical local `(depthPx, spanPx)` mapping (`+X` = inward advance), non-stretching hydraulic
+   * drive struts spanning `travelPx`, leading caution strip, and optional crimson spiked teeth.
+   */
+  private syncClosingWalls(
+    walls: readonly ClosingWallObstacle[],
+    alpha: number,
+    visualSimTime: number,
+    is25d: boolean,
+  ): void {
+    if (walls.length === 0 || this.closingWallSlots.length === 0) {
+      this.closingWallContainer.visible = false;
+      for (let i = 0; i < this.closingWallSlots.length; i++) {
+        const slot = this.closingWallSlots[i] as ClosingWallVisualSlot;
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = false;
+      }
+      return;
+    }
+
+    let anyVisible = false;
+    const count = Math.min(walls.length, this.closingWallSlots.length);
+
+    for (let i = 0; i < this.closingWallSlots.length; i++) {
+      const slot = this.closingWallSlots[i] as ClosingWallVisualSlot;
+      const w = i < count ? walls[i] : undefined;
+      if (!w || w.state === 'inactive') {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = false;
+        continue;
+      }
+
+      anyVisible = true;
+      // Guardrail #2: explicit canonical local (depthPx, spanPx) mapping for 0°/90°/180°/-90° walls
+      const isHorizAdvance = Math.abs(w.axisX) > 0.5;
+      const depthPx = Math.max(8, (isHorizAdvance ? w.width : w.height) * PPM);
+      const spanPx = Math.max(16, (isHorizAdvance ? w.height : w.width) * PPM);
+      const halfDepth = depthPx * 0.5;
+      const halfSpan = spanPx * 0.5;
+      const rot = Math.atan2(w.axisY, w.axisX);
+
+      const wx = (w.prevX + (w.x - w.prevX) * alpha) * PPM;
+      const wy = (w.prevY + (w.y - w.prevY) * alpha) * PPM;
+      const travelPx = Math.max(0, (w.prevTravel + (w.travel - w.prevTravel) * alpha) * PPM);
+
+      const isWarning = w.state === 'warning';
+      const isClosing = w.state === 'closing';
+      const pulse = 0.5 + 0.5 * Math.sin(visualSimTime * (isWarning ? 14 : isClosing ? 8 : 3.5));
+      const accentColor = w.lethalOnTouch ? 0xe11d48 : isWarning ? THEME.amber : 0xf43f5e;
+
+      if (is25d) {
+        slot.sciFiRoot.visible = true;
+        slot.bpRoot.visible = false;
+        slot.sciFiRoot.position.set(wx, wy);
+        slot.sciFiRoot.rotation = rot;
+
+        // Trailing non-stretching hydraulic drive struts behind -halfDepth
+        const showStruts = travelPx > 2;
+        const singleStrut = spanPx < 160;
+        for (let s = 0; s < slot.struts.length; s++) {
+          const st = slot.struts[s] as ClosingWallStrutSlot;
+          if (!showStruts || (singleStrut && s !== 1)) {
+            st.rod.visible = false;
+            st.collar.visible = false;
+            st.anchor.visible = false;
+            continue;
+          }
+          const yNorm = s === 0 ? -0.3 : s === 1 ? 0 : 0.3;
+          const sy = yNorm * spanPx;
+          st.rod.visible = true;
+          st.rod.position.set(-halfDepth, sy);
+          st.rod.width = travelPx;
+          st.rod.height = 18;
+          st.collar.visible = true;
+          st.collar.position.set(-halfDepth, sy);
+          st.anchor.visible = true;
+          st.anchor.position.set(-halfDepth - travelPx, sy);
+        }
+
+        // Drop shadow + tiled armored gunmetal slab
+        slot.slabShadow.position.set(6, 6);
+        slot.slabShadow.width = depthPx + 6;
+        slot.slabShadow.height = spanPx + 6;
+
+        slot.slabTile.position.set(0, 0);
+        slot.slabTile.width = depthPx;
+        slot.slabTile.height = spanPx;
+
+        slot.slabBackTrim.position.set(-halfDepth + 2, 0);
+        slot.slabBackTrim.width = 4;
+        slot.slabBackTrim.height = spanPx;
+
+        // Leading yellow/black hazard caution strip anchored right inside +halfDepth
+        const stripW = Math.min(16, depthPx * 0.4);
+        slot.cautionStrip.position.set(halfDepth - stripW * 0.5, 0);
+        slot.cautionStrip.width = stripW;
+        slot.cautionStrip.height = spanPx;
+        slot.cautionStrip.tilePosition.y = isClosing ? visualSimTime * 28 : 0;
+        slot.cautionStrip.alpha = isWarning ? 0.55 + 0.45 * pulse : 0.94;
+
+        slot.slabFrontTrim.position.set(halfDepth - 1.5, 0);
+        slot.slabFrontTrim.width = 3.5;
+        slot.slabFrontTrim.height = spanPx;
+        slot.slabFrontTrim.tint = accentColor;
+
+        // Leading additive glow edge
+        slot.leadGlow.position.set(halfDepth + 4, 0);
+        slot.leadGlow.width = spanPx;
+        slot.leadGlow.height = w.lethalOnTouch ? 26 + 8 * pulse : 18 + 6 * pulse;
+        slot.leadGlow.tint = accentColor;
+        slot.leadGlow.alpha = isWarning
+          ? 0.35 + 0.45 * pulse
+          : w.lethalOnTouch
+            ? 0.65 + 0.25 * pulse
+            : 0.42 + 0.22 * pulse;
+
+        // Optional energized crimson saw-tooth spiked trim strictly at +halfDepth
+        if (w.lethalOnTouch) {
+          slot.spikeTrim.visible = true;
+          slot.spikeTrim.position.set(halfDepth + 9, 0);
+          slot.spikeTrim.width = 18;
+          slot.spikeTrim.height = spanPx;
+          slot.spikeTrim.tilePosition.y = isClosing ? visualSimTime * 18 : 0;
+          slot.spikeTrim.alpha = isWarning ? 0.55 + 0.45 * pulse : 0.98;
+        } else {
+          slot.spikeTrim.visible = false;
+        }
+      } else {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = true;
+        slot.bpRoot.position.set(wx, wy);
+        slot.bpRoot.rotation = rot;
+
+        slot.bpHatch.position.set(0, 0);
+        slot.bpHatch.width = depthPx;
+        slot.bpHatch.height = spanPx;
+        slot.bpHatch.tint = accentColor;
+        slot.bpHatch.alpha = isWarning ? 0.16 + 0.16 * pulse : 0.28;
+
+        slot.bpTopBorder.position.set(0, -halfSpan);
+        slot.bpTopBorder.width = depthPx;
+        slot.bpTopBorder.height = 2;
+        slot.bpTopBorder.tint = accentColor;
+
+        slot.bpBotBorder.position.set(0, halfSpan);
+        slot.bpBotBorder.width = depthPx;
+        slot.bpBotBorder.height = 2;
+        slot.bpBotBorder.tint = accentColor;
+
+        slot.bpBackBorder.position.set(-halfDepth, 0);
+        slot.bpBackBorder.width = 2;
+        slot.bpBackBorder.height = spanPx;
+        slot.bpBackBorder.tint = accentColor;
+
+        slot.bpLeadEdge.position.set(halfDepth, 0);
+        slot.bpLeadEdge.width = w.lethalOnTouch ? 4.5 : 3.5;
+        slot.bpLeadEdge.height = spanPx;
+        slot.bpLeadEdge.tint = accentColor;
+        slot.bpLeadEdge.alpha = isWarning ? 0.5 + 0.5 * pulse : 0.98;
+
+        if (w.lethalOnTouch) {
+          slot.bpSpikes.visible = true;
+          slot.bpSpikes.position.set(halfDepth + 8, 0);
+          slot.bpSpikes.width = 16;
+          slot.bpSpikes.height = spanPx;
+          slot.bpSpikes.alpha = isWarning ? 0.55 + 0.45 * pulse : 0.92;
+        } else {
+          slot.bpSpikes.visible = false;
+        }
+
+        const arrowOffsetX = Math.max(0, halfDepth - 22) + (isClosing ? ((visualSimTime * 22) % 10) : 0);
+        for (let a = 0; a < slot.bpArrows.length; a++) {
+          const arrow = slot.bpArrows[a] as Sprite;
+          const yNorm = a === 0 ? -0.28 : a === 1 ? 0 : 0.28;
+          arrow.visible = true;
+          arrow.position.set(arrowOffsetX, yNorm * spanPx);
+          arrow.tint = accentColor;
+          arrow.alpha = isWarning ? 0.4 + 0.55 * pulse : 0.85;
+          arrow.scale.set(0.75);
+        }
+      }
+    }
+
+    this.closingWallContainer.visible = anyVisible;
   }
 
   private nextVisualRand(): number {

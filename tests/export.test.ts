@@ -182,6 +182,22 @@ describe('AudioCueRecorder (Output-Timeline Sync & Polyphony Cap)', () => {
     expect(rec.recordWindGust(0.08)).toBe(true);
     expect(rec.cues.filter((c) => c.cue.type === 'windGust')).toHaveLength(2);
   });
+
+  it('rate-limits closingWallEngage (120ms cooldown) and closingWallCrush (45ms cooldown, max 4 voices for both closingWall & closingWallSpiked)', () => {
+    const rec = new AudioCueRecorder();
+    expect(rec.recordClosingWallEngage(1.0)).toBe(true);
+    expect(rec.recordClosingWallEngage(1.08)).toBe(false); // < 120ms rejected
+    expect(rec.recordClosingWallEngage(1.13)).toBe(true);
+    expect(rec.cues.filter((c) => c.cue.type === 'closingWallEngage')).toHaveLength(2);
+
+    // Both 'closingWall' and 'closingWallSpiked' map to closingWallCrush with 45ms cooldown
+    expect(rec.recordElimination(2.0, 'closingWall')).toBe(true);
+    expect(rec.recordElimination(2.03, 'closingWallSpiked')).toBe(false); // < 45ms rejected
+    expect(rec.recordElimination(2.05, 'closingWallSpiked')).toBe(true);
+    expect(rec.recordElimination(2.1, 'closingWall')).toBe(true);
+    expect(rec.recordElimination(2.15, 'closingWallSpiked')).toBe(true);
+    expect(rec.cues.filter((c) => c.cue.type === 'closingWallCrush')).toHaveLength(4);
+  });
 });
 
 describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed Parity)', () => {

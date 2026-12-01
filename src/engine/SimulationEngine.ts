@@ -7,6 +7,7 @@ import { EntityManager } from './EntityManager';
 import { TimelineScheduler } from './TimelineScheduler';
 import {
   FIXED_DT,
+  MAX_CLOSING_WALLS,
   MAX_FAST_FORWARD_TICKS,
   MAX_SAWBLADES,
   MAX_WIND_ZONES,
@@ -19,6 +20,7 @@ import type {
   ArenaFactory,
   BlackHoleViewState,
   BoostPadObstacle,
+  ClosingWallObstacle,
   EntityRecord,
   GravityFlipViewState,
   HazardRenderState,
@@ -109,6 +111,8 @@ export class SimulationEngine implements SimulationView {
   private readonly mergedSawblades: SawbladeObstacle[] = [];
   /** Reusable zero-allocation unified buffer of stage + rule wind zones (cap 12). */
   private readonly mergedWindZones: WindZoneObstacle[] = [];
+  /** Reusable zero-allocation unified buffer of stage + rule closing walls (cap 8). */
+  private readonly mergedClosingWalls: ClosingWallObstacle[] = [];
 
   private constructor(
     private readonly arenaFactory: ArenaFactory,
@@ -150,6 +154,9 @@ export class SimulationEngine implements SimulationView {
   }
   get windZones(): readonly WindZoneObstacle[] {
     return this.mergedWindZones;
+  }
+  get closingWalls(): readonly ClosingWallObstacle[] {
+    return this.mergedClosingWalls;
   }
   get tick(): number {
     return this.tickCount;
@@ -256,6 +263,7 @@ export class SimulationEngine implements SimulationView {
     }
     this.refreshMergedSawblades();
     this.refreshMergedWindZones();
+    this.refreshMergedClosingWalls();
   }
 
   dispose(): void {
@@ -309,6 +317,7 @@ export class SimulationEngine implements SimulationView {
     this.entityManager.setSurvivalRanking(risingLavaEnabled);
     this.refreshMergedSawblades();
     this.refreshMergedWindZones();
+    this.refreshMergedClosingWalls();
   }
 
   // ---------------------------------------------------------------------------
@@ -339,10 +348,12 @@ export class SimulationEngine implements SimulationView {
     this.applyConveyorDrive(world, arena);
     this.applyAntiStallNudges(world, arena);
     arena.preStep((this.tickCount + 1) * FIXED_DT, this.handlePistonSlam);
+    this.refreshMergedClosingWalls();
 
-    // Guardrail #2: pre-step geometric pinch crush detection flushes trapped orbs BEFORE
-    // Rapier steps kinematic press against static steel floor (prevents violent squeezing/tunneling).
+    // Guardrail #2 / #3: pre-step geometric pinch crush & spiked wall detection flushes trapped orbs BEFORE
+    // Rapier steps kinematic slabs against opposing walls/floors (prevents violent squeezing/tunneling).
     this.detectCrushedOrbs(arena);
+    this.detectClosingWallEliminations(arena);
     if (this.pendingRemovals.size > 0) {
       this.flushDeferredWorldMutations(world);
     }
@@ -362,15 +373,18 @@ export class SimulationEngine implements SimulationView {
 
     this.refreshMergedSawblades();
     this.refreshMergedWindZones();
+    this.refreshMergedClosingWalls();
     this.entityManager.syncCurrent(
       world,
       this.hazards,
       arena.gateZoneY,
       arena.pistons,
       this.mergedSawblades,
+      this.mergedClosingWalls,
     );
-    // Guardrail #2: post-step geometric pinch crush safety pass
+    // Post-step geometric pinch crush & closing wall safety passes
     this.detectCrushedOrbs(arena);
+    this.detectClosingWallEliminations(arena);
     this.applyBoostPads(world, arena);
     this.applyWindZones(world);
     this.detectSawbladeSlices();
@@ -534,6 +548,119 @@ export class SimulationEngine implements SimulationView {
     if (ruleZones) {
       for (let i = 0; i < ruleZones.length && buf.length < MAX_WIND_ZONES; i++) {
         buf.push(ruleZones[i] as WindZoneObstacle);
+      }
+    }
+  }
+
+  /**
+   * Refreshes the single pre-allocated unified `mergedClosingWalls` buffer
+   * (`arena.closingWalls` + rule-spawned closing walls, capped at `MAX_CLOSING_WALLS = 8`, zero allocations).
+   */
+  private refreshMergedClosingWalls(): void {
+    const buf = this.mergedClosingWalls;
+    buf.length = 0;
+    const arenaWalls = this.currentArena?.closingWalls;
+    if (arenaWalls) {
+      for (let i = 0; i < arenaWalls.length && buf.length < MAX_CLOSING_WALLS; i++) {
+        buf.push(arenaWalls[i] as ClosingWallObstacle);
+      }
+    }
+    const ruleWalls = this.hazards.closingWalls;
+    if (ruleWalls) {
+      for (let i = 0; i < ruleWalls.length && buf.length < MAX_CLOSING_WALLS; i++) {
+        buf.push(ruleWalls[i] as ClosingWallObstacle);
+      }
+    }
+  }
+
+  /**
+   * Guardrails #3 & #4: deterministic pre-step & post-step Closing Wall elimination pass.
+   * - Computes exact `signedDist` from leading inner face along `(axisX, axisY)` and verifies
+   *   transverse overlap (`|transverseOffset| <= halfSpan + r * 0.5`).
+   * - `'spiked'` (`lethalOnTouch === true`) emits `'closingWallSpiked'` on contact.
+   * - `'crush'` (`lethalOnTouch === false`) evaluates dual-axis `remainingGap` independently against
+   *   opposing active closing walls & opposite arena walls and emits `'closingWall'` on pinch/embed.
+   */
+  private detectClosingWallEliminations(arena: Arena): void {
+    const walls = this.mergedClosingWalls;
+    if (walls.length === 0) return;
+
+    const bounds = arena.bounds;
+    const entities = this.entityManager.all;
+
+    for (let ei = 0; ei < entities.length; ei++) {
+      const e = entities[ei] as EntityRecord;
+      if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+
+      for (let wi = 0; wi < walls.length; wi++) {
+        const w = walls[wi] as ClosingWallObstacle;
+        if (w.state !== 'closing' && w.state !== 'holding') continue;
+
+        const halfDepth = Math.abs(w.axisX) * w.width * 0.5 + Math.abs(w.axisY) * w.height * 0.5;
+        const halfSpan = Math.abs(w.axisY) * w.width * 0.5 + Math.abs(w.axisX) * w.height * 0.5;
+
+        const dx = e.x - w.x;
+        const dy = e.y - w.y;
+        const projAxis = dx * w.axisX + dy * w.axisY;
+        const signedDist = projAxis - halfDepth;
+        const transverseOffset = Math.abs(-dx * w.axisY + dy * w.axisX);
+        if (transverseOffset > halfSpan + e.radius * 0.5) continue;
+
+        if (w.lethalOnTouch) {
+          if (signedDist <= e.radius * 0.85) {
+            this.queueEntityRemoval(e.id, 'closingWallSpiked');
+            break;
+          }
+          continue;
+        }
+
+        // 'crush' mode: check overtaken/embedded behind inner face first
+        if (signedDist <= -e.radius * 0.25) {
+          this.queueEntityRemoval(e.id, 'closingWall');
+          break;
+        }
+
+        // Dual-axis remainingGap check against opposite arena boundary & any opposing active wall
+        if (signedDist <= e.radius * 1.15) {
+          const leadingFacePos = w.x * w.axisX + w.y * w.axisY + halfDepth;
+          let opposingPos =
+            w.axisX > 0.5
+              ? bounds.maxX
+              : w.axisX < -0.5
+                ? -bounds.minX
+                : w.axisY > 0.5
+                  ? bounds.maxY
+                  : -bounds.minY;
+
+          for (let oi = 0; oi < walls.length; oi++) {
+            if (oi === wi) continue;
+            const other = walls[oi] as ClosingWallObstacle;
+            if (other.state !== 'closing' && other.state !== 'holding') continue;
+            // Opposing wall has axis dot product < -0.5
+            if (other.axisX * w.axisX + other.axisY * w.axisY >= -0.5) continue;
+            const otherHalfSpan =
+              Math.abs(other.axisY) * other.width * 0.5 +
+              Math.abs(other.axisX) * other.height * 0.5;
+            const odx = e.x - other.x;
+            const ody = e.y - other.y;
+            const otherTrans = Math.abs(-odx * other.axisY + ody * other.axisX);
+            if (otherTrans > otherHalfSpan + e.radius * 0.5) continue;
+
+            const otherHalfDepth =
+              Math.abs(other.axisX) * other.width * 0.5 +
+              Math.abs(other.axisY) * other.height * 0.5;
+            const otherLeadingInWFrame = other.x * w.axisX + other.y * w.axisY - otherHalfDepth;
+            if (otherLeadingInWFrame < opposingPos) {
+              opposingPos = otherLeadingInWFrame;
+            }
+          }
+
+          const remainingGap = opposingPos - leadingFacePos;
+          if (remainingGap <= e.radius * 1.65) {
+            this.queueEntityRemoval(e.id, 'closingWall');
+            break;
+          }
+        }
       }
     }
   }
@@ -862,7 +989,8 @@ export class SimulationEngine implements SimulationView {
       arena !== null &&
       (arena.finishLineX !== null ||
         arena.pistons.some((p) => p.crushesOrbs) ||
-        arena.sawblades.length > 0);
+        arena.sawblades.length > 0 ||
+        arena.closingWalls.some((w) => w.lethalOnTouch || w.maxTravel > 0));
     if (!this.rules?.hasEliminationRule() && !arenaSelfTerminates) return;
     if (this.entityManager.all.length <= 1) return;
 

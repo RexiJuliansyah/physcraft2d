@@ -365,6 +365,16 @@ export class PixiRenderer {
         // Guardrail #4: clean sawblade shred sparks + micro-shake only (no magma splash)
         this.sparks.emitSawSlice(worldX, worldY, colorHex, Math.round(simTime * 60));
         this.triggerShake(Math.max(0.22, computeEliminationShakeTrauma(aliveCount)), 'elimination');
+      } else if (reason === 'closingWall' || reason === 'closingWallSpiked') {
+        // Guardrail #4: clean closing wall crush/impale sparks + micro-shake (no magma splash)
+        this.sparks.emitClosingWallCrush(
+          worldX,
+          worldY,
+          colorHex,
+          reason === 'closingWallSpiked',
+          Math.round(simTime * 60),
+        );
+        this.triggerShake(Math.max(0.24, computeEliminationShakeTrauma(aliveCount)), 'elimination');
       } else {
         this.hazards.spawnSplash(worldX, worldY, colorHex, reason, lavaDir);
         this.triggerShake(computeEliminationShakeTrauma(aliveCount), 'elimination');

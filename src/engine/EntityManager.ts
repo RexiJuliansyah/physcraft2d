@@ -7,6 +7,7 @@ import type {
   AppendagePartSnapshot,
   ArenaOrientation,
   Bounds,
+  ClosingWallObstacle,
   EntityLookup,
   EntityRecord,
   HazardRenderState,
@@ -42,6 +43,7 @@ const LAVA_PANIC_DISTANCE_M = 8.5;
 const GATE_PANIC_DISTANCE_M = 5.0;
 const LASER_PANIC_MARGIN_M = 2.8;
 const SAWBLADE_PANIC_MARGIN_M = 2.6;
+const CLOSING_WALL_PANIC_MARGIN_M = 3.2;
 
 /** Squared distance from point (px, py) to segment (ax, ay)-(bx, by). */
 function pointToSegmentDistSq(
@@ -275,6 +277,7 @@ export class EntityManager implements EntityLookup {
     gateZoneY: number,
     pistons: readonly PistonObstacle[] = [],
     sawblades: readonly SawbladeObstacle[] = [],
+    closingWalls: readonly ClosingWallObstacle[] = [],
   ): void {
     const lavaFront = hazards.lavaFront ?? hazards.lavaY;
     const lavaActive = hazards.lavaActive && lavaFront !== null;
@@ -355,8 +358,32 @@ export class EntityManager implements EntityLookup {
           }
         }
       }
+      let nearClosingWall = false;
+      if (closingWalls.length > 0) {
+        for (let ci = 0; ci < closingWalls.length; ci++) {
+          const w = closingWalls[ci] as ClosingWallObstacle;
+          if (w.state === 'inactive') continue;
+          const halfDepth = Math.abs(w.axisX) * w.width * 0.5 + Math.abs(w.axisY) * w.height * 0.5;
+          const halfSpan = Math.abs(w.axisY) * w.width * 0.5 + Math.abs(w.axisX) * w.height * 0.5;
+          const dx = t.x - w.x;
+          const dy = t.y - w.y;
+          const trans = Math.abs(-dx * w.axisY + dy * w.axisX);
+          if (trans > halfSpan + e.radius) continue;
+          const signedDist = dx * w.axisX + dy * w.axisY - halfDepth;
+          if (signedDist <= e.radius + CLOSING_WALL_PANIC_MARGIN_M) {
+            nearClosingWall = true;
+            break;
+          }
+        }
+      }
       e.isPanicking =
-        nearLava || nearGate || nearBlackHole || underPress || nearLaser || nearSawblade;
+        nearLava ||
+        nearGate ||
+        nearBlackHole ||
+        underPress ||
+        nearLaser ||
+        nearSawblade ||
+        nearClosingWall;
 
       if (e.speed < 0.18) e.idleTicks += 1;
       else e.idleTicks = 0;

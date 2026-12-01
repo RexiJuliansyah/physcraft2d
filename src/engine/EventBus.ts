@@ -1,4 +1,9 @@
-import type { GravityFlipPhase, GravityShiftDirection, LaserSweeperPhase } from './types';
+import type {
+  ClosingWallMode,
+  GravityFlipPhase,
+  GravityShiftDirection,
+  LaserSweeperPhase,
+} from './types';
 
 /**
  * Strongly-typed synchronous pub/sub for discrete simulation occurrences.
@@ -56,6 +61,7 @@ export interface SimEventMap {
     readonly dirX: number;
     readonly dirY: number;
   };
+  closingWallsEngaged: { readonly count: number; readonly mode: ClosingWallMode };
   stageChanged: { stage: number; label: string; triggerSlowMo: boolean };
   winnerFound: { entityId: number; name: string; colorHex: number; simTime: number; seed: number };
 }

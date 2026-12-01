@@ -7,6 +7,8 @@ import {
   DEFAULT_SIM_CONFIG,
   RULE_CATALOG,
   createDefaultRuleStack,
+  encodeClosingWallAxis,
+  encodeClosingWallMode,
   encodeGravityShiftDir,
   encodeLaserMountSetting,
   encodeLavaDirectionSetting,
@@ -206,6 +208,14 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
         } else if (id === 'windZones' && k === 'direction' && typeof v === 'string') {
           if (v === 'auto' || v === 'up' || v === 'left' || v === 'right' || v === 'down') {
             params[k] = encodeWindDirection(v);
+          }
+        } else if (id === 'closingWalls' && k === 'axis' && typeof v === 'string') {
+          if (v === 'auto' || v === 'horizontal' || v === 'vertical' || v === 'both') {
+            params[k] = encodeClosingWallAxis(v);
+          }
+        } else if (id === 'closingWalls' && k === 'mode' && typeof v === 'string') {
+          if (v === 'crush' || v === 'spiked') {
+            params[k] = encodeClosingWallMode(v);
           }
         }
       }
