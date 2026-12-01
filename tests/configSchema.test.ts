@@ -346,4 +346,69 @@ describe('Config JSON Portability & Schema Validation', () => {
       });
     }
   });
+
+  it('supports blackHole rule round-trip, clamps bounds, normalizes string mode/bool drift, and keeps legacy JSON compatible', () => {
+    // 1. Legacy v1 config with only the original 4 rules (no blackHole) parses cleanly
+    const legacy = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 9421,
+        rules: [
+          { id: 'rising-lava', enabled: true, params: { baseSpeed: 2.8, onsetTime: 25 } },
+          { id: 'infection', enabled: true, params: { initialInfected: 1, speedBoost: 1.15 } },
+          { id: 'size-growth', enabled: true, params: { growthPerBounce: 0.5, maxRadius: 32, cooldownMs: 150 } },
+          { id: 'sudden-death-gate', enabled: true, params: { triggerTime: 55, closeDuration: 15 } },
+        ],
+      },
+    });
+    const parsedLegacy = parseStudioConfigJson(legacy);
+    expect(parsedLegacy.ok).toBe(true);
+    if (parsedLegacy.ok) {
+      expect(parsedLegacy.bundle.simConfig.rules.some((r) => r.id === 'blackHole')).toBe(false);
+    }
+
+    // 2. blackHole with out-of-range bounds + string mode / boolean drift normalizes cleanly
+    const withBh = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 42,
+        rules: [
+          {
+            id: 'blackHole',
+            enabled: true,
+            params: {
+              onsetTime: 999,
+              pullRadius: 10,
+              pullStrength: 99,
+              coreRadius: 200,
+              mode: 'eventHorizon',
+              drift: false,
+            },
+          },
+        ],
+      },
+    });
+    const parsedBh = parseStudioConfigJson(withBh);
+    expect(parsedBh.ok).toBe(true);
+    if (parsedBh.ok) {
+      const bh = parsedBh.bundle.simConfig.rules.find((r) => r.id === 'blackHole');
+      expect(bh).toBeDefined();
+      expect(bh?.enabled).toBe(true);
+      expect(bh?.params).toEqual({
+        onsetTime: 120,
+        pullRadius: 120,
+        pullStrength: 4.0,
+        coreRadius: 56,
+        mode: 1,
+        drift: 0,
+      });
+
+      // Lossless serialize -> parse round-trip
+      const reparsed = parseStudioConfigJson(serializeStudioConfig(parsedBh.bundle));
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.bundle.simConfig.rules).toEqual(parsedBh.bundle.simConfig.rules);
+      }
+    }
+  });
 });

@@ -343,7 +343,12 @@ export class HudOverlayLayer {
   }
 
   pushElimination(name: string, colorHex: number, reason: string, simTime: number): void {
-    const cause = reason === 'Lava' ? 'fell into Lava!' : 'crushed by Gate!';
+    const cause =
+      reason === 'Lava'
+        ? 'fell into Lava!'
+        : reason === 'blackHole'
+          ? 'lost to Black Hole!'
+          : 'crushed by Gate!';
     this.killFeedEntries.unshift({
       text: `${name} ${cause}`,
       colorHex,
@@ -639,11 +644,12 @@ export class HudOverlayLayer {
     const s = this.scale;
     const bw = Math.max(360 * s, this.bannerText.width + 48 * s);
     const bh = 44 * s;
+    const accent = this.cachedBannerText.includes('BLACK HOLE') ? THEME.violet : THEME.lava;
     this.bannerBg
       .clear()
       .roundRect(-bw * 0.5, -bh * 0.5, bw, bh, 10 * s)
       .fill({ color: THEME.hudFill, alpha: 0.9 })
-      .stroke({ width: 2 * s, color: THEME.lava, alpha: 0.92 });
+      .stroke({ width: 2 * s, color: accent, alpha: 0.92 });
   }
 
   private syncWatermark(): void {

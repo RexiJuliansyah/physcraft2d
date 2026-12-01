@@ -169,7 +169,13 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
       const paramsRaw = isRecord(item['params']) ? item['params'] : {};
       const params: Record<string, number> = {};
       for (const [k, v] of Object.entries(paramsRaw)) {
-        if (typeof v === 'number' && Number.isFinite(v)) params[k] = v;
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          params[k] = v;
+        } else if (id === 'blackHole' && k === 'mode' && typeof v === 'string') {
+          params[k] = v === 'eventHorizon' ? 1 : 0;
+        } else if (id === 'blackHole' && k === 'drift' && typeof v === 'boolean') {
+          params[k] = v ? 1 : 0;
+        }
       }
       nextRules.push({
         id: id as RuleId,

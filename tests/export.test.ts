@@ -106,6 +106,20 @@ describe('AudioCueRecorder (Output-Timeline Sync & Polyphony Cap)', () => {
     expect(rec.rumbleSamples[0]?.level).toBeGreaterThan(0);
     expect(rec.rumbleSamples[2]?.level).toBe(0);
   });
+
+  it('rate-limits blackHoleSlingshot (45ms) and blackHoleElimination (60ms) cues cleanly', () => {
+    const rec = new AudioCueRecorder();
+    expect(rec.recordBlackHoleSlingshot(1.0)).toBe(true);
+    expect(rec.recordBlackHoleSlingshot(1.03)).toBe(false); // < 45ms rejected
+    expect(rec.recordBlackHoleSlingshot(1.05)).toBe(true); // >= 45ms accepted
+
+    expect(rec.recordElimination(2.0, 'blackHole')).toBe(true);
+    expect(rec.recordElimination(2.04, 'blackHole')).toBe(false); // < 60ms rejected
+    expect(rec.recordElimination(2.07, 'blackHole')).toBe(true); // >= 60ms accepted
+
+    expect(rec.cues.filter((c) => c.cue.type === 'blackHoleSlingshot')).toHaveLength(2);
+    expect(rec.cues.filter((c) => c.cue.type === 'blackHoleElimination')).toHaveLength(2);
+  });
 });
 
 describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed Parity)', () => {

@@ -3,6 +3,8 @@ import type { AudioConfig } from '../engine/types';
 export type AudioCue =
   | { readonly type: 'collision'; readonly impulse: number; readonly radius: number }
   | { readonly type: 'eliminated'; readonly reason: string }
+  | { readonly type: 'blackHoleSlingshot' }
+  | { readonly type: 'blackHoleElimination' }
   | { readonly type: 'stageChanged'; readonly stage: number }
   | { readonly type: 'winnerFound' };
 
@@ -133,6 +135,82 @@ export function synthesizeCue(
         hiss.start(startTime, 0, 0.13);
       }
       return osc;
+    }
+
+    case 'blackHoleSlingshot': {
+      if (popLevel <= 0.001) return null;
+      // Short futuristic resonant pitch-sweep zap
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(290, startTime);
+      osc.frequency.exponentialRampToValueAtTime(1320, startTime + 0.055);
+      osc.frequency.exponentialRampToValueAtTime(620, startTime + 0.115);
+
+      filter.type = 'bandpass';
+      filter.Q.setValueAtTime(5.5, startTime);
+      filter.frequency.setValueAtTime(520, startTime);
+      filter.frequency.exponentialRampToValueAtTime(2200, startTime + 0.06);
+      filter.frequency.exponentialRampToValueAtTime(900, startTime + 0.12);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(popLevel * 0.22, startTime + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.125);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(destination);
+      osc.start(startTime);
+      osc.stop(startTime + 0.13);
+      return osc;
+    }
+
+    case 'blackHoleElimination': {
+      const rumbleLevel = Math.max(0, Math.min(1, volumes.lowRumble / 100));
+      const level = Math.max(popLevel, rumbleLevel * 0.85);
+      if (level <= 0.001) return null;
+
+      // Deep sub-warp implosion thump
+      const subOsc = ctx.createOscillator();
+      const subGain = ctx.createGain();
+      subOsc.type = 'sine';
+      subOsc.frequency.setValueAtTime(195, startTime);
+      subOsc.frequency.exponentialRampToValueAtTime(36, startTime + 0.19);
+
+      subGain.gain.setValueAtTime(0.0001, startTime);
+      subGain.gain.linearRampToValueAtTime(level * 0.26, startTime + 0.008);
+      subGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.21);
+
+      subOsc.connect(subGain);
+      subGain.connect(destination);
+      subOsc.start(startTime);
+      subOsc.stop(startTime + 0.22);
+
+      // Resonant downward warp overtone
+      const warpOsc = ctx.createOscillator();
+      const lp = ctx.createBiquadFilter();
+      const warpGain = ctx.createGain();
+      warpOsc.type = 'triangle';
+      warpOsc.frequency.setValueAtTime(380, startTime);
+      warpOsc.frequency.exponentialRampToValueAtTime(58, startTime + 0.16);
+
+      lp.type = 'lowpass';
+      lp.Q.setValueAtTime(4.0, startTime);
+      lp.frequency.setValueAtTime(760, startTime);
+      lp.frequency.exponentialRampToValueAtTime(140, startTime + 0.17);
+
+      warpGain.gain.setValueAtTime(0.0001, startTime);
+      warpGain.gain.linearRampToValueAtTime(level * 0.13, startTime + 0.006);
+      warpGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.175);
+
+      warpOsc.connect(lp);
+      lp.connect(warpGain);
+      warpGain.connect(destination);
+      warpOsc.start(startTime);
+      warpOsc.stop(startTime + 0.185);
+      return subOsc;
     }
 
     case 'stageChanged': {

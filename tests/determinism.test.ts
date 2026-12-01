@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/engine/SimulationEngine';
-import { DEFAULT_SIM_CONFIG, createDefaultRuleStack } from '../src/engine/constants';
+import {
+  DEFAULT_SIM_CONFIG,
+  createDefaultRuleStack,
+  encodeBlackHoleMode,
+} from '../src/engine/constants';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
 import { RuleRegistry } from '../src/rules/RulePlugin';
 import type { SimConfig } from '../src/engine/types';
@@ -131,5 +135,58 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
     expect(e.winner?.timeSec).toBeLessThanOrEqual(180);
     expect(e.aliveCount).toBeLessThanOrEqual(1);
     e.dispose();
+  });
+
+  it('produces bit-identical replay at 1x vs 8x with drifting BlackHoleRule in both slingshot and eventHorizon modes', async () => {
+    for (const mode of ['slingshot', 'eventHorizon'] as const) {
+      const bhCfg: SimConfig = {
+        ...DEFAULT_SIM_CONFIG,
+        seed: 9421,
+        count: 120,
+        appendages: { legged: true, miniWheel: false, wings: true },
+        rules: createDefaultRuleStack().map((r) =>
+          r.id === 'blackHole'
+            ? {
+                ...r,
+                enabled: true,
+                params: {
+                  onsetTime: 2,
+                  pullRadius: 320,
+                  pullStrength: 2.6,
+                  coreRadius: 36,
+                  mode: encodeBlackHoleMode(mode),
+                  drift: 1,
+                },
+              }
+            : r,
+        ),
+      };
+
+      const a = await SimulationEngine.create(buildProceduralTrack, bhCfg, new RuleRegistry());
+      const b = await SimulationEngine.create(buildProceduralTrack, bhCfg, new RuleRegistry());
+
+      const slingsA: number[] = [];
+      const slingsB: number[] = [];
+      a.events.on('blackHoleSlingshot', (ev) => slingsA.push(ev.entityId));
+      b.events.on('blackHoleSlingshot', (ev) => slingsB.push(ev.entityId));
+
+      runAtSpeed(a, 600, 1);
+      runAtSpeed(b, 600, 8);
+
+      expect(fingerprint(b)).toEqual(fingerprint(a));
+      expect(b.blackHole).toEqual(a.blackHole);
+      expect(slingsB).toEqual(slingsA);
+
+      // Reset clears cooldowns & reproduces exact same replay
+      a.reset(bhCfg);
+      const slingsAfterReset: number[] = [];
+      a.events.on('blackHoleSlingshot', (ev) => slingsAfterReset.push(ev.entityId));
+      runAtSpeed(a, 600, 4);
+      expect(fingerprint(a)).toEqual(fingerprint(b));
+      expect(slingsAfterReset).toEqual(slingsB);
+
+      a.dispose();
+      b.dispose();
+    }
   });
 });

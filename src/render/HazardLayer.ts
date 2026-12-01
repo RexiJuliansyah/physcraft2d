@@ -17,6 +17,8 @@ import { THEME } from './theme';
 const PPM = PIXELS_PER_METER;
 const PARTICLE_POOL_SIZE = 160;
 const EMBER_POOL_SIZE = 64;
+const BH_DUST_POOL_SIZE = 20;
+const BH_UNIT_RADIUS = 100;
 const PARTICLE_GRAVITY = 640; // px/s^2 visual gravity for splashes
 const WAVE_MARGIN_PX = 28; // Vertical headroom above nominal lavaY for undulating crest
 const UNDER_GLOW_HEIGHT_PX = 210;
@@ -42,6 +44,16 @@ interface EmberSpec {
   readonly swayAmpPx: number;
   readonly swayFreq: number;
   readonly baseScale: number;
+}
+
+interface BlackHoleDustSpec {
+  readonly sprite: Sprite;
+  readonly baseAngle: number;
+  readonly orbitSpeed: number;
+  readonly spiralSpeed: number;
+  readonly phase: number;
+  readonly baseScale: number;
+  readonly colorSlot: 0 | 1 | 2;
 }
 
 const LAVA_VERTEX_GLSL = `
@@ -180,6 +192,22 @@ export class HazardLayer {
   private readonly emberContainer = new Container();
   private readonly particleContainer = new Container();
 
+  // Pre-allocated Black Hole container inside `underGlowContainer` (strictly behind CreatureLayer)
+  private readonly blackHoleContainer = new Container();
+  private readonly bhSciFiContainer = new Container();
+  private readonly bhBlueprintContainer = new Container();
+  private readonly bhDustContainer = new Container();
+  private readonly bhOuterAccretionG = new Graphics();
+  private readonly bhInnerAccretionG = new Graphics();
+  private readonly bhCoreG = new Graphics();
+  private readonly bhRimG = new Graphics();
+  private readonly bhBpPullRingG = new Graphics();
+  private readonly bhBpCoreFillG = new Graphics();
+  private readonly bhBpCoreStrokeG = new Graphics();
+  private bhHaloSprite: Sprite | null = null;
+  private bhHaloTex: Texture | null = null;
+  private readonly bhDust: BlackHoleDustSpec[] = [];
+
   private lavaMesh: Mesh<MeshGeometry, Shader> | null = null;
   private lavaUniformGroup: UniformGroup | null = null;
   private underGlowSprite: Sprite | null = null;
@@ -194,6 +222,22 @@ export class HazardLayer {
   private shaderReady = false;
 
   constructor() {
+    this.blackHoleContainer.visible = false;
+    this.bhSciFiContainer.addChild(
+      this.bhOuterAccretionG,
+      this.bhInnerAccretionG,
+      this.bhDustContainer,
+      this.bhCoreG,
+      this.bhRimG,
+    );
+    this.bhBlueprintContainer.addChild(
+      this.bhBpPullRingG,
+      this.bhBpCoreFillG,
+      this.bhBpCoreStrokeG,
+    );
+    this.blackHoleContainer.addChild(this.bhSciFiContainer, this.bhBlueprintContainer);
+    this.underGlowContainer.addChild(this.blackHoleContainer);
+
     this.container.addChild(
       this.gateG,
       this.lavaFallbackG,
@@ -333,6 +377,131 @@ export class HazardLayer {
         baseScale: 0.22 + nextHash01() * 0.34,
       });
     }
+
+    // 6. Pre-build static unit-radius Black Hole visuals & dust pool (Guardrail #4: zero per-frame redraws)
+    this.initBlackHoleAssets(renderer);
+  }
+
+  private initBlackHoleAssets(renderer: Renderer): void {
+    const R = BH_UNIT_RADIUS;
+
+    // 6a. Pre-bake soft radial gravitational lens halo texture (radius = 100px)
+    const haloG = new Graphics();
+    const haloSteps = 22;
+    for (let i = haloSteps; i >= 1; i--) {
+      const frac = i / haloSteps; // 1.0 outer -> near 0 inner
+      const radius = frac * R;
+      const alpha = (1 - frac) * (1 - frac) * 0.14;
+      haloG.circle(0, 0, radius).fill({ color: 0xffffff, alpha });
+    }
+    // Faint gravitational lens outer boundary ring
+    haloG.circle(0, 0, R - 1.5).stroke({ width: 1.8, color: 0xffffff, alpha: 0.24 });
+    this.bhHaloTex = renderer.generateTexture({
+      target: haloG,
+      frame: new Rectangle(-R - 2, -R - 2, (R + 2) * 2, (R + 2) * 2),
+      antialias: true,
+      resolution: 1,
+    });
+    haloG.destroy();
+
+    this.bhHaloSprite = new Sprite(this.bhHaloTex);
+    this.bhHaloSprite.anchor.set(0.5);
+    this.bhHaloSprite.blendMode = 'add';
+    this.bhSciFiContainer.addChildAt(this.bhHaloSprite, 0);
+
+    // 6b. Unit-radius outer accretion arcs (white -> tinted per mode, rotated via transform)
+    const outerG = this.bhOuterAccretionG.clear();
+    const outerArcs: readonly (readonly [number, number, number, number, number])[] = [
+      [R * 0.96, 0.0, 1.35, 3.2, 0.42],
+      [R * 0.96, 2.2, 3.65, 3.2, 0.38],
+      [R * 0.96, 4.4, 5.7, 2.6, 0.32],
+      [R * 0.72, 0.7, 2.55, 2.8, 0.56],
+      [R * 0.72, 3.8, 5.55, 2.8, 0.52],
+    ];
+    for (const [rad, a0, a1, width, alpha] of outerArcs) {
+      outerG.arc(0, 0, rad, a0, a1).stroke({ width, color: 0xffffff, alpha });
+    }
+    this.bhOuterAccretionG.blendMode = 'add';
+
+    // 6c. Unit-radius inner high-energy accretion arcs
+    const innerG = this.bhInnerAccretionG.clear();
+    const innerArcs: readonly (readonly [number, number, number, number, number])[] = [
+      [R * 0.95, 0.15, 1.95, 4.0, 0.68],
+      [R * 0.95, 3.25, 5.1, 4.0, 0.65],
+      [R * 0.74, 1.5, 3.4, 3.2, 0.8],
+      [R * 0.74, 4.6, 6.05, 3.0, 0.72],
+    ];
+    for (const [rad, a0, a1, width, alpha] of innerArcs) {
+      innerG.arc(0, 0, rad, a0, a1).stroke({ width, color: 0xffffff, alpha });
+    }
+    this.bhInnerAccretionG.blendMode = 'add';
+
+    // 6d. Unit-radius dark singularity void core (0x03020a)
+    this.bhCoreG
+      .clear()
+      .circle(0, 0, R)
+      .fill({ color: 0x03020a, alpha: 0.98 })
+      .circle(0, 0, R * 0.78)
+      .fill({ color: 0x010105, alpha: 1 });
+
+    // 6e. Unit-radius pulsing event-horizon rim (white -> tinted per mode)
+    this.bhRimG
+      .clear()
+      .circle(0, 0, R * 1.12)
+      .stroke({ width: 10, color: 0xffffff, alpha: 0.28 })
+      .circle(0, 0, R * 1.02)
+      .stroke({ width: 4.5, color: 0xffffff, alpha: 0.94 });
+    this.bhRimG.blendMode = 'add';
+
+    // 6f. 2D Blueprint unit-radius dashed pull ring + crisp core & crosshair reticle
+    const dashCount = 36;
+    const step = (Math.PI * 2) / dashCount;
+    const bpPull = this.bhBpPullRingG.clear();
+    for (let i = 0; i < dashCount; i++) {
+      const a0 = i * step;
+      const a1 = a0 + step * 0.56;
+      bpPull.arc(0, 0, R, a0, a1).stroke({ width: 2.2, color: 0xffffff, alpha: 0.78 });
+    }
+
+    this.bhBpCoreFillG.clear().circle(0, 0, R).fill({ color: 0x03020a, alpha: 0.86 });
+    this.bhBpCoreStrokeG
+      .clear()
+      .circle(0, 0, R)
+      .stroke({ width: 3.5, color: 0xffffff, alpha: 0.96 })
+      .moveTo(-R * 1.55, 0)
+      .lineTo(-R * 0.45, 0)
+      .moveTo(R * 0.45, 0)
+      .lineTo(R * 1.55, 0)
+      .moveTo(0, -R * 1.55)
+      .lineTo(0, -R * 0.45)
+      .moveTo(0, R * 0.45)
+      .lineTo(0, R * 1.55)
+      .stroke({ width: 2.4, color: 0xffffff, alpha: 0.82 });
+
+    // 6g. 20 pooled deterministic orbiting/inward-spiraling dust sprites (zero Math.random())
+    if (this.particleTex) {
+      let bhHash = 0x9e3779b9;
+      const nextBh01 = (): number => {
+        bhHash = (Math.imul(bhHash, 1664525) + 1013904223) >>> 0;
+        return bhHash / 4294967296;
+      };
+      for (let i = 0; i < BH_DUST_POOL_SIZE; i++) {
+        const sprite = new Sprite(this.particleTex);
+        sprite.anchor.set(0.5);
+        sprite.blendMode = 'add';
+        sprite.visible = false;
+        this.bhDustContainer.addChild(sprite);
+        this.bhDust.push({
+          sprite,
+          baseAngle: (i / BH_DUST_POOL_SIZE) * Math.PI * 2 + nextBh01() * 0.35,
+          orbitSpeed: 1.2 + nextBh01() * 1.6,
+          spiralSpeed: 0.24 + nextBh01() * 0.26,
+          phase: nextBh01(),
+          baseScale: 0.28 + nextBh01() * 0.42,
+          colorSlot: (i % 3) as 0 | 1 | 2,
+        });
+      }
+    }
   }
 
   reset(): void {
@@ -344,6 +513,7 @@ export class HazardLayer {
     this.visualSeed = 1;
     if (this.lavaMesh) this.lavaMesh.visible = false;
     if (this.underGlowSprite) this.underGlowSprite.visible = false;
+    this.blackHoleContainer.visible = false;
     this.emberContainer.visible = false;
     this.lavaFallbackG.clear();
     this.gateG.clear();
@@ -354,8 +524,9 @@ export class HazardLayer {
     if (this.particles.length === 0) return;
     const px = worldX * PPM;
     const py = worldY * PPM;
-    const burst = reason === 'Lava' ? 12 : 9;
-    const splashColor = reason === 'Lava' ? THEME.lava : colorHex;
+    const burst = reason === 'Lava' ? 12 : reason === 'blackHole' ? 11 : 9;
+    const splashColor =
+      reason === 'Lava' ? THEME.lava : reason === 'blackHole' ? THEME.violet : colorHex;
 
     for (let i = 0; i < burst; i++) {
       const p = this.particles[this.nextSlot] as SplashParticle;
@@ -390,6 +561,94 @@ export class HazardLayer {
 
     // Guardrail #3: interpolated visual simTime keeps shader & embers smooth at 60 FPS in 0.25x Slow-Mo
     const visualSimTime = Math.max(0, view.simTime - (1 - alpha) * FIXED_DT);
+
+    // 0. Black Hole Gravity Well (Guardrail #4: transform/tint/alpha only; Guardrail #5: instant hide on toggle-off)
+    const bh = h.blackHole;
+    if (!bh || !bh.active || bh.intensity <= 1e-4) {
+      this.blackHoleContainer.visible = false;
+    } else {
+      this.blackHoleContainer.visible = true;
+      this.blackHoleContainer.position.set(bh.x * PPM, bh.y * PPM);
+
+      const intensity = bh.intensity;
+      const pullPx = Math.max(24, bh.pullRadius * PPM) * (0.65 + 0.35 * intensity);
+      const corePx = Math.max(8, bh.coreRadius * PPM) * (0.35 + 0.65 * intensity);
+      const isEventHorizon = bh.mode === 'eventHorizon';
+      const pulse = 0.5 + 0.5 * Math.sin(visualSimTime * (isEventHorizon ? 6.4 : 4.2));
+
+      if (is25d) {
+        this.bhSciFiContainer.visible = true;
+        this.bhBlueprintContainer.visible = false;
+
+        const rimColor = isEventHorizon ? THEME.lava : THEME.cyan;
+        const innerColor = isEventHorizon ? THEME.crimson : 0xc084fc;
+        const outerColor = isEventHorizon ? 0xe11d48 : THEME.violet;
+        const haloColor = isEventHorizon ? 0xf43f5e : 0x7c3aed;
+
+        if (this.bhHaloSprite) {
+          this.bhHaloSprite.scale.set(pullPx / BH_UNIT_RADIUS);
+          this.bhHaloSprite.tint = haloColor;
+          this.bhHaloSprite.alpha = (0.65 + 0.2 * pulse) * intensity;
+        }
+
+        const outerScale = Math.max(corePx * 1.85, pullPx * 0.62) / BH_UNIT_RADIUS;
+        this.bhOuterAccretionG.scale.set(outerScale);
+        this.bhOuterAccretionG.rotation = visualSimTime * (isEventHorizon ? 1.45 : 1.05);
+        this.bhOuterAccretionG.tint = outerColor;
+        this.bhOuterAccretionG.alpha = (0.68 + 0.18 * pulse) * intensity;
+
+        const innerScale = Math.max(corePx * 2.1, pullPx * 0.32) / BH_UNIT_RADIUS;
+        this.bhInnerAccretionG.scale.set(innerScale);
+        this.bhInnerAccretionG.rotation = visualSimTime * (isEventHorizon ? 3.2 : 2.35);
+        this.bhInnerAccretionG.tint = innerColor;
+        this.bhInnerAccretionG.alpha = (0.76 + 0.2 * pulse) * intensity;
+
+        this.bhCoreG.scale.set(corePx / BH_UNIT_RADIUS);
+        this.bhCoreG.alpha = intensity;
+
+        this.bhRimG.scale.set((corePx * (1 + pulse * 0.09)) / BH_UNIT_RADIUS);
+        this.bhRimG.tint = rimColor;
+        this.bhRimG.alpha = (0.78 + 0.22 * pulse) * intensity;
+
+        // 20 pooled deterministic inward-spiraling dust particles (pure simTime trig)
+        const d0 = isEventHorizon ? 0xfda4af : 0x67e8f9;
+        const d1 = isEventHorizon ? THEME.lava : 0xc084fc;
+        const d2 = isEventHorizon ? THEME.crimson : THEME.violet;
+        const radialSpan = Math.max(12, pullPx - corePx * 1.08);
+        for (const dust of this.bhDust) {
+          const cycle = (dust.phase + visualSimTime * dust.spiralSpeed) % 1;
+          const rNorm = 1 - cycle; // spirals inward from pullRadius -> coreRadius
+          const distPx = corePx * 1.08 + rNorm * rNorm * radialSpan;
+          // Angular velocity accelerates smoothly as particle spirals closer to the core
+          const angle =
+            dust.baseAngle + visualSimTime * dust.orbitSpeed + cycle * cycle * 2.4;
+          const fade = Math.sin(cycle * Math.PI);
+          dust.sprite.visible = true;
+          dust.sprite.position.set(Math.cos(angle) * distPx, Math.sin(angle) * distPx);
+          dust.sprite.scale.set(dust.baseScale * (0.45 + 0.65 * rNorm));
+          dust.sprite.tint = dust.colorSlot === 0 ? d0 : dust.colorSlot === 1 ? d1 : d2;
+          dust.sprite.alpha = fade * 0.82 * intensity;
+        }
+      } else {
+        this.bhSciFiContainer.visible = false;
+        this.bhBlueprintContainer.visible = true;
+
+        const bpColor = isEventHorizon ? THEME.crimson : THEME.violet;
+        const bpCoreColor = isEventHorizon ? THEME.lava : THEME.cyan;
+
+        this.bhBpPullRingG.scale.set(pullPx / BH_UNIT_RADIUS);
+        this.bhBpPullRingG.rotation = visualSimTime * 0.18;
+        this.bhBpPullRingG.tint = bpColor;
+        this.bhBpPullRingG.alpha = 0.72 * intensity;
+
+        this.bhBpCoreFillG.scale.set(corePx / BH_UNIT_RADIUS);
+        this.bhBpCoreFillG.alpha = intensity;
+
+        this.bhBpCoreStrokeG.scale.set(corePx / BH_UNIT_RADIUS);
+        this.bhBpCoreStrokeG.tint = bpCoreColor;
+        this.bhBpCoreStrokeG.alpha = 0.95 * intensity;
+      }
+    }
 
     // 1. Sudden Death Gate closing crusher walls
     const gg = this.gateG.clear();
@@ -519,6 +778,10 @@ export class HazardLayer {
     if (this.underGlowTex) {
       this.underGlowTex.destroy(true);
       this.underGlowTex = null;
+    }
+    if (this.bhHaloTex) {
+      this.bhHaloTex.destroy(true);
+      this.bhHaloTex = null;
     }
     if (this.particleTex) {
       this.particleTex.destroy(true);

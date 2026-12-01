@@ -15,6 +15,8 @@ const COLLISION_VOICE_DURATION_SEC = 0.055;
 const PITCH_BAND_COOLDOWN_SEC = 0.025;
 const MIN_COLLISION_IMPULSE = 1.6;
 const ELIM_COOLDOWN_SEC = 0.04;
+const BLACK_HOLE_SLINGSHOT_COOLDOWN_SEC = 0.045;
+const BLACK_HOLE_ELIM_COOLDOWN_SEC = 0.06;
 
 /**
  * Records exact output-video-timeline audio cues during offline WebCodecs export.
@@ -27,6 +29,8 @@ export class AudioCueRecorder {
   private readonly bandLastTimeSec = new Float64Array(8);
   private readonly activeVoiceEnds: number[] = [];
   private lastElimTimeSec = -1;
+  private lastBlackHoleSlingshotTimeSec = -1;
+  private lastBlackHoleElimTimeSec = -1;
   private lastRumbleSampleSec = -1;
 
   constructor() {
@@ -39,6 +43,8 @@ export class AudioCueRecorder {
     this.bandLastTimeSec.fill(-1);
     this.activeVoiceEnds.length = 0;
     this.lastElimTimeSec = -1;
+    this.lastBlackHoleSlingshotTimeSec = -1;
+    this.lastBlackHoleElimTimeSec = -1;
     this.lastRumbleSampleSec = -1;
   }
 
@@ -77,6 +83,21 @@ export class AudioCueRecorder {
   }
 
   recordElimination(outputTimeSec: number, reason: string): boolean {
+    if (reason === 'blackHole') {
+      if (
+        this.lastBlackHoleElimTimeSec >= 0 &&
+        outputTimeSec - this.lastBlackHoleElimTimeSec < BLACK_HOLE_ELIM_COOLDOWN_SEC
+      ) {
+        return false;
+      }
+      this.lastBlackHoleElimTimeSec = outputTimeSec;
+      this.recordedCues.push({
+        timeSec: outputTimeSec,
+        cue: { type: 'blackHoleElimination' },
+      });
+      return true;
+    }
+
     if (this.lastElimTimeSec >= 0 && outputTimeSec - this.lastElimTimeSec < ELIM_COOLDOWN_SEC) {
       return false;
     }
@@ -84,6 +105,21 @@ export class AudioCueRecorder {
     this.recordedCues.push({
       timeSec: outputTimeSec,
       cue: { type: 'eliminated', reason },
+    });
+    return true;
+  }
+
+  recordBlackHoleSlingshot(outputTimeSec: number): boolean {
+    if (
+      this.lastBlackHoleSlingshotTimeSec >= 0 &&
+      outputTimeSec - this.lastBlackHoleSlingshotTimeSec < BLACK_HOLE_SLINGSHOT_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    this.lastBlackHoleSlingshotTimeSec = outputTimeSec;
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: 'blackHoleSlingshot' },
     });
     return true;
   }

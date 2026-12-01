@@ -13,6 +13,7 @@ export interface SimEventMap {
   eliminated: { entityId: number; name: string; colorHex: number; reason: string; x: number; y: number; tick: number };
   infected: { sourceId: number; targetId: number; x: number; y: number };
   sizeChanged: { entityId: number; newRadius: number };
+  blackHoleSlingshot: { entityId: number; x: number; y: number; speed: number; colorHex: number };
   stageChanged: { stage: number; label: string; triggerSlowMo: boolean };
   winnerFound: { entityId: number; name: string; colorHex: number; simTime: number; seed: number };
 }

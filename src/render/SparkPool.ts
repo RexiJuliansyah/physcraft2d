@@ -145,6 +145,48 @@ export class SparkPool {
     }
   }
 
+  /** Spawns 4–6 electric cyan/violet sparks when the Black Hole slingshots an orb. */
+  spawnSlingshotBurst(worldX: number, worldY: number, speed: number, tickSalt: number): void {
+    if (!this.enabled || this.pool.length === 0) return;
+
+    const px = worldX * PPM;
+    const py = worldY * PPM;
+    const burstCount = speed >= 18 ? 6 : 4;
+    const baseHash = hashUint32(
+      Math.imul(tickSalt + 17, 2654435761) ^
+        Math.imul(Math.round(px), 374761393) ^
+        Math.imul(Math.round(py), 668265263),
+    );
+
+    for (let i = 0; i < burstCount; i++) {
+      const slot = this.pool[this.nextSlot] as SparkSlot;
+      this.nextSlot = (this.nextSlot + 1) % SPARK_POOL_SIZE;
+
+      const h1 = hashUint32(baseHash + i * 7919) / 4294967296;
+      const h2 = hashUint32(baseHash + i * 15485863 + 17) / 4294967296;
+      const h3 = hashUint32(baseHash + i * 32452843 + 31) / 4294967296;
+
+      const angle = h1 * Math.PI * 2;
+      const spd = 190 + h2 * 260;
+
+      slot.active = true;
+      slot.x = px;
+      slot.y = py;
+      slot.vx = Math.cos(angle) * spd;
+      slot.vy = Math.sin(angle) * spd;
+      slot.age = 0;
+      slot.life = 0.18 + h3 * 0.18;
+      slot.baseScale = 0.6 + h2 * 0.7;
+
+      slot.sprite.tint = i === 0 ? 0xffffff : i % 2 === 0 ? THEME.cyan : THEME.violet;
+      slot.sprite.position.set(slot.x, slot.y);
+      slot.sprite.rotation = Math.atan2(slot.vy, slot.vx);
+      slot.sprite.scale.set(slot.baseScale, slot.baseScale * 0.85);
+      slot.sprite.alpha = 1;
+      slot.sprite.visible = true;
+    }
+  }
+
   sync(dtRenderSec = FIXED_DT): void {
     if (!this.enabled) return;
     const dt = Math.min(0.05, Math.max(0.004, dtRenderSec));

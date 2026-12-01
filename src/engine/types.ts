@@ -16,7 +16,33 @@ export type SpeedMultiplier = 1 | 2 | 4 | 8 | 'MAX';
 export type ExportProfileId = '1080p-16:9' | '4k-16:9' | 'shorts-9:16';
 export type AspectRatio = '16:9' | '9:16';
 export type ObstaclePresetId = 'abyssal-plunge' | 'spinner-gauntlet' | 'pinball-drop';
-export type RuleId = 'rising-lava' | 'infection' | 'size-growth' | 'sudden-death-gate';
+export type RuleId =
+  | 'rising-lava'
+  | 'infection'
+  | 'size-growth'
+  | 'sudden-death-gate'
+  | 'blackHole';
+export type BlackHoleMode = 'slingshot' | 'eventHorizon';
+
+export interface BlackHoleRuleParams {
+  onsetTime: number; // 0–120 s
+  pullRadius: number; // 120–480 world px
+  pullStrength: number; // 0.5–4.0
+  coreRadius: number; // 18–56 world px
+  mode: BlackHoleMode;
+  drift: boolean;
+}
+
+/** World-space Black Hole Gravity Well state (meters, matching EntityRecord & Arena.bounds). */
+export interface BlackHoleViewState {
+  readonly active: boolean;
+  readonly x: number; // meters
+  readonly y: number; // meters
+  readonly pullRadius: number; // meters
+  readonly coreRadius: number; // meters
+  readonly mode: BlackHoleMode;
+  readonly intensity: number; // 0..1 smooth ramp over 1.5s from onsetTime
+}
 export type WatermarkPosition = 'top-left' | 'bottom-left' | 'bottom-center';
 export type VisualThemeId = 'industrial25d' | 'blueprintFlat';
 export type BgImageMode = 'cover' | 'tile';
@@ -186,6 +212,7 @@ export interface HazardRenderState {
   readonly lavaStage: number;
   readonly bannerText: string | null;
   readonly suddenDeathGate: SuddenDeathGateRenderState | null;
+  readonly blackHole: BlackHoleViewState | null;
 }
 
 export type RunState = 'running' | 'paused' | 'winner' | 'exporting';
@@ -239,6 +266,7 @@ export interface RuleHazardInfo {
   readonly lavaY?: number;
   readonly bannerText?: string;
   readonly suddenDeathGate?: SuddenDeathGateRenderState;
+  readonly blackHole?: BlackHoleViewState | null;
 }
 
 export interface RulePlugin {
@@ -322,6 +350,7 @@ export interface SimulationView {
   readonly aliveCount: number;
   readonly infectedCount: number;
   readonly hazards: HazardRenderState;
+  readonly blackHole: BlackHoleViewState | null;
   readonly winner: WinnerRecord | null;
   readonly timelineEvents: readonly TimelineEvent[];
   /** Alive entity ids ordered by rank (#1 first). */

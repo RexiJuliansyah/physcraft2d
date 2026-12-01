@@ -9,6 +9,7 @@ import { FIXED_DT, MAX_FAST_FORWARD_TICKS, PIXELS_PER_METER, sanitizeConfig } fr
 import type {
   Arena,
   ArenaFactory,
+  BlackHoleViewState,
   EntityRecord,
   HazardRenderState,
   RapierWorld,
@@ -46,6 +47,7 @@ const EMPTY_HAZARDS: HazardRenderState = {
   lavaStage: 0,
   bannerText: null,
   suddenDeathGate: null,
+  blackHole: null,
 };
 
 /**
@@ -121,6 +123,9 @@ export class SimulationEngine implements SimulationView {
   }
   get hazards(): HazardRenderState {
     return this.rules ? this.rules.getHazardState() : EMPTY_HAZARDS;
+  }
+  get blackHole(): BlackHoleViewState | null {
+    return this.hazards.blackHole;
   }
   get winner(): WinnerRecord | null {
     return this.winnerRecord;

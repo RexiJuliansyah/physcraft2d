@@ -6,6 +6,8 @@ import type {
   AudioConfig,
   BgImageConfig,
   BgImageMode,
+  BlackHoleMode,
+  BlackHoleRuleParams,
   BrandingConfig,
   CameraConfig,
   CameraKeyframe,
@@ -54,7 +56,96 @@ export interface RuleMetadata {
   readonly id: RuleId;
   readonly label: string;
   readonly accentHex: string;
+  readonly defaultEnabled?: boolean;
   readonly params: readonly RuleParamDef[];
+}
+
+export const BLACK_HOLE_LIMITS = {
+  onsetTime: { min: 0, max: 120, step: 1 },
+  pullRadius: { min: 120, max: 480, step: 10 },
+  pullStrength: { min: 0.5, max: 4.0, step: 0.1 },
+  coreRadius: { min: 18, max: 56, step: 2 },
+} as const;
+
+export const DEFAULT_BLACK_HOLE_PARAMS: Readonly<BlackHoleRuleParams> = {
+  onsetTime: 15,
+  pullRadius: 260,
+  pullStrength: 1.8,
+  coreRadius: 28,
+  mode: 'slingshot',
+  drift: true,
+};
+
+export function decodeBlackHoleMode(raw: number | undefined): BlackHoleMode {
+  return raw !== undefined && raw >= 0.5 ? 'eventHorizon' : 'slingshot';
+}
+
+export function encodeBlackHoleMode(mode: BlackHoleMode): number {
+  return mode === 'eventHorizon' ? 1 : 0;
+}
+
+export function decodeBlackHoleParams(params: Record<string, number>): BlackHoleRuleParams {
+  const L = BLACK_HOLE_LIMITS;
+  const onsetRaw = params['onsetTime'];
+  const pullRadiusRaw = params['pullRadius'];
+  const pullStrengthRaw = params['pullStrength'];
+  const coreRadiusRaw = params['coreRadius'];
+  const modeRaw = params['mode'];
+  const driftRaw = params['drift'];
+
+  return {
+    onsetTime: clamp(
+      typeof onsetRaw === 'number' && Number.isFinite(onsetRaw)
+        ? onsetRaw
+        : DEFAULT_BLACK_HOLE_PARAMS.onsetTime,
+      L.onsetTime.min,
+      L.onsetTime.max,
+    ),
+    pullRadius: clamp(
+      typeof pullRadiusRaw === 'number' && Number.isFinite(pullRadiusRaw)
+        ? pullRadiusRaw
+        : DEFAULT_BLACK_HOLE_PARAMS.pullRadius,
+      L.pullRadius.min,
+      L.pullRadius.max,
+    ),
+    pullStrength: clamp(
+      typeof pullStrengthRaw === 'number' && Number.isFinite(pullStrengthRaw)
+        ? pullStrengthRaw
+        : DEFAULT_BLACK_HOLE_PARAMS.pullStrength,
+      L.pullStrength.min,
+      L.pullStrength.max,
+    ),
+    coreRadius: clamp(
+      typeof coreRadiusRaw === 'number' && Number.isFinite(coreRadiusRaw)
+        ? coreRadiusRaw
+        : DEFAULT_BLACK_HOLE_PARAMS.coreRadius,
+      L.coreRadius.min,
+      L.coreRadius.max,
+    ),
+    mode: decodeBlackHoleMode(
+      typeof modeRaw === 'number' && Number.isFinite(modeRaw)
+        ? modeRaw
+        : encodeBlackHoleMode(DEFAULT_BLACK_HOLE_PARAMS.mode),
+    ),
+    drift:
+      typeof driftRaw === 'number' && Number.isFinite(driftRaw)
+        ? driftRaw >= 0.5
+        : DEFAULT_BLACK_HOLE_PARAMS.drift,
+  };
+}
+
+export function encodeBlackHoleParams(
+  patch: Partial<BlackHoleRuleParams>,
+): Record<string, number> {
+  const merged: BlackHoleRuleParams = { ...DEFAULT_BLACK_HOLE_PARAMS, ...patch };
+  return {
+    onsetTime: clamp(merged.onsetTime, BLACK_HOLE_LIMITS.onsetTime.min, BLACK_HOLE_LIMITS.onsetTime.max),
+    pullRadius: clamp(merged.pullRadius, BLACK_HOLE_LIMITS.pullRadius.min, BLACK_HOLE_LIMITS.pullRadius.max),
+    pullStrength: clamp(merged.pullStrength, BLACK_HOLE_LIMITS.pullStrength.min, BLACK_HOLE_LIMITS.pullStrength.max),
+    coreRadius: clamp(merged.coreRadius, BLACK_HOLE_LIMITS.coreRadius.min, BLACK_HOLE_LIMITS.coreRadius.max),
+    mode: encodeBlackHoleMode(merged.mode),
+    drift: merged.drift ? 1 : 0,
+  };
 }
 
 export const RULE_CATALOG: readonly RuleMetadata[] = [
@@ -104,15 +195,29 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'closeDuration', label: 'Close Duration', min: 5, max: 30, step: 1, defaultValue: 15, unit: 's' },
     ],
   },
+  {
+    id: 'blackHole',
+    label: 'Black Hole Gravity Well',
+    accentHex: '#A855F7',
+    defaultEnabled: false,
+    params: [
+      { key: 'onsetTime', label: 'Onset Time', min: 0, max: 120, step: 1, defaultValue: 15, unit: 's' },
+      { key: 'pullRadius', label: 'Pull Radius', min: 120, max: 480, step: 10, defaultValue: 260, unit: 'px' },
+      { key: 'pullStrength', label: 'Pull Strength', min: 0.5, max: 4.0, step: 0.1, defaultValue: 1.8, unit: 'x' },
+      { key: 'coreRadius', label: 'Core Radius', min: 18, max: 56, step: 2, defaultValue: 28, unit: 'px' },
+      { key: 'mode', label: 'Mode', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
+      { key: 'drift', label: 'Drift', min: 0, max: 1, step: 1, defaultValue: 1, unit: '' },
+    ],
+  },
 ];
 
-export function createDefaultRuleEntry(id: RuleId): RuleConfigEntry {
+export function createDefaultRuleEntry(id: RuleId, forceEnabled?: boolean): RuleConfigEntry {
   const meta = RULE_CATALOG.find((r) => r.id === id);
   const params: Record<string, number> = {};
   if (meta) {
     for (const p of meta.params) params[p.key] = p.defaultValue;
   }
-  return { id, enabled: true, params };
+  return { id, enabled: forceEnabled ?? meta?.defaultEnabled ?? true, params };
 }
 
 export function createDefaultRuleStack(): RuleStackConfig {
@@ -216,7 +321,11 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
     for (const p of meta.params) {
       const raw = entry.params[p.key];
       const val = typeof raw === 'number' && Number.isFinite(raw) ? raw : p.defaultValue;
-      params[p.key] = clamp(val, p.min, p.max);
+      const clamped = clamp(val, p.min, p.max);
+      params[p.key] =
+        entry.id === 'blackHole' && (p.key === 'mode' || p.key === 'drift')
+          ? Math.round(clamped)
+          : clamped;
     }
   }
   return { id: entry.id, enabled: entry.enabled, params };

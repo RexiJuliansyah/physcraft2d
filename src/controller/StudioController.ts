@@ -211,6 +211,10 @@ class StudioControllerImpl {
       if (curr.simConfig.rules !== prev.simConfig.rules) {
         this.engine.syncRules(curr.simConfig.rules);
         livePhysicsChanged = true;
+        // Guardrail #5: immediately reflect live rule toggle-off/param changes on canvas even when paused
+        if (this.runState !== 'running') {
+          this.renderActiveView();
+        }
       }
       if (livePhysicsChanged && this.huntAbort === null) {
         this.scheduleDebouncedPrebake();
@@ -1183,6 +1187,13 @@ class StudioControllerImpl {
           renderer.triggerShake(shakeTrauma, 'collision');
         }
         audio.playCollision(ev.impulse, ev.radius ?? 0.3);
+      }),
+      engine.events.on('blackHoleSlingshot', (ev) => {
+        if (this.suppressRealtimeFx || this.exportAbort !== null) return;
+        const speed = useStudioStore.getState().speed;
+        if (speed === 'MAX') return;
+        renderer.notifyBlackHoleSlingshot(ev.x, ev.y, ev.speed, engine.tick);
+        audio.playBlackHoleSlingshot();
       }),
       engine.events.on('eliminated', (ev) => {
         if (this.exportAbort !== null) return;

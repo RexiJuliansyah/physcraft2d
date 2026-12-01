@@ -5,6 +5,7 @@ import {
   PIXELS_PER_METER,
   createDefaultRuleEntry,
   createDefaultRuleStack,
+  encodeBlackHoleMode,
 } from '../src/engine/constants';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
 import { RuleRegistry } from '../src/rules/RulePlugin';
@@ -134,7 +135,7 @@ describe('Modular Rule Stack (AC-2)', () => {
     engine.dispose();
   });
 
-  it('stacks all 4 rules together without Rapier mutation panics and resolves cleanly', async () => {
+  it('stacks all 5 rules together without Rapier mutation panics and resolves cleanly', async () => {
     const cfg: SimConfig = {
       ...DEFAULT_SIM_CONFIG,
       count: 100,
@@ -144,11 +145,265 @@ describe('Modular Rule Stack (AC-2)', () => {
         createDefaultRuleEntry('infection'),
         createDefaultRuleEntry('size-growth'),
         { ...createDefaultRuleEntry('sudden-death-gate'), params: { triggerTime: 30, closeDuration: 10 } },
+        {
+          ...createDefaultRuleEntry('blackHole', true),
+          params: {
+            onsetTime: 5,
+            pullRadius: 280,
+            pullStrength: 2.2,
+            coreRadius: 32,
+            mode: encodeBlackHoleMode('slingshot'),
+            drift: 1,
+          },
+        },
       ],
     };
     const engine = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
     engine.fastForwardTo(140);
     expect(engine.winner).not.toBeNull();
+    engine.dispose();
+  });
+
+  it('BlackHoleRule slingshot mode ramps smoothly, emits banner once, enforces 36-tick cooldown, guards d=0 NaN, and toggles off cleanly', async () => {
+    // Compact closed box arena so orbs pass directly across the center singularity
+    const boxArena = ({ world, rapier }: Parameters<typeof buildProceduralTrack>[0]) => {
+      const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, 13), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, -1), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(-1, 6), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(25, 6), fixed);
+      return {
+        presetId: 'abyssal-plunge' as const,
+        label: 'BlackHole Box',
+        bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
+        spawn: { minX: 8, minY: 3, maxX: 16, maxY: 9 },
+        gateZoneY: 6,
+        statics: [],
+        kinematics: [],
+        preStep() {},
+      };
+    };
+
+    const cfg = makeConfig(
+      ['blackHole'],
+      { count: 20, gravity: 0, appendages: { legged: false, miniWheel: false, wings: false } },
+      {
+        blackHole: {
+          onsetTime: 1,
+          pullRadius: 480,
+          pullStrength: 3.5,
+          coreRadius: 44,
+          mode: encodeBlackHoleMode('slingshot'),
+          drift: 0,
+        },
+      },
+    );
+
+    const engine = await SimulationEngine.create(boxArena, cfg, new RuleRegistry());
+    const banners: string[] = [];
+    const slingshots = new Map<number, number[]>();
+    engine.events.on('stageChanged', (ev) => banners.push(ev.label));
+    engine.events.on('blackHoleSlingshot', (ev) => {
+      const list = slingshots.get(ev.entityId) ?? [];
+      list.push(engine.tick);
+      slingshots.set(ev.entityId, list);
+    });
+
+    // Before onsetTime (0.5s): inactive & null
+    engine.fastForwardTo(0.5);
+    expect(engine.blackHole).toBeNull();
+    expect(engine.hazards.blackHole).toBeNull();
+
+    // Halfway through 1.5s ramp (1.75s): intensity ~0.5
+    engine.fastForwardTo(1.75);
+    expect(engine.blackHole?.active).toBe(true);
+    expect(engine.blackHole?.intensity ?? 0).toBeGreaterThan(0.4);
+    expect(engine.blackHole?.intensity ?? 1).toBeLessThan(0.6);
+    expect(banners.filter((b) => b === 'BLACK HOLE SINGULARITY ACTIVE')).toHaveLength(1);
+
+    // Run to 8s: orbs get pulled in and slingshotted cleanly with zero NaN & zero eliminations
+    engine.fastForwardTo(8);
+    expect(engine.blackHole?.intensity).toBe(1);
+    expect(engine.aliveCount).toBe(20);
+    expect(slingshots.size).toBeGreaterThan(0);
+
+    // Verify 36-tick per-entity cooldown and zero NaN / wall tunneling
+    for (const ticks of slingshots.values()) {
+      for (let i = 1; i < ticks.length; i++) {
+        expect((ticks[i] as number) - (ticks[i - 1] as number)).toBeGreaterThanOrEqual(36);
+      }
+    }
+    for (const e of engine.entities) {
+      expect(Number.isFinite(e.x)).toBe(true);
+      expect(Number.isFinite(e.y)).toBe(true);
+      expect(Number.isFinite(e.vx)).toBe(true);
+      expect(Number.isFinite(e.vy)).toBe(true);
+      expect(e.speed).toBeLessThanOrEqual(33);
+      expect(e.x).toBeGreaterThanOrEqual(-0.5);
+      expect(e.x).toBeLessThanOrEqual(24.5);
+      expect(e.y).toBeGreaterThanOrEqual(-0.5);
+      expect(e.y).toBeLessThanOrEqual(12.5);
+    }
+
+    // Guardrail #5: live toggle-off immediately clears hazards.blackHole
+    engine.syncRules(cfg.rules.map((r) => (r.id === 'blackHole' ? { ...r, enabled: false } : r)));
+    expect(engine.hazards.blackHole).toBeNull();
+    expect(engine.blackHole).toBeNull();
+
+    engine.dispose();
+  });
+
+  it('BlackHoleRule guards exact zero-distance (d = 0) entity without NaN and launches cleanly outward', async () => {
+    // Spawn 10 orbs right around arena center (12, 6) where drift=false BlackHole sits
+    const centerArena = ({ world, rapier }: Parameters<typeof buildProceduralTrack>[0]) => {
+      const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, 13), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, -1), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(-1, 6), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(25, 6), fixed);
+      return {
+        presetId: 'abyssal-plunge' as const,
+        label: 'ZeroDist Box',
+        bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
+        spawn: { minX: 9.5, minY: 3.5, maxX: 14.5, maxY: 8.5 },
+        gateZoneY: 6,
+        statics: [],
+        kinematics: [],
+        preStep() {},
+      };
+    };
+
+    const cfg = makeConfig(
+      ['blackHole'],
+      { count: 10, gravity: 0, appendages: { legged: false, miniWheel: false, wings: false } },
+      {
+        blackHole: {
+          onsetTime: 0,
+          pullRadius: 260,
+          pullStrength: 3.0,
+          coreRadius: 32,
+          mode: encodeBlackHoleMode('slingshot'),
+          drift: 0,
+        },
+      },
+    );
+
+    const engine = await SimulationEngine.create(centerArena, cfg, new RuleRegistry());
+    engine.stepFixedBatch(180);
+    for (const orb of engine.entities) {
+      expect(Number.isFinite(orb.x)).toBe(true);
+      expect(Number.isFinite(orb.y)).toBe(true);
+      expect(Number.isFinite(orb.vx)).toBe(true);
+      expect(Number.isFinite(orb.vy)).toBe(true);
+    }
+
+    // Direct exact d === 0 check against BlackHoleRule with entity positioned at exact singularity center
+    const { BlackHoleRule } = await import('../src/rules/BlackHoleRule');
+    const rule = new BlackHoleRule(true, {
+      onsetTime: 0,
+      pullRadius: 260,
+      pullStrength: 2.5,
+      coreRadius: 28,
+      mode: encodeBlackHoleMode('slingshot'),
+      drift: 0,
+    });
+    let appliedVel: { x: number; y: number } | null = null;
+    const mockCtx = {
+      arena: { bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 } },
+      world: {
+        getRigidBody: () => ({
+          linvel: () => ({ x: 0, y: 0 }),
+          setLinvel: (v: { x: number; y: number }) => {
+            appliedVel = v;
+          },
+        }),
+      },
+      entities: {
+        all: [{ id: 7, alive: true, x: 12, y: 6, radius: 0.3, bodyHandle: 1, colorHex: 0x22d3ee }],
+      },
+      simTime: 2.0,
+      tick: 120,
+      dt: 1 / 60,
+      emit: () => {},
+      queueEntityRemoval: () => {},
+      queueRadiusUpdate: () => {},
+    } as unknown as Parameters<typeof rule.onPreStep>[0];
+    rule.onInit(mockCtx);
+    rule.onPreStep(mockCtx);
+    expect(appliedVel).not.toBeNull();
+    const vel = appliedVel as unknown as { x: number; y: number };
+    expect(Number.isFinite(vel.x)).toBe(true);
+    expect(Number.isFinite(vel.y)).toBe(true);
+    expect(Math.hypot(vel.x, vel.y)).toBeGreaterThan(5);
+    expect(Math.hypot(vel.x, vel.y)).toBeLessThanOrEqual(28.01);
+
+    engine.dispose();
+  });
+
+  it('BlackHoleRule eventHorizon mode eliminates orbs via deferred queue, clamps drift inside wall margin, and crowns winner', async () => {
+    const boxArena = ({ world, rapier }: Parameters<typeof buildProceduralTrack>[0]) => {
+      const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, 13), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, -1), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(-1, 6), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(25, 6), fixed);
+      return {
+        presetId: 'abyssal-plunge' as const,
+        label: 'EventHorizon Box',
+        bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
+        spawn: { minX: 4, minY: 2, maxX: 20, maxY: 10 },
+        gateZoneY: 6,
+        statics: [],
+        kinematics: [],
+        preStep() {},
+      };
+    };
+
+    const coreRadiusPx = 48;
+    const expectedMarginM = coreRadiusPx / PIXELS_PER_METER + 60 / PIXELS_PER_METER;
+    const cfg = makeConfig(
+      ['blackHole'],
+      { count: 16, gravity: 0, appendages: { legged: false, miniWheel: false, wings: false } },
+      {
+        blackHole: {
+          onsetTime: 0,
+          pullRadius: 480,
+          pullStrength: 4.0,
+          coreRadius: coreRadiusPx,
+          mode: encodeBlackHoleMode('eventHorizon'),
+          drift: 1,
+        },
+      },
+    );
+
+    const engine = await SimulationEngine.create(boxArena, cfg, new RuleRegistry());
+    const elimReasons: string[] = [];
+    engine.events.on('eliminated', (ev) => elimReasons.push(ev.reason));
+
+    let minBhX = Infinity;
+    let maxBhX = -Infinity;
+    let minBhY = Infinity;
+    let maxBhY = -Infinity;
+    for (let t = 0; t < 1800 && engine.winner === null; t++) {
+      engine.stepFixed();
+      const bh = engine.blackHole;
+      if (bh?.active) {
+        minBhX = Math.min(minBhX, bh.x);
+        maxBhX = Math.max(maxBhX, bh.x);
+        minBhY = Math.min(minBhY, bh.y);
+        maxBhY = Math.max(maxBhY, bh.y);
+      }
+    }
+
+    expect(elimReasons.length).toBeGreaterThan(0);
+    expect(elimReasons.every((r) => r === 'blackHole')).toBe(true);
+    expect(engine.winner).not.toBeNull();
+    // Guardrail #1: drift stays strictly inside arena walls with coreRadiusM + 60/40 margin
+    expect(minBhX).toBeGreaterThanOrEqual(expectedMarginM - 1e-4);
+    expect(maxBhX).toBeLessThanOrEqual(24 - expectedMarginM + 1e-4);
+    expect(minBhY).toBeGreaterThanOrEqual(expectedMarginM - 1e-4);
+    expect(maxBhY).toBeLessThanOrEqual(12 - expectedMarginM + 1e-4);
+
     engine.dispose();
   });
 });

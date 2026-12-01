@@ -125,6 +125,7 @@ export interface ExportRenderTarget {
     allowShake?: boolean,
   ): void;
   notifyCollisionImpact(worldX: number, worldY: number, impulse: number, tickSalt: number): void;
+  notifyBlackHoleSlingshot?(worldX: number, worldY: number, speed: number, tickSalt: number): void;
   triggerShake(intensity: number, category?: ShakeCategory): void;
   renderFrame(alpha: number, dtRenderSec?: number, advanceCamera?: boolean): void;
 }
@@ -355,6 +356,12 @@ export async function runWebCodecsExport(
       }
       if (hasAudio) {
         cueRecorder.recordCollision(currentOutputTimeSec, ev.impulse, ev.radius ?? 0.3);
+      }
+    }),
+    exportEngine.events.on('blackHoleSlingshot', (ev) => {
+      renderer.notifyBlackHoleSlingshot?.(ev.x, ev.y, ev.speed, exportEngine.tick);
+      if (hasAudio) {
+        cueRecorder.recordBlackHoleSlingshot(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('eliminated', (ev) => {

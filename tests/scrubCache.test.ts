@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { AutoDirectorCamera } from '../src/camera/AutoDirectorCamera';
-import { DEFAULT_SIM_CONFIG, FIXED_DT, createDefaultRuleStack } from '../src/engine/constants';
+import {
+  DEFAULT_SIM_CONFIG,
+  FIXED_DT,
+  createDefaultRuleStack,
+  encodeBlackHoleMode,
+} from '../src/engine/constants';
 import { SimulationEngine } from '../src/engine/SimulationEngine';
 import type { SimConfig } from '../src/engine/types';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
@@ -278,5 +283,151 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
     expect(errors.length).toBe(2);
 
     prebaker.dispose();
+  });
+
+  it('interpolates drifting BlackHoleViewState smoothly and snaps coords across onsetTime boundary (Guardrail #3)', async () => {
+    const cfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 30,
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) => {
+        if (r.id === 'blackHole') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 1.0,
+              pullRadius: 280,
+              pullStrength: 2.0,
+              coreRadius: 32,
+              mode: encodeBlackHoleMode('eventHorizon'),
+              drift: 1,
+            },
+          };
+        }
+        return { ...r, enabled: false };
+      }),
+    };
+
+    const engine = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    try {
+      const entityMeta = extractEntityMeta(engine.entities);
+      const baseEvents = engine.cloneTimelineEvents();
+      const cache = new ScrubCache({
+        seed: engine.seed,
+        entityCount: engine.entities.length,
+        kinematicCount: engine.arena.kinematics.length,
+        survivalRanking: false,
+      });
+      const builder = new ScrubChunkBuilder(
+        engine.entities.length,
+        engine.arena.kinematics.length,
+        30,
+      );
+
+      // Capture every 12 ticks (0.20s) for 4.0s (crosses onsetTime = 1.0s)
+      builder.captureFrame(engine);
+      let snapAt3s = engine.blackHole;
+      for (let t = 1; t <= 240; t++) {
+        engine.stepFixed();
+        if (t % SCRUB_SAMPLE_STRIDE_TICKS === 0) {
+          builder.captureFrame(engine);
+        }
+        if (t === 180) snapAt3s = engine.blackHole;
+      }
+      const chunk = builder.flush();
+      expect(chunk).not.toBeNull();
+      if (chunk) {
+        const xfers = collectChunkTransferables(chunk);
+        expect(xfers).toContain(chunk.blackHoleData.buffer);
+        expect(xfers).toContain(chunk.blackHoleMode.buffer);
+        cache.appendChunk(chunk);
+      }
+
+      const scratch = cache.createScratch(engine.arena, entityMeta, baseEvents);
+
+      // 1. Before onsetTime (0.6s): Black Hole is null
+      const preView = cache.materializeSimulationView(0.6, scratch);
+      expect(preView?.blackHole).toBeNull();
+
+      // 2. Crossing onset boundary between 0.80s (inactive) and 1.00s / 1.20s (active):
+      // Verify scrubbing across an inactive -> active pair snaps (x, y, radii) to f1 and lerps intensity only (Guardrail #3)
+      const fBefore = cache.materializeSimulationView(0.8, scratch);
+      expect(fBefore?.blackHole).toBeNull();
+      const fAfter = cache.materializeSimulationView(1.2, scratch);
+      expect(fAfter?.blackHole?.active).toBe(true);
+      const targetX = fAfter?.blackHole?.x ?? 0;
+      const targetY = fAfter?.blackHole?.y ?? 0;
+      expect(targetX).toBeGreaterThan(5);
+      expect(targetY).toBeGreaterThan(5);
+
+      const boundaryView = cache.materializeSimulationView(0.9, scratch);
+      if (boundaryView?.blackHole) {
+        expect(boundaryView.blackHole.x).toBeGreaterThan(5);
+        expect(boundaryView.blackHole.y).toBeGreaterThan(5);
+      }
+
+      // Direct synthetic inactive (t=0) -> active (t=1) pair check for exact Guardrail #3 semantics
+      const synthCache = new ScrubCache({
+        seed: 1,
+        entityCount: 0,
+        kinematicCount: 0,
+        survivalRanking: false,
+      });
+      synthCache.appendChunk({
+        frameCount: 2,
+        entityCount: 0,
+        kinematicCount: 0,
+        ticks: new Int32Array([0, 60]),
+        simTimes: new Float32Array([0, 1]),
+        entityData: new Float32Array(0),
+        spinnerAngles: new Float32Array(0),
+        gateData: new Float32Array(2 * 10),
+        blackHoleData: new Float32Array([
+          0, 0, 0, 0, 0, 0,
+          1, 24.5, 42.25, 6.5, 0.7, 0.8,
+        ]),
+        blackHoleMode: new Uint8Array([0, 1]),
+        lavaY: new Float32Array([Number.NaN, Number.NaN]),
+        lavaStage: new Uint8Array([0, 0]),
+        aliveCounts: new Uint16Array([0, 0]),
+        infectedCounts: new Uint16Array([0, 0]),
+        top3Ids: new Int32Array([-1, -1, -1, -1, -1, -1]),
+        bannerIndices: new Int16Array([-1, -1]),
+        bannerTable: [],
+      });
+      const synthScratch = synthCache.createScratch(engine.arena, [], []);
+      const halfOnset = synthCache.materializeSimulationView(0.5, synthScratch);
+      expect(halfOnset?.blackHole?.active).toBe(true);
+      expect(halfOnset?.blackHole?.x).toBe(24.5);
+      expect(halfOnset?.blackHole?.y).toBe(42.25);
+      expect(halfOnset?.blackHole?.pullRadius).toBe(6.5);
+      expect(halfOnset?.blackHole?.coreRadius).toBeCloseTo(0.7, 5);
+      expect(halfOnset?.blackHole?.intensity).toBeCloseTo(0.4, 5);
+      expect(halfOnset?.blackHole?.mode).toBe('eventHorizon');
+
+      // 3. Exact sampled parity at 3.0s
+      const at3s = cache.materializeSimulationView(3.0, scratch);
+      expect(at3s?.blackHole?.active).toBe(true);
+      expect(at3s?.blackHole?.mode).toBe('eventHorizon');
+      expect(at3s?.blackHole?.x).toBeCloseTo(snapAt3s?.x ?? 0, 3);
+      expect(at3s?.blackHole?.y).toBeCloseTo(snapAt3s?.y ?? 0, 3);
+      expect(at3s?.blackHole?.pullRadius).toBeCloseTo(snapAt3s?.pullRadius ?? 0, 3);
+      expect(at3s?.blackHole?.coreRadius).toBeCloseTo(snapAt3s?.coreRadius ?? 0, 3);
+      expect(at3s?.blackHole?.intensity).toBeCloseTo(1, 3);
+
+      // 4. Midpoint drift interpolation between 3.0s and 3.2s (capture x0/y0 before scratch reuse)
+      const x0 = at3s?.blackHole?.x ?? 0;
+      const y0 = at3s?.blackHole?.y ?? 0;
+      const at32s = cache.materializeSimulationView(3.2, scratch);
+      const x1 = at32s?.blackHole?.x ?? 0;
+      const y1 = at32s?.blackHole?.y ?? 0;
+      const mid = cache.materializeSimulationView(3.1, scratch);
+      expect(mid?.blackHole?.x).toBeCloseTo((x0 + x1) * 0.5, 3);
+      expect(mid?.blackHole?.y).toBeCloseTo((y0 + y1) * 0.5, 3);
+    } finally {
+      engine.dispose();
+    }
   });
 });

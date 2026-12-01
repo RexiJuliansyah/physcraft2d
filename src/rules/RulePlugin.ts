@@ -2,7 +2,10 @@ import { RisingLavaRule } from './RisingLavaRule';
 import { InfectionRule } from './InfectionRule';
 import { SizeGrowthRule } from './SizeGrowthRule';
 import { SuddenDeathGateRule } from './SuddenDeathGateRule';
+import { BlackHoleRule } from './BlackHoleRule';
+import { decodeBlackHoleMode } from '../engine/constants';
 import type {
+  BlackHoleViewState,
   HazardRenderState,
   RuleConfigEntry,
   RuleContext,
@@ -22,6 +25,8 @@ export function createRulePlugin(entry: RuleConfigEntry): RulePlugin {
       return new SizeGrowthRule(entry.enabled, entry.params);
     case 'sudden-death-gate':
       return new SuddenDeathGateRule(entry.enabled, entry.params);
+    case 'blackHole':
+      return new BlackHoleRule(entry.enabled, entry.params);
   }
 }
 
@@ -41,7 +46,11 @@ export class RuleRegistry {
   }
 
   hasEliminationRule(): boolean {
-    return this.isEnabled('rising-lava') || this.isEnabled('sudden-death-gate');
+    if (this.isEnabled('rising-lava') || this.isEnabled('sudden-death-gate')) {
+      return true;
+    }
+    const bh = this.plugins.find((r) => r.id === 'blackHole');
+    return Boolean(bh?.enabled && decodeBlackHoleMode(bh.params['mode']) === 'eventHorizon');
   }
 
   /** Apply live toggle/parameter changes without resetting the physics world. */
@@ -88,6 +97,7 @@ export class RuleRegistry {
     let lavaStage = 0;
     let bannerText: string | null = null;
     let suddenDeathGate: SuddenDeathGateRenderState | null = null;
+    let blackHole: BlackHoleViewState | null = null;
 
     for (const p of this.plugins) {
       const info = p.getHazardLevel?.();
@@ -99,9 +109,11 @@ export class RuleRegistry {
         if (info.bannerText) bannerText = info.bannerText;
       } else if (p.id === 'sudden-death-gate' && info.suddenDeathGate) {
         suddenDeathGate = info.suddenDeathGate;
+      } else if (p.id === 'blackHole') {
+        blackHole = info.blackHole ?? null;
       }
     }
 
-    return { lavaActive, lavaY, lavaStage, bannerText, suddenDeathGate };
+    return { lavaActive, lavaY, lavaStage, bannerText, suddenDeathGate, blackHole };
   }
 }

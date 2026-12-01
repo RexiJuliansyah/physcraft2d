@@ -9,7 +9,13 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { CONFIG_LIMITS, RULE_CATALOG, type RuleMetadata } from '../engine/constants';
+import {
+  CONFIG_LIMITS,
+  RULE_CATALOG,
+  decodeBlackHoleParams,
+  encodeBlackHoleMode,
+  type RuleMetadata,
+} from '../engine/constants';
 import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
 import { useStudioStore } from '../store/studioStore';
 import { SectionCard, SliderControl, ToggleRow } from './controls';
@@ -25,6 +31,11 @@ function formatRuleSummary(entry: RuleConfigEntry): string {
       return `+${(entry.params['growthPerBounce'] ?? 0.5).toFixed(1)}px • max ${Math.round(entry.params['maxRadius'] ?? 32)}px`;
     case 'sudden-death-gate':
       return `@${Math.round(entry.params['triggerTime'] ?? 55)}s • ${Math.round(entry.params['closeDuration'] ?? 15)}s close`;
+    case 'blackHole': {
+      const bh = decodeBlackHoleParams(entry.params);
+      const modeLabel = bh.mode === 'eventHorizon' ? 'Horizon' : 'Slingshot';
+      return `${modeLabel} • @${Math.round(bh.onsetTime)}s • R${Math.round(bh.pullRadius)} • ${bh.pullStrength.toFixed(1)}x${bh.drift ? ' • Drift' : ''}`;
+    }
   }
 }
 
@@ -104,28 +115,118 @@ function RuleRow({
 
       {expanded ? (
         <div className="space-y-2 border-t border-border-subtle px-2.5 py-2">
-          {meta.params.map((p) => {
-            const val = entry.params[p.key] ?? p.defaultValue;
-            const formatted =
-              p.step < 1
-                ? `${val.toFixed(p.step <= 0.05 ? 2 : 1)}${p.unit ? ` ${p.unit}` : ''}`
-                : `${Math.round(val)}${p.unit}`;
-            return (
-              <SliderControl
-                key={p.key}
-                label={p.label}
-                value={val}
-                min={p.min}
-                max={p.max}
-                step={p.step}
-                displayValue={formatted}
-                onChange={(next) => {
-                  onUpdateParam(p.key, next);
-                }}
-                live={!p.structural}
-              />
-            );
-          })}
+          {entry.id === 'blackHole' ? (
+            (() => {
+              const bh = decodeBlackHoleParams(entry.params);
+              const sliderParams = meta.params.filter((p) => p.key !== 'mode' && p.key !== 'drift');
+              return (
+                <>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 text-slate-300">
+                        <span>Mode</span>
+                        <span
+                          className="rounded bg-accent-lime/15 px-1 py-px font-mono text-[9px] font-semibold text-accent-lime uppercase"
+                          title="Updates simulation immediately without reset"
+                        >
+                          Live
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Black Hole Mode"
+                      className="grid grid-cols-2 gap-1 rounded-md border border-border-subtle bg-bg-elevated p-0.5"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={bh.mode === 'slingshot'}
+                        onClick={() => {
+                          onUpdateParam('mode', encodeBlackHoleMode('slingshot'));
+                        }}
+                        className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                          bh.mode === 'slingshot'
+                            ? 'bg-violet-500/25 text-cyan-200 ring-1 ring-violet-400/60'
+                            : 'text-text-secondary hover:text-slate-200'
+                        }`}
+                      >
+                        Slingshot
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={bh.mode === 'eventHorizon'}
+                        onClick={() => {
+                          onUpdateParam('mode', encodeBlackHoleMode('eventHorizon'));
+                        }}
+                        className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                          bh.mode === 'eventHorizon'
+                            ? 'bg-rose-500/25 text-orange-200 ring-1 ring-rose-400/60'
+                            : 'text-text-secondary hover:text-slate-200'
+                        }`}
+                      >
+                        Event Horizon
+                      </button>
+                    </div>
+                  </div>
+
+                  {sliderParams.map((p) => {
+                    const val = entry.params[p.key] ?? p.defaultValue;
+                    const formatted =
+                      p.step < 1
+                        ? `${val.toFixed(p.step <= 0.05 ? 2 : 1)}${p.unit ? ` ${p.unit}` : ''}`
+                        : `${Math.round(val)}${p.unit}`;
+                    return (
+                      <SliderControl
+                        key={p.key}
+                        label={p.label}
+                        value={val}
+                        min={p.min}
+                        max={p.max}
+                        step={p.step}
+                        displayValue={formatted}
+                        onChange={(next) => {
+                          onUpdateParam(p.key, next);
+                        }}
+                        live={!p.structural}
+                      />
+                    );
+                  })}
+
+                  <ToggleRow
+                    label="Drift Patrol"
+                    checked={bh.drift}
+                    onChange={(next) => {
+                      onUpdateParam('drift', next ? 1 : 0);
+                    }}
+                    title="Deterministic sinusoidal patrol inside safe inner arena bounds"
+                  />
+                </>
+              );
+            })()
+          ) : (
+            meta.params.map((p) => {
+              const val = entry.params[p.key] ?? p.defaultValue;
+              const formatted =
+                p.step < 1
+                  ? `${val.toFixed(p.step <= 0.05 ? 2 : 1)}${p.unit ? ` ${p.unit}` : ''}`
+                  : `${Math.round(val)}${p.unit}`;
+              return (
+                <SliderControl
+                  key={p.key}
+                  label={p.label}
+                  value={val}
+                  min={p.min}
+                  max={p.max}
+                  step={p.step}
+                  displayValue={formatted}
+                  onChange={(next) => {
+                    onUpdateParam(p.key, next);
+                  }}
+                  live={!p.structural}
+                />
+              );
+            })
+          )}
         </div>
       ) : null}
     </div>

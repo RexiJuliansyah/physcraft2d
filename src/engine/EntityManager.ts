@@ -240,6 +240,9 @@ export class EntityManager implements EntityLookup {
     const lavaActive = hazards.lavaActive && hazards.lavaY !== null;
     const lavaY = hazards.lavaY ?? Number.POSITIVE_INFINITY;
     const gateActive = hazards.suddenDeathGate?.active ?? false;
+    const bh = hazards.blackHole;
+    const bhPanicActive = Boolean(bh?.active && bh.mode === 'eventHorizon' && bh.intensity > 0.05);
+    const bhPanicRadiusSq = bhPanicActive && bh ? (bh.pullRadius * 0.65) ** 2 : 0;
 
     for (const e of this.records) {
       if (!e.alive) continue;
@@ -257,7 +260,9 @@ export class EntityManager implements EntityLookup {
 
       const nearLava = lavaActive && lavaY - t.y < LAVA_PANIC_DISTANCE_M;
       const nearGate = gateActive && Math.abs(t.y - gateZoneY) < GATE_PANIC_DISTANCE_M;
-      e.isPanicking = nearLava || nearGate;
+      const nearBlackHole =
+        bhPanicActive && bh !== null && (t.x - bh.x) ** 2 + (t.y - bh.y) ** 2 < bhPanicRadiusSq;
+      e.isPanicking = nearLava || nearGate || nearBlackHole;
 
       if (e.speed < 0.18) e.idleTicks += 1;
       else e.idleTicks = 0;

@@ -11,6 +11,8 @@ import {
 const MAX_CONCURRENT_COLLISION_VOICES = 12;
 const PITCH_BAND_COOLDOWN_MS = 25;
 const MIN_COLLISION_IMPULSE = 1.6;
+const BLACK_HOLE_SLINGSHOT_COOLDOWN_MS = 45;
+const BLACK_HOLE_ELIM_COOLDOWN_MS = 60;
 
 /**
  * Live Web Audio API procedural sound engine.
@@ -33,6 +35,8 @@ export class ProceduralAudioEngine {
   private activeCollisionVoices = 0;
   private readonly bandLastPlayedMs = new Float64Array(8);
   private lastElimSoundMs = 0;
+  private lastBlackHoleSlingshotMs = 0;
+  private lastBlackHoleElimMs = 0;
   private disposed = false;
 
   private readonly onVisibilityChange = (): void => {
@@ -129,12 +133,26 @@ export class ProceduralAudioEngine {
       !this.chain ||
       this.ctx.state !== 'running' ||
       document.hidden ||
-      this.config.masterVolume <= 0 ||
-      this.config.collisionPop <= 0
+      this.config.masterVolume <= 0
     ) {
       return;
     }
     const nowMs = performance.now();
+    if (reason === 'blackHole') {
+      if (this.config.collisionPop <= 0 && this.config.lowRumble <= 0) return;
+      if (nowMs - this.lastBlackHoleElimMs < BLACK_HOLE_ELIM_COOLDOWN_MS) return;
+      this.lastBlackHoleElimMs = nowMs;
+      synthesizeCue(
+        this.ctx,
+        this.chain.input,
+        { type: 'blackHoleElimination' },
+        this.config,
+        this.ctx.currentTime,
+      );
+      return;
+    }
+
+    if (this.config.collisionPop <= 0) return;
     if (nowMs - this.lastElimSoundMs < 40) return;
     this.lastElimSoundMs = nowMs;
     synthesizeCue(
@@ -144,6 +162,30 @@ export class ProceduralAudioEngine {
       this.config,
       this.ctx.currentTime,
       this.noiseBuffer ?? undefined,
+    );
+  }
+
+  playBlackHoleSlingshot(): void {
+    if (
+      this.disposed ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0 ||
+      this.config.collisionPop <= 0
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.lastBlackHoleSlingshotMs < BLACK_HOLE_SLINGSHOT_COOLDOWN_MS) return;
+    this.lastBlackHoleSlingshotMs = nowMs;
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: 'blackHoleSlingshot' },
+      this.config,
+      this.ctx.currentTime,
     );
   }
 

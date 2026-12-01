@@ -7,9 +7,10 @@
  *
  * Guardrail: Pure ES2022 only — NO DOM, React, PixiJS, Zustand, Math.random, or Date.now.
  */
-import { FIXED_DT, clamp } from '../engine/constants';
+import { FIXED_DT, clamp, decodeBlackHoleMode, encodeBlackHoleMode } from '../engine/constants';
 import type {
   Arena,
+  BlackHoleViewState,
   EntityRecord,
   HazardRenderState,
   KinematicObstacle,
@@ -31,6 +32,8 @@ export const SCRUB_CHUNK_FRAMES = 50;
 export const SCRUB_ENTITY_STRIDE = 5;
 /** Sudden-Death Gate floats per frame: [active, progress, lX, lY, lW, lH, rX, rY, rW, rH]. */
 export const SCRUB_GATE_STRIDE = 10;
+/** Black Hole floats per frame: [active, x, y, pullRadius, coreRadius, intensity]. */
+export const SCRUB_BLACK_HOLE_STRIDE = 6;
 
 export const SCRUB_FLAG_ALIVE = 1;
 export const SCRUB_FLAG_INFECTED = 2;
@@ -56,6 +59,8 @@ export interface ScrubCacheChunk {
   readonly entityData: Float32Array;
   readonly spinnerAngles: Float32Array;
   readonly gateData: Float32Array;
+  readonly blackHoleData: Float32Array;
+  readonly blackHoleMode: Uint8Array;
   readonly lavaY: Float32Array;
   readonly lavaStage: Uint8Array;
   readonly aliveCounts: Uint16Array;
@@ -91,6 +96,7 @@ interface MutableScrubView extends SimulationView {
   aliveCount: number;
   infectedCount: number;
   hazards: HazardRenderState;
+  blackHole: BlackHoleViewState | null;
   winner: WinnerRecord | null;
 }
 
@@ -122,6 +128,8 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
     chunk.simTimes.buffer as ArrayBuffer,
     chunk.entityData.buffer as ArrayBuffer,
     chunk.gateData.buffer as ArrayBuffer,
+    chunk.blackHoleData.buffer as ArrayBuffer,
+    chunk.blackHoleMode.buffer as ArrayBuffer,
     chunk.lavaY.buffer as ArrayBuffer,
     chunk.lavaStage.buffer as ArrayBuffer,
     chunk.aliveCounts.buffer as ArrayBuffer,
@@ -150,6 +158,8 @@ export class ScrubChunkBuilder {
   private entityData: Float32Array;
   private spinnerAngles: Float32Array;
   private gateData: Float32Array;
+  private blackHoleData: Float32Array;
+  private blackHoleMode: Uint8Array;
   private lavaY: Float32Array;
   private lavaStage: Uint8Array;
   private aliveCounts: Uint16Array;
@@ -169,6 +179,8 @@ export class ScrubChunkBuilder {
     this.entityData = new Float32Array(this.capacity * this.entityCount * SCRUB_ENTITY_STRIDE);
     this.spinnerAngles = new Float32Array(this.capacity * this.kinematicCount);
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
+    this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
+    this.blackHoleMode = new Uint8Array(this.capacity);
     this.lavaY = new Float32Array(this.capacity);
     this.lavaStage = new Uint8Array(this.capacity);
     this.aliveCounts = new Uint16Array(this.capacity);
@@ -237,6 +249,26 @@ export class ScrubChunkBuilder {
       this.gateData[gBase + 1] = 0;
     }
 
+    const bh = h.blackHole;
+    const bhBase = f * SCRUB_BLACK_HOLE_STRIDE;
+    if (bh && bh.active) {
+      this.blackHoleData[bhBase] = 1;
+      this.blackHoleData[bhBase + 1] = bh.x;
+      this.blackHoleData[bhBase + 2] = bh.y;
+      this.blackHoleData[bhBase + 3] = bh.pullRadius;
+      this.blackHoleData[bhBase + 4] = bh.coreRadius;
+      this.blackHoleData[bhBase + 5] = bh.intensity;
+      this.blackHoleMode[f] = encodeBlackHoleMode(bh.mode);
+    } else {
+      this.blackHoleData[bhBase] = 0;
+      this.blackHoleData[bhBase + 1] = 0;
+      this.blackHoleData[bhBase + 2] = 0;
+      this.blackHoleData[bhBase + 3] = 0;
+      this.blackHoleData[bhBase + 4] = 0;
+      this.blackHoleData[bhBase + 5] = 0;
+      this.blackHoleMode[f] = 0;
+    }
+
     this.lavaY[f] = h.lavaActive && h.lavaY !== null ? h.lavaY : Number.NaN;
     this.lavaStage[f] = h.lavaStage;
     this.aliveCounts[f] = view.aliveCount;
@@ -286,6 +318,10 @@ export class ScrubChunkBuilder {
         ? this.spinnerAngles
         : this.spinnerAngles.slice(0, n * this.kinematicCount),
       gateData: exact ? this.gateData : this.gateData.slice(0, n * SCRUB_GATE_STRIDE),
+      blackHoleData: exact
+        ? this.blackHoleData
+        : this.blackHoleData.slice(0, n * SCRUB_BLACK_HOLE_STRIDE),
+      blackHoleMode: exact ? this.blackHoleMode : this.blackHoleMode.slice(0, n),
       lavaY: exact ? this.lavaY : this.lavaY.slice(0, n),
       lavaStage: exact ? this.lavaStage : this.lavaStage.slice(0, n),
       aliveCounts: exact ? this.aliveCounts : this.aliveCounts.slice(0, n),
@@ -302,6 +338,8 @@ export class ScrubChunkBuilder {
     this.entityData = new Float32Array(this.capacity * this.entityCount * SCRUB_ENTITY_STRIDE);
     this.spinnerAngles = new Float32Array(this.capacity * this.kinematicCount);
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
+    this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
+    this.blackHoleMode = new Uint8Array(this.capacity);
     this.lavaY = new Float32Array(this.capacity);
     this.lavaStage = new Uint8Array(this.capacity);
     this.aliveCounts = new Uint16Array(this.capacity);
@@ -391,6 +429,8 @@ export class ScrubCache {
       chunk.entityData.byteLength +
       chunk.spinnerAngles.byteLength +
       chunk.gateData.byteLength +
+      chunk.blackHoleData.byteLength +
+      chunk.blackHoleMode.byteLength +
       chunk.lavaY.byteLength +
       chunk.lavaStage.byteLength +
       chunk.aliveCounts.byteLength +
@@ -486,7 +526,9 @@ export class ScrubCache {
         lavaStage: 0,
         bannerText: null,
         suddenDeathGate: null,
+        blackHole: null,
       },
+      blackHole: null,
       winner: null,
       timelineEvents,
       getRanking: () => ranking,
@@ -692,6 +734,69 @@ export class ScrubCache {
       };
     }
 
+    // Black Hole Gravity Well state (Guardrail #3: snap coords across onset boundary, lerp intensity only)
+    const bh0Base = c0.localIdx * SCRUB_BLACK_HOLE_STRIDE;
+    const bh1Base = c1.localIdx * SCRUB_BLACK_HOLE_STRIDE;
+    const bhd0 = c0.chunk.blackHoleData;
+    const bhd1 = c1.chunk.blackHoleData;
+    const bh0Active = (bhd0[bh0Base] ?? 0) > 0.5;
+    const bh1Active = (bhd1[bh1Base] ?? 0) > 0.5;
+    let blackHole: BlackHoleViewState | null = null;
+    if (bh0Active && bh1Active) {
+      if (idx0 === idx1) {
+        blackHole = {
+          active: true,
+          x: bhd0[bh0Base + 1] ?? 0,
+          y: bhd0[bh0Base + 2] ?? 0,
+          pullRadius: bhd0[bh0Base + 3] ?? 0,
+          coreRadius: bhd0[bh0Base + 4] ?? 0,
+          intensity: bhd0[bh0Base + 5] ?? 0,
+          mode: decodeBlackHoleMode(c0.chunk.blackHoleMode[c0.localIdx]),
+        };
+      } else {
+        const lerpBh = (k: number): number => {
+          const a = bhd0[bh0Base + k] ?? 0;
+          const b = bhd1[bh1Base + k] ?? a;
+          return a + (b - a) * u;
+        };
+        blackHole = {
+          active: true,
+          x: lerpBh(1),
+          y: lerpBh(2),
+          pullRadius: lerpBh(3),
+          coreRadius: lerpBh(4),
+          intensity: clamp(lerpBh(5), 0, 1),
+          mode: decodeBlackHoleMode(discrete.chunk.blackHoleMode[discrete.localIdx]),
+        };
+      }
+    } else if (!bh0Active && bh1Active && idx0 !== idx1) {
+      const intensity = clamp((bhd1[bh1Base + 5] ?? 0) * u, 0, 1);
+      if (intensity > 1e-4) {
+        blackHole = {
+          active: true,
+          x: bhd1[bh1Base + 1] ?? 0,
+          y: bhd1[bh1Base + 2] ?? 0,
+          pullRadius: bhd1[bh1Base + 3] ?? 0,
+          coreRadius: bhd1[bh1Base + 4] ?? 0,
+          intensity,
+          mode: decodeBlackHoleMode(c1.chunk.blackHoleMode[c1.localIdx]),
+        };
+      }
+    } else if (bh0Active && !bh1Active && idx0 !== idx1) {
+      const intensity = clamp((bhd0[bh0Base + 5] ?? 0) * (1 - u), 0, 1);
+      if (intensity > 1e-4) {
+        blackHole = {
+          active: true,
+          x: bhd0[bh0Base + 1] ?? 0,
+          y: bhd0[bh0Base + 2] ?? 0,
+          pullRadius: bhd0[bh0Base + 3] ?? 0,
+          coreRadius: bhd0[bh0Base + 4] ?? 0,
+          intensity,
+          mode: decodeBlackHoleMode(c0.chunk.blackHoleMode[c0.localIdx]),
+        };
+      }
+    }
+
     const bannerIdx = discrete.chunk.bannerIndices[discrete.localIdx] ?? -1;
     const bannerText =
       bannerIdx >= 0 ? (discrete.chunk.bannerTable[bannerIdx] ?? null) : null;
@@ -754,7 +859,9 @@ export class ScrubCache {
       lavaStage,
       bannerText,
       suddenDeathGate,
+      blackHole,
     };
+    view.blackHole = blackHole;
     view.winner = winner;
 
     return view;

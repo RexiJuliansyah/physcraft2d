@@ -479,7 +479,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   addRule: (id) => {
     set((s) => {
       if (s.simConfig.rules.some((r) => r.id === id)) return s;
-      const rules = [...s.simConfig.rules, createDefaultRuleEntry(id)];
+      const rules = [...s.simConfig.rules, createDefaultRuleEntry(id, true)];
       const simConfig = { ...s.simConfig, rules };
       return { simConfig, isDirty: computeDirty(simConfig, s.appliedConfig) };
     });

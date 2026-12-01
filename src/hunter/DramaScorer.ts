@@ -2,7 +2,7 @@
  * Headless Batch Seed Hunter — Drama Scoring & Deterministic Single-Seed Runner.
  * Pure ES2022 (Layer 1–2 CORE): zero DOM, Worker, PixiJS, React, Math.random, or Date.now.
  */
-import { FIXED_DT, clamp, sanitizeConfig } from '../engine/constants';
+import { FIXED_DT, clamp, decodeBlackHoleMode, sanitizeConfig } from '../engine/constants';
 import { PRNG } from '../engine/PRNG';
 import { SimulationEngine } from '../engine/SimulationEngine';
 import type { SimConfig } from '../engine/types';
@@ -107,10 +107,14 @@ const LEAD_CHANGE_MARGIN_M = 1.2;
 const LEAD_CHANGE_DWELL_SAMPLES = 3; // 0.30s sustained lead before counting swap
 const COMEBACK_WARMUP_SEC = 5.0;
 
-/** Returns true if at least one elimination rule (`rising-lava` or `sudden-death-gate`) is enabled. */
+/** Returns true if at least one elimination rule (`rising-lava`, `sudden-death-gate`, or `blackHole` in `eventHorizon` mode) is enabled. */
 export function hasEliminationRuleEnabled(cfg: SimConfig): boolean {
   return cfg.rules.some(
-    (r) => r.enabled && (r.id === 'rising-lava' || r.id === 'sudden-death-gate'),
+    (r) =>
+      r.enabled &&
+      (r.id === 'rising-lava' ||
+        r.id === 'sudden-death-gate' ||
+        (r.id === 'blackHole' && decodeBlackHoleMode(r.params['mode']) === 'eventHorizon')),
   );
 }
 

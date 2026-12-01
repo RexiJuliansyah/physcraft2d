@@ -263,6 +263,12 @@ export class PixiRenderer {
     this.sparks.spawnImpact(worldX, worldY, impulse, tickSalt);
   }
 
+  /** Deterministic electric slingshot spark burst + micro-shake when Black Hole launches an orb. */
+  notifyBlackHoleSlingshot(worldX: number, worldY: number, speed: number, tickSalt: number): void {
+    this.sparks.spawnSlingshotBurst(worldX, worldY, speed, tickSalt);
+    this.triggerShake(0.14, 'collision');
+  }
+
   /** Peak-clamped screen-space trauma trigger (0..1) applied only to `worldContainer`. */
   triggerShake(targetTrauma: number, category: ShakeCategory = 'milestone'): void {
     this.shake.trigger(targetTrauma, category);
