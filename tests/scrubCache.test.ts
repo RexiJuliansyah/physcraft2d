@@ -389,6 +389,8 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
           1, 24.5, 42.25, 6.5, 0.7, 0.8,
         ]),
         blackHoleMode: new Uint8Array([0, 1]),
+        gravityFlipPhase: new Uint8Array([0, 0]),
+        gravityFlipData: new Float32Array(2 * 3),
         lavaY: new Float32Array([Number.NaN, Number.NaN]),
         lavaStage: new Uint8Array([0, 0]),
         aliveCounts: new Uint16Array([0, 0]),
@@ -426,6 +428,89 @@ describe('ScrubCache & Background Timeline Pre-Bake', () => {
       const mid = cache.materializeSimulationView(3.1, scratch);
       expect(mid?.blackHole?.x).toBeCloseTo((x0 + x1) * 0.5, 3);
       expect(mid?.blackHole?.y).toBeCloseTo((y0 + y1) * 0.5, 3);
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  it('round-trips GravityFlipViewState in ScrubCache across normal -> warning -> flipped -> normal and backward scrub', async () => {
+    const cfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 25,
+      gravity: 12.0,
+      appendages: { legged: false, miniWheel: false, wings: false },
+      rules: createDefaultRuleStack().map((r) => {
+        if (r.id === 'gravityFlip') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 3.0,
+              intervalSec: 8.0,
+              flipDurationSec: 2.5,
+              warningSec: 1.5,
+              flipStrength: 1.2,
+            },
+          };
+        }
+        return { ...r, enabled: false };
+      }),
+    };
+
+    const engine = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    try {
+      const entityMeta = extractEntityMeta(engine.entities);
+      const baseEvents = engine.cloneTimelineEvents();
+      const cache = new ScrubCache({
+        seed: engine.seed,
+        entityCount: engine.entities.length,
+        kinematicCount: engine.arena.kinematics.length,
+        survivalRanking: false,
+      });
+      const builder = new ScrubChunkBuilder(
+        engine.entities.length,
+        engine.arena.kinematics.length,
+        50,
+      );
+
+      // Capture every 12 ticks (0.2s) for 7.0s (covers normal [0..1.5), warning [1.5..3.0), flipped [3.0..5.5), normal [5.5..7.0))
+      builder.captureFrame(engine);
+      for (let t = 1; t <= 420; t++) {
+        engine.stepFixed();
+        if (t % SCRUB_SAMPLE_STRIDE_TICKS === 0) {
+          builder.captureFrame(engine);
+        }
+      }
+      const chunk = builder.flush();
+      expect(chunk).not.toBeNull();
+      if (chunk) {
+        const xfers = collectChunkTransferables(chunk);
+        expect(xfers).toContain(chunk.gravityFlipPhase.buffer);
+        expect(xfers).toContain(chunk.gravityFlipData.buffer);
+        cache.appendChunk(chunk);
+      }
+
+      const scratch = cache.createScratch(engine.arena, entityMeta, baseEvents);
+
+      // 1. Warning phase at 2.2s
+      const warnView = cache.materializeSimulationView(2.2, scratch);
+      expect(warnView?.gravityFlip?.active).toBe(true);
+      expect(warnView?.gravityFlip?.phase).toBe('warning');
+      expect(warnView?.gravityFlip?.effectiveGravityY).toBeCloseTo(12.0, 2);
+
+      // 2. Flipped phase at 4.1s (midpoint interpolation between 4.0s and 4.2s)
+      const flippedView = cache.materializeSimulationView(4.1, scratch);
+      expect(flippedView?.gravityFlip?.active).toBe(true);
+      expect(flippedView?.gravityFlip?.phase).toBe('flipped');
+      expect(flippedView?.gravityFlip?.effectiveGravityY).toBeCloseTo(-14.4, 2);
+      expect(flippedView?.gravityFlip?.countdownSec).toBeCloseTo(1.4, 1);
+
+      // 3. Guardrail #5: scrubbing backward from flipped to normal (0.8s) cleanly returns 'normal'
+      const backNormal = cache.materializeSimulationView(0.8, scratch);
+      expect(backNormal?.gravityFlip?.active).toBe(true);
+      expect(backNormal?.gravityFlip?.phase).toBe('normal');
+      expect(backNormal?.gravityFlip?.effectiveGravityY).toBeCloseTo(12.0, 2);
     } finally {
       engine.dispose();
     }

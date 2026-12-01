@@ -411,4 +411,62 @@ describe('Config JSON Portability & Schema Validation', () => {
       }
     }
   });
+
+  it('supports gravityFlip rule round-trip, clamps flipDurationSec <= intervalSec - 2.5, and keeps legacy JSON compatible', () => {
+    const legacy = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 9421,
+        rules: [
+          { id: 'rising-lava', enabled: true, params: { baseSpeed: 2.8, onsetTime: 25 } },
+          { id: 'blackHole', enabled: false, params: { onsetTime: 15 } },
+        ],
+      },
+    });
+    const parsedLegacy = parseStudioConfigJson(legacy);
+    expect(parsedLegacy.ok).toBe(true);
+    if (parsedLegacy.ok) {
+      expect(parsedLegacy.bundle.simConfig.rules.some((r) => r.id === 'gravityFlip')).toBe(false);
+    }
+
+    const withGf = JSON.stringify({
+      version: STUDIO_CONFIG_VERSION,
+      simConfig: {
+        seed: 42,
+        rules: [
+          {
+            id: 'gravityFlip',
+            enabled: true,
+            params: {
+              onsetTime: -5,
+              intervalSec: 6,
+              flipDurationSec: 10, // must clamp strictly <= intervalSec - 2.5 = 3.5
+              warningSec: 9,
+              flipStrength: 3.0,
+            },
+          },
+        ],
+      },
+    });
+    const parsedGf = parseStudioConfigJson(withGf);
+    expect(parsedGf.ok).toBe(true);
+    if (parsedGf.ok) {
+      const gf = parsedGf.bundle.simConfig.rules.find((r) => r.id === 'gravityFlip');
+      expect(gf).toBeDefined();
+      expect(gf?.enabled).toBe(true);
+      expect(gf?.params).toEqual({
+        onsetTime: 0,
+        intervalSec: 6,
+        flipDurationSec: 3.5,
+        warningSec: 3.0,
+        flipStrength: 1.6,
+      });
+
+      const reparsed = parseStudioConfigJson(serializeStudioConfig(parsedGf.bundle));
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.bundle.simConfig.rules).toEqual(parsedGf.bundle.simConfig.rules);
+      }
+    }
+  });
 });

@@ -3,10 +3,13 @@ import { InfectionRule } from './InfectionRule';
 import { SizeGrowthRule } from './SizeGrowthRule';
 import { SuddenDeathGateRule } from './SuddenDeathGateRule';
 import { BlackHoleRule } from './BlackHoleRule';
+import { GravityFlipRule } from './GravityFlipRule';
 import { decodeBlackHoleMode } from '../engine/constants';
 import type {
   BlackHoleViewState,
+  GravityFlipViewState,
   HazardRenderState,
+  RapierWorld,
   RuleConfigEntry,
   RuleContext,
   RuleId,
@@ -27,6 +30,8 @@ export function createRulePlugin(entry: RuleConfigEntry): RulePlugin {
       return new SuddenDeathGateRule(entry.enabled, entry.params);
     case 'blackHole':
       return new BlackHoleRule(entry.enabled, entry.params);
+    case 'gravityFlip':
+      return new GravityFlipRule(entry.enabled, entry.params);
   }
 }
 
@@ -66,6 +71,16 @@ export class RuleRegistry {
     }
   }
 
+  /** Guardrail #3: immediately synchronizes Rapier world gravity with baseGravity + GravityFlipRule. */
+  syncWorldGravity(world: RapierWorld | null, simTime: number, baseGravity: number): void {
+    const gf = this.plugins.find((p): p is GravityFlipRule => p instanceof GravityFlipRule);
+    if (gf) {
+      gf.syncLiveGravity(world, simTime, baseGravity);
+    } else if (world) {
+      world.gravity = { x: 0, y: baseGravity };
+    }
+  }
+
   onInit(ctx: RuleContext): void {
     for (const p of this.plugins) p.onInit?.(ctx);
   }
@@ -98,6 +113,7 @@ export class RuleRegistry {
     let bannerText: string | null = null;
     let suddenDeathGate: SuddenDeathGateRenderState | null = null;
     let blackHole: BlackHoleViewState | null = null;
+    let gravityFlip: GravityFlipViewState | null = null;
 
     for (const p of this.plugins) {
       const info = p.getHazardLevel?.();
@@ -111,9 +127,11 @@ export class RuleRegistry {
         suddenDeathGate = info.suddenDeathGate;
       } else if (p.id === 'blackHole') {
         blackHole = info.blackHole ?? null;
+      } else if (p.id === 'gravityFlip') {
+        gravityFlip = info.gravityFlip ?? null;
       }
     }
 
-    return { lavaActive, lavaY, lavaStage, bannerText, suddenDeathGate, blackHole };
+    return { lavaActive, lavaY, lavaStage, bannerText, suddenDeathGate, blackHole, gravityFlip };
   }
 }

@@ -120,6 +120,21 @@ describe('AudioCueRecorder (Output-Timeline Sync & Polyphony Cap)', () => {
     expect(rec.cues.filter((c) => c.cue.type === 'blackHoleSlingshot')).toHaveLength(2);
     expect(rec.cues.filter((c) => c.cue.type === 'blackHoleElimination')).toHaveLength(2);
   });
+
+  it('records gravityFlipWarning, gravityFlipStart, and gravityFlipEnd cues with cooldown and ignores normal->normal', () => {
+    const rec = new AudioCueRecorder();
+    expect(rec.recordGravityFlipPhase(0.0, 'normal', 'normal')).toBe(false);
+    expect(rec.recordGravityFlipPhase(10.0, 'warning', 'normal')).toBe(true);
+    expect(rec.recordGravityFlipPhase(10.05, 'flipped', 'warning')).toBe(false); // < 100ms cooldown
+    expect(rec.recordGravityFlipPhase(12.0, 'flipped', 'warning')).toBe(true);
+    expect(rec.recordGravityFlipPhase(16.5, 'normal', 'flipped')).toBe(true);
+
+    expect(rec.cues.map((c) => c.cue.type)).toEqual([
+      'gravityFlipWarning',
+      'gravityFlipStart',
+      'gravityFlipEnd',
+    ]);
+  });
 });
 
 describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed Parity)', () => {

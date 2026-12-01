@@ -13,6 +13,7 @@ import {
   CONFIG_LIMITS,
   RULE_CATALOG,
   decodeBlackHoleParams,
+  decodeGravityFlipParams,
   encodeBlackHoleMode,
   type RuleMetadata,
 } from '../engine/constants';
@@ -35,6 +36,10 @@ function formatRuleSummary(entry: RuleConfigEntry): string {
       const bh = decodeBlackHoleParams(entry.params);
       const modeLabel = bh.mode === 'eventHorizon' ? 'Horizon' : 'Slingshot';
       return `${modeLabel} • @${Math.round(bh.onsetTime)}s • R${Math.round(bh.pullRadius)} • ${bh.pullStrength.toFixed(1)}x${bh.drift ? ' • Drift' : ''}`;
+    }
+    case 'gravityFlip': {
+      const gf = decodeGravityFlipParams(entry.params);
+      return `@${Math.round(gf.onsetTime)}s • every ${Math.round(gf.intervalSec)}s • ${gf.flipDurationSec.toFixed(1)}s • ${gf.flipStrength.toFixed(1)}x`;
     }
   }
 }
@@ -202,6 +207,41 @@ function RuleRow({
                   />
                 </>
               );
+            })()
+          ) : entry.id === 'gravityFlip' ? (
+            (() => {
+              const gf = decodeGravityFlipParams(entry.params);
+              const maxDur = Math.min(12, Math.max(2, gf.intervalSec - 2.5));
+              const visibleKeys = ['onsetTime', 'intervalSec', 'flipDurationSec', 'flipStrength'];
+              return meta.params
+                .filter((p) => visibleKeys.includes(p.key))
+                .map((p) => {
+                  const val =
+                    p.key === 'flipDurationSec'
+                      ? gf.flipDurationSec
+                      : (entry.params[p.key] ?? p.defaultValue);
+                  const sliderMax = p.key === 'flipDurationSec' ? maxDur : p.max;
+                  const suffix = p.unit === 'x' ? 'x' : p.unit ? ` ${p.unit}` : '';
+                  const formatted =
+                    p.step < 1
+                      ? `${val.toFixed(p.step <= 0.05 ? 2 : 1)}${suffix}`
+                      : `${Math.round(val)}${p.unit}`;
+                  return (
+                    <SliderControl
+                      key={p.key}
+                      label={p.label}
+                      value={val}
+                      min={p.min}
+                      max={sliderMax}
+                      step={p.step}
+                      displayValue={formatted}
+                      onChange={(next) => {
+                        onUpdateParam(p.key, next);
+                      }}
+                      live={!p.structural}
+                    />
+                  );
+                });
             })()
           ) : (
             meta.params.map((p) => {

@@ -189,4 +189,66 @@ describe('determinism (AC-1) — Seed #9421, 250 creatures, all 3 appendages + a
       b.dispose();
     }
   });
+
+  it('produces bit-identical replay at 1x vs 8x with GravityFlip stacked alongside BlackHole and RisingLava', async () => {
+    const stackedCfg: SimConfig = {
+      ...DEFAULT_SIM_CONFIG,
+      seed: 9421,
+      count: 100,
+      appendages: { legged: true, miniWheel: false, wings: true },
+      rules: createDefaultRuleStack().map((r) => {
+        if (r.id === 'rising-lava') {
+          return { ...r, enabled: true, params: { baseSpeed: 4.5, onsetTime: 6 } };
+        }
+        if (r.id === 'blackHole') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 3,
+              pullRadius: 280,
+              pullStrength: 2.0,
+              coreRadius: 30,
+              mode: encodeBlackHoleMode('slingshot'),
+              drift: 1,
+            },
+          };
+        }
+        if (r.id === 'gravityFlip') {
+          return {
+            ...r,
+            enabled: true,
+            params: {
+              onsetTime: 4,
+              intervalSec: 10,
+              flipDurationSec: 3.5,
+              warningSec: 2,
+              flipStrength: 1.1,
+            },
+          };
+        }
+        return r;
+      }),
+    };
+
+    const a = await SimulationEngine.create(buildProceduralTrack, stackedCfg, new RuleRegistry());
+    const b = await SimulationEngine.create(buildProceduralTrack, stackedCfg, new RuleRegistry());
+
+    const phasesA: string[] = [];
+    const phasesB: string[] = [];
+    a.events.on('gravityFlipPhaseChanged', (ev) => phasesA.push(`${a.tick}:${ev.prevPhase}->${ev.phase}`));
+    b.events.on('gravityFlipPhaseChanged', (ev) => phasesB.push(`${b.tick}:${ev.prevPhase}->${ev.phase}`));
+
+    runAtSpeed(a, 720, 1); // 12s crosses warning -> flipped -> normal -> warning
+    runAtSpeed(b, 720, 8);
+
+    expect(phasesA.length).toBeGreaterThanOrEqual(3);
+    expect(phasesB).toEqual(phasesA);
+    expect(fingerprint(b)).toEqual(fingerprint(a));
+    expect(b.gravityFlip).toEqual(a.gravityFlip);
+    expect(b.activeWorldGravityY).toBe(a.activeWorldGravityY);
+
+    a.dispose();
+    b.dispose();
+  });
 });

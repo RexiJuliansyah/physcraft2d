@@ -406,4 +406,130 @@ describe('Modular Rule Stack (AC-2)', () => {
 
     engine.dispose();
   });
+
+  it('GravityFlipRule cycles normal -> warning -> flipped -> normal, lifts resting orbs upward, syncs live gravity slider, and restores cleanly on disable/reset', async () => {
+    const { evaluateGravityFlipCycle } = await import('../src/rules/GravityFlipRule');
+
+    // Guardrail #1: explicit pre-onset branch for onsetTime = 0 and onsetTime < warningSec (zero negative modulo)
+    const atZeroOnset = evaluateGravityFlipCycle(0, {
+      onsetTime: 0,
+      intervalSec: 10,
+      flipDurationSec: 3,
+      warningSec: 2,
+      flipStrength: 1.0,
+    });
+    expect(atZeroOnset.phase).toBe('flipped');
+    expect(atZeroOnset.countdownSec).toBeCloseTo(3, 4);
+
+    const shortOnset = evaluateGravityFlipCycle(0.2, {
+      onsetTime: 1.0,
+      intervalSec: 10,
+      flipDurationSec: 3,
+      warningSec: 2,
+      flipStrength: 1.0,
+    });
+    expect(shortOnset.phase).toBe('warning');
+    expect(shortOnset.countdownSec).toBeCloseTo(0.8, 4);
+
+    // Closed box arena so orbs settle onto the floor, then lift upward cleanly when flipped
+    const boxArena = ({ world, rapier }: Parameters<typeof buildProceduralTrack>[0]) => {
+      const fixed = world.createRigidBody(rapier.RigidBodyDesc.fixed());
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, 13), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(12, 1).setTranslation(12, -1), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(-1, 6), fixed);
+      world.createCollider(rapier.ColliderDesc.cuboid(1, 8).setTranslation(25, 6), fixed);
+      return {
+        presetId: 'abyssal-plunge' as const,
+        label: 'GravityFlip Box',
+        bounds: { minX: 0, minY: 0, maxX: 24, maxY: 12 },
+        spawn: { minX: 4, minY: 6, maxX: 20, maxY: 11 },
+        gateZoneY: 6,
+        statics: [],
+        kinematics: [],
+        preStep() {},
+      };
+    };
+
+    const cfg = makeConfig(
+      ['gravityFlip'],
+      { count: 16, gravity: 12.0, appendages: { legged: false, miniWheel: false, wings: false } },
+      {
+        gravityFlip: {
+          onsetTime: 5,
+          intervalSec: 10,
+          flipDurationSec: 3,
+          warningSec: 2,
+          flipStrength: 1.2,
+        },
+      },
+    );
+
+    const engine = await SimulationEngine.create(boxArena, cfg, new RuleRegistry());
+    const phaseTransitions: string[] = [];
+    const banners: string[] = [];
+    engine.events.on('gravityFlipPhaseChanged', (ev) => {
+      phaseTransitions.push(`${ev.prevPhase}->${ev.phase}`);
+    });
+    engine.events.on('stageChanged', (ev) => banners.push(ev.label));
+
+    // Guardrail #2: tick 0..1s starts in 'normal' with ZERO transition events or 'GRAVITY RESTORED' banner
+    engine.fastForwardTo(1.5);
+    expect(engine.gravityFlip?.phase).toBe('normal');
+    expect(engine.activeWorldGravityY).toBeCloseTo(12.0, 4);
+    expect(phaseTransitions).toEqual([]);
+    expect(banners).toEqual([]);
+
+    // Warning phase [3s, 5s)
+    engine.fastForwardTo(3.5);
+    expect(engine.gravityFlip?.phase).toBe('warning');
+    expect(engine.activeWorldGravityY).toBeCloseTo(12.0, 4);
+    expect(phaseTransitions).toEqual(['normal->warning']);
+    expect(banners).toEqual(['GRAVITY FLIP IN 2s']);
+
+    // Record resting orb average Y just before flip (settled near floor ~11.7m)
+    engine.fastForwardTo(4.9);
+    const avgYBeforeFlip =
+      engine.entities.reduce((acc, e) => acc + e.y, 0) / engine.entities.length;
+
+    // Enter flipped phase [5s, 8s): inverted gravity = -12 * 1.2 = -14.4, orbs lift upward
+    engine.fastForwardTo(6.2);
+    expect(engine.gravityFlip?.phase).toBe('flipped');
+    expect(engine.activeWorldGravityY).toBeCloseTo(-14.4, 4);
+    expect(phaseTransitions).toEqual(['normal->warning', 'warning->flipped']);
+    expect(banners).toEqual(['GRAVITY FLIP IN 2s', 'ANTI-GRAVITY ACTIVE']);
+
+    const avgYDuringFlip =
+      engine.entities.reduce((acc, e) => acc + e.y, 0) / engine.entities.length;
+    expect(avgYDuringFlip).toBeLessThan(avgYBeforeFlip - 2.0);
+
+    // Guardrail #3: dragging live Gravity slider while in 'flipped' immediately recomputes inverted gravity
+    engine.setGravity(20.0);
+    expect(engine.activeWorldGravityY).toBeCloseTo(-24.0, 4);
+    expect(engine.gravityFlip?.effectiveGravityY).toBeCloseTo(-24.0, 4);
+    expect(engine.config.gravity).toBe(20.0);
+
+    // Return to normal at t = 8.2s: gravity restored to updated baseGravity (+20.0)
+    engine.fastForwardTo(8.2);
+    expect(engine.gravityFlip?.phase).toBe('normal');
+    expect(engine.activeWorldGravityY).toBeCloseTo(20.0, 4);
+    expect(phaseTransitions).toEqual(['normal->warning', 'warning->flipped', 'flipped->normal']);
+    expect(banners).toEqual(['GRAVITY FLIP IN 2s', 'ANTI-GRAVITY ACTIVE', 'GRAVITY RESTORED']);
+
+    // Advance into second flip at t = 15.5s, then toggle gravityFlip OFF live -> immediately restores baseGravity & clears state
+    engine.fastForwardTo(15.5);
+    expect(engine.gravityFlip?.phase).toBe('flipped');
+    expect(engine.activeWorldGravityY).toBeCloseTo(-24.0, 4);
+
+    engine.syncRules(cfg.rules.map((r) => (r.id === 'gravityFlip' ? { ...r, enabled: false } : r)));
+    expect(engine.gravityFlip).toBeNull();
+    expect(engine.hazards.gravityFlip).toBeNull();
+    expect(engine.activeWorldGravityY).toBeCloseTo(20.0, 4);
+
+    // Reset restores clean baseGravity & normal phase
+    engine.reset(cfg);
+    expect(engine.activeWorldGravityY).toBeCloseTo(12.0, 4);
+    expect(engine.gravityFlip?.phase).toBe('normal');
+
+    engine.dispose();
+  });
 });

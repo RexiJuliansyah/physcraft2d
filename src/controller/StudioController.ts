@@ -203,6 +203,9 @@ class StudioControllerImpl {
       if (curr.simConfig.gravity !== prev.simConfig.gravity) {
         this.engine.setGravity(curr.simConfig.gravity);
         livePhysicsChanged = true;
+        if (this.runState !== 'running') {
+          this.renderActiveView();
+        }
       }
       if (curr.simConfig.elasticity !== prev.simConfig.elasticity) {
         this.engine.setElasticity(curr.simConfig.elasticity);
@@ -1194,6 +1197,12 @@ class StudioControllerImpl {
         if (speed === 'MAX') return;
         renderer.notifyBlackHoleSlingshot(ev.x, ev.y, ev.speed, engine.tick);
         audio.playBlackHoleSlingshot();
+      }),
+      engine.events.on('gravityFlipPhaseChanged', (ev) => {
+        if (this.suppressRealtimeFx || this.exportAbort !== null) return;
+        const speed = useStudioStore.getState().speed;
+        if (speed === 'MAX') return;
+        audio.playGravityFlipPhase(ev.phase, ev.prevPhase);
       }),
       engine.events.on('eliminated', (ev) => {
         if (this.exportAbort !== null) return;

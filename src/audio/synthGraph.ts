@@ -5,6 +5,9 @@ export type AudioCue =
   | { readonly type: 'eliminated'; readonly reason: string }
   | { readonly type: 'blackHoleSlingshot' }
   | { readonly type: 'blackHoleElimination' }
+  | { readonly type: 'gravityFlipWarning' }
+  | { readonly type: 'gravityFlipStart' }
+  | { readonly type: 'gravityFlipEnd' }
   | { readonly type: 'stageChanged'; readonly stage: number }
   | { readonly type: 'winnerFound' };
 
@@ -211,6 +214,111 @@ export function synthesizeCue(
       warpOsc.start(startTime);
       warpOsc.stop(startTime + 0.185);
       return subOsc;
+    }
+
+    case 'gravityFlipWarning': {
+      if (popLevel <= 0.001) return null;
+      // Crisp double radar ping
+      let lastOsc: OscillatorNode | null = null;
+      const pings: readonly (readonly [number, number])[] = [
+        [0, 880],
+        [0.11, 1175],
+      ];
+      for (const [offset, freq] of pings) {
+        const t = startTime + offset;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t);
+        osc.frequency.exponentialRampToValueAtTime(freq * 1.06, t + 0.075);
+
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.linearRampToValueAtTime(popLevel * 0.17, t + 0.006);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.085);
+
+        osc.connect(gain);
+        gain.connect(destination);
+        osc.start(t);
+        osc.stop(t + 0.09);
+        lastOsc = osc;
+      }
+      return lastOsc;
+    }
+
+    case 'gravityFlipStart': {
+      const rumbleLevel = Math.max(0, Math.min(1, volumes.lowRumble / 100));
+      const level = Math.max(popLevel, rumbleLevel * 0.9);
+      if (level <= 0.001) return null;
+
+      // Upward-sweeping anti-gravity sub-bass shift
+      const subOsc = ctx.createOscillator();
+      const subGain = ctx.createGain();
+      subOsc.type = 'sine';
+      subOsc.frequency.setValueAtTime(58, startTime);
+      subOsc.frequency.exponentialRampToValueAtTime(260, startTime + 0.3);
+
+      subGain.gain.setValueAtTime(0.0001, startTime);
+      subGain.gain.linearRampToValueAtTime(level * 0.25, startTime + 0.025);
+      subGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.34);
+
+      subOsc.connect(subGain);
+      subGain.connect(destination);
+      subOsc.start(startTime);
+      subOsc.stop(startTime + 0.35);
+
+      // Airy harmonic shimmer layer
+      const airOsc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const airGain = ctx.createGain();
+      airOsc.type = 'triangle';
+      airOsc.frequency.setValueAtTime(220, startTime);
+      airOsc.frequency.exponentialRampToValueAtTime(880, startTime + 0.28);
+
+      bp.type = 'bandpass';
+      bp.Q.setValueAtTime(3.2, startTime);
+      bp.frequency.setValueAtTime(440, startTime);
+      bp.frequency.exponentialRampToValueAtTime(1600, startTime + 0.28);
+
+      airGain.gain.setValueAtTime(0.0001, startTime);
+      airGain.gain.linearRampToValueAtTime(level * 0.14, startTime + 0.02);
+      airGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.31);
+
+      airOsc.connect(bp);
+      bp.connect(airGain);
+      airGain.connect(destination);
+      airOsc.start(startTime);
+      airOsc.stop(startTime + 0.32);
+      return subOsc;
+    }
+
+    case 'gravityFlipEnd': {
+      const rumbleLevel = Math.max(0, Math.min(1, volumes.lowRumble / 100));
+      const level = Math.max(popLevel, rumbleLevel * 0.9);
+      if (level <= 0.001) return null;
+
+      // Downward magnetic gravity lock-in thump
+      const thumpOsc = ctx.createOscillator();
+      const lp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      thumpOsc.type = 'triangle';
+      thumpOsc.frequency.setValueAtTime(235, startTime);
+      thumpOsc.frequency.exponentialRampToValueAtTime(46, startTime + 0.22);
+
+      lp.type = 'lowpass';
+      lp.Q.setValueAtTime(2.5, startTime);
+      lp.frequency.setValueAtTime(640, startTime);
+      lp.frequency.exponentialRampToValueAtTime(120, startTime + 0.23);
+
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.linearRampToValueAtTime(level * 0.26, startTime + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.25);
+
+      thumpOsc.connect(lp);
+      lp.connect(gain);
+      gain.connect(destination);
+      thumpOsc.start(startTime);
+      thumpOsc.stop(startTime + 0.26);
+      return thumpOsc;
     }
 
     case 'stageChanged': {

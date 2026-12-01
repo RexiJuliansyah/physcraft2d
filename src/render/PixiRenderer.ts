@@ -161,6 +161,7 @@ export class PixiRenderer {
     this.creatures.build(scene);
     this.sparks.clear();
     this.hazards.reset();
+    this.hazards.setArena(scene.arena);
     this.hud.reset();
     camera.reset(scene, this.width, this.height);
     this.backdrop.sync(camera);
@@ -223,6 +224,7 @@ export class PixiRenderer {
     this.creatures.build(liveScene);
     this.sparks.clear();
     this.hazards.reset();
+    this.hazards.setArena(liveScene.arena);
     this.hud.reset();
     this.hud.setBranding(this.branding);
     liveCamera.fit(liveScene, res.width, res.height, false);

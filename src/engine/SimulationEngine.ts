@@ -11,6 +11,7 @@ import type {
   ArenaFactory,
   BlackHoleViewState,
   EntityRecord,
+  GravityFlipViewState,
   HazardRenderState,
   RapierWorld,
   RuleConfigEntry,
@@ -33,6 +34,7 @@ export interface RuleRunner {
   isEnabled(id: RuleConfigEntry['id']): boolean;
   hasEliminationRule(): boolean;
   syncConfig(config: RuleStackConfig): void;
+  syncWorldGravity?(world: RapierWorld | null, simTime: number, baseGravity: number): void;
   onInit(ctx: RuleContext): void;
   onPreStep(ctx: RuleContext): void;
   onCollision(ctx: RuleContext, aHandle: number, bHandle: number, impulse: number): void;
@@ -48,6 +50,7 @@ const EMPTY_HAZARDS: HazardRenderState = {
   bannerText: null,
   suddenDeathGate: null,
   blackHole: null,
+  gravityFlip: null,
 };
 
 /**
@@ -126,6 +129,13 @@ export class SimulationEngine implements SimulationView {
   }
   get blackHole(): BlackHoleViewState | null {
     return this.hazards.blackHole;
+  }
+  get gravityFlip(): GravityFlipViewState | null {
+    return this.hazards.gravityFlip;
+  }
+  /** Active Rapier world vertical gravity (differs from `config.gravity` during Gravity Flip). */
+  get activeWorldGravityY(): number {
+    return this.world ? this.world.gravity.y : this.cfg.gravity;
   }
   get winner(): WinnerRecord | null {
     return this.winnerRecord;
@@ -212,7 +222,13 @@ export class SimulationEngine implements SimulationView {
   // ---------------------------------------------------------------------------
   setGravity(gravity: number): void {
     this.cfg = sanitizeConfig({ ...this.cfg, gravity });
-    if (this.world) this.world.gravity = { x: 0, y: this.cfg.gravity };
+    if (this.world) {
+      if (this.rules?.syncWorldGravity) {
+        this.rules.syncWorldGravity(this.world, this.simTime, this.cfg.gravity);
+      } else {
+        this.world.gravity = { x: 0, y: this.cfg.gravity };
+      }
+    }
   }
 
   setElasticity(elasticity: number): void {
@@ -223,6 +239,13 @@ export class SimulationEngine implements SimulationView {
   syncRules(rules: RuleStackConfig): void {
     this.cfg = sanitizeConfig({ ...this.cfg, rules });
     this.rules?.syncConfig(this.cfg.rules);
+    if (this.world) {
+      if (this.rules?.syncWorldGravity) {
+        this.rules.syncWorldGravity(this.world, this.simTime, this.cfg.gravity);
+      } else {
+        this.world.gravity = { x: 0, y: this.cfg.gravity };
+      }
+    }
     const risingLavaEnabled =
       this.cfg.rules.find((r) => r.id === 'rising-lava')?.enabled ?? false;
     this.entityManager.setSurvivalRanking(risingLavaEnabled);
@@ -336,6 +359,7 @@ export class SimulationEngine implements SimulationView {
       rapier: RAPIER,
       arena,
       entities: this.entityManager,
+      baseGravity: this.cfg.gravity,
       simTime: this.simTime,
       tick: this.tickCount,
       dt: FIXED_DT,

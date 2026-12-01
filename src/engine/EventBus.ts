@@ -1,3 +1,5 @@
+import type { GravityFlipPhase } from './types';
+
 /**
  * Strongly-typed synchronous pub/sub for discrete simulation occurrences.
  */
@@ -14,6 +16,12 @@ export interface SimEventMap {
   infected: { sourceId: number; targetId: number; x: number; y: number };
   sizeChanged: { entityId: number; newRadius: number };
   blackHoleSlingshot: { entityId: number; x: number; y: number; speed: number; colorHex: number };
+  gravityFlipPhaseChanged: {
+    phase: GravityFlipPhase;
+    prevPhase: GravityFlipPhase;
+    countdownSec: number;
+    effectiveGravityY: number;
+  };
   stageChanged: { stage: number; label: string; triggerSlowMo: boolean };
   winnerFound: { entityId: number; name: string; colorHex: number; simTime: number; seed: number };
 }

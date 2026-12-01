@@ -9,6 +9,7 @@ import {
   sanitizeBrandingLive,
   sanitizeCameraConfig,
   sanitizeCameraKeyframes,
+  sanitizeRuleEntry,
 } from '../engine/constants';
 import type {
   AppendageType,
@@ -459,7 +460,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   updateRuleParam: (id, key, value) => {
     set((s) => {
       const rules = s.simConfig.rules.map((r) =>
-        r.id === id ? { ...r, params: { ...r.params, [key]: value } } : r,
+        r.id === id ? sanitizeRuleEntry({ ...r, params: { ...r.params, [key]: value } }) : r,
       );
       const simConfig = { ...s.simConfig, rules };
       return { simConfig, isDirty: computeDirty(simConfig, s.appliedConfig) };

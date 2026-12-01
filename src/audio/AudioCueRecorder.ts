@@ -1,3 +1,4 @@
+import type { GravityFlipPhase } from '../engine/types';
 import { mapCollisionPitch, type AudioCue } from './synthGraph';
 
 export interface RecordedAudioCue {
@@ -17,6 +18,7 @@ const MIN_COLLISION_IMPULSE = 1.6;
 const ELIM_COOLDOWN_SEC = 0.04;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_SEC = 0.045;
 const BLACK_HOLE_ELIM_COOLDOWN_SEC = 0.06;
+const GRAVITY_FLIP_CUE_COOLDOWN_SEC = 0.1;
 
 /**
  * Records exact output-video-timeline audio cues during offline WebCodecs export.
@@ -31,6 +33,7 @@ export class AudioCueRecorder {
   private lastElimTimeSec = -1;
   private lastBlackHoleSlingshotTimeSec = -1;
   private lastBlackHoleElimTimeSec = -1;
+  private lastGravityFlipTimeSec = -1;
   private lastRumbleSampleSec = -1;
 
   constructor() {
@@ -45,6 +48,7 @@ export class AudioCueRecorder {
     this.lastElimTimeSec = -1;
     this.lastBlackHoleSlingshotTimeSec = -1;
     this.lastBlackHoleElimTimeSec = -1;
+    this.lastGravityFlipTimeSec = -1;
     this.lastRumbleSampleSec = -1;
   }
 
@@ -120,6 +124,34 @@ export class AudioCueRecorder {
     this.recordedCues.push({
       timeSec: outputTimeSec,
       cue: { type: 'blackHoleSlingshot' },
+    });
+    return true;
+  }
+
+  recordGravityFlipPhase(
+    outputTimeSec: number,
+    phase: GravityFlipPhase,
+    prevPhase: GravityFlipPhase,
+  ): boolean {
+    const cueType =
+      phase === 'warning'
+        ? 'gravityFlipWarning'
+        : phase === 'flipped'
+          ? 'gravityFlipStart'
+          : prevPhase === 'flipped'
+            ? 'gravityFlipEnd'
+            : null;
+    if (!cueType) return false;
+    if (
+      this.lastGravityFlipTimeSec >= 0 &&
+      outputTimeSec - this.lastGravityFlipTimeSec < GRAVITY_FLIP_CUE_COOLDOWN_SEC
+    ) {
+      return false;
+    }
+    this.lastGravityFlipTimeSec = outputTimeSec;
+    this.recordedCues.push({
+      timeSec: outputTimeSec,
+      cue: { type: cueType },
     });
     return true;
   }

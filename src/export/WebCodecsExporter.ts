@@ -364,6 +364,11 @@ export async function runWebCodecsExport(
         cueRecorder.recordBlackHoleSlingshot(currentOutputTimeSec);
       }
     }),
+    exportEngine.events.on('gravityFlipPhaseChanged', (ev) => {
+      if (hasAudio) {
+        cueRecorder.recordGravityFlipPhase(currentOutputTimeSec, ev.phase, ev.prevPhase);
+      }
+    }),
     exportEngine.events.on('eliminated', (ev) => {
       renderer.notifyElimination(
         ev.entityId,

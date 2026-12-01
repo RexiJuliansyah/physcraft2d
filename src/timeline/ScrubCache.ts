@@ -12,6 +12,8 @@ import type {
   Arena,
   BlackHoleViewState,
   EntityRecord,
+  GravityFlipPhase,
+  GravityFlipViewState,
   HazardRenderState,
   KinematicObstacle,
   SimulationView,
@@ -34,6 +36,22 @@ export const SCRUB_ENTITY_STRIDE = 5;
 export const SCRUB_GATE_STRIDE = 10;
 /** Black Hole floats per frame: [active, x, y, pullRadius, coreRadius, intensity]. */
 export const SCRUB_BLACK_HOLE_STRIDE = 6;
+/** Gravity Flip floats per frame: [phaseProgress, countdownSec, effectiveGravityY]. */
+export const SCRUB_GRAVITY_FLIP_STRIDE = 3;
+
+function encodeGravityFlipPhaseCode(gf: GravityFlipViewState | null): number {
+  if (!gf || !gf.active) return 0;
+  if (gf.phase === 'warning') return 2;
+  if (gf.phase === 'flipped') return 3;
+  return 1;
+}
+
+function decodeGravityFlipPhaseCode(code: number | undefined): GravityFlipPhase | null {
+  if (code === 1) return 'normal';
+  if (code === 2) return 'warning';
+  if (code === 3) return 'flipped';
+  return null;
+}
 
 export const SCRUB_FLAG_ALIVE = 1;
 export const SCRUB_FLAG_INFECTED = 2;
@@ -61,6 +79,8 @@ export interface ScrubCacheChunk {
   readonly gateData: Float32Array;
   readonly blackHoleData: Float32Array;
   readonly blackHoleMode: Uint8Array;
+  readonly gravityFlipPhase: Uint8Array;
+  readonly gravityFlipData: Float32Array;
   readonly lavaY: Float32Array;
   readonly lavaStage: Uint8Array;
   readonly aliveCounts: Uint16Array;
@@ -97,6 +117,7 @@ interface MutableScrubView extends SimulationView {
   infectedCount: number;
   hazards: HazardRenderState;
   blackHole: BlackHoleViewState | null;
+  gravityFlip: GravityFlipViewState | null;
   winner: WinnerRecord | null;
 }
 
@@ -130,6 +151,8 @@ export function collectChunkTransferables(chunk: ScrubCacheChunk): ArrayBuffer[]
     chunk.gateData.buffer as ArrayBuffer,
     chunk.blackHoleData.buffer as ArrayBuffer,
     chunk.blackHoleMode.buffer as ArrayBuffer,
+    chunk.gravityFlipPhase.buffer as ArrayBuffer,
+    chunk.gravityFlipData.buffer as ArrayBuffer,
     chunk.lavaY.buffer as ArrayBuffer,
     chunk.lavaStage.buffer as ArrayBuffer,
     chunk.aliveCounts.buffer as ArrayBuffer,
@@ -160,6 +183,8 @@ export class ScrubChunkBuilder {
   private gateData: Float32Array;
   private blackHoleData: Float32Array;
   private blackHoleMode: Uint8Array;
+  private gravityFlipPhase: Uint8Array;
+  private gravityFlipData: Float32Array;
   private lavaY: Float32Array;
   private lavaStage: Uint8Array;
   private aliveCounts: Uint16Array;
@@ -181,6 +206,8 @@ export class ScrubChunkBuilder {
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
+    this.gravityFlipPhase = new Uint8Array(this.capacity);
+    this.gravityFlipData = new Float32Array(this.capacity * SCRUB_GRAVITY_FLIP_STRIDE);
     this.lavaY = new Float32Array(this.capacity);
     this.lavaStage = new Uint8Array(this.capacity);
     this.aliveCounts = new Uint16Array(this.capacity);
@@ -269,6 +296,20 @@ export class ScrubChunkBuilder {
       this.blackHoleMode[f] = 0;
     }
 
+    const gf = h.gravityFlip;
+    const gfBase = f * SCRUB_GRAVITY_FLIP_STRIDE;
+    const gfCode = encodeGravityFlipPhaseCode(gf);
+    this.gravityFlipPhase[f] = gfCode;
+    if (gf && gfCode !== 0) {
+      this.gravityFlipData[gfBase] = gf.phaseProgress;
+      this.gravityFlipData[gfBase + 1] = gf.countdownSec;
+      this.gravityFlipData[gfBase + 2] = gf.effectiveGravityY;
+    } else {
+      this.gravityFlipData[gfBase] = 0;
+      this.gravityFlipData[gfBase + 1] = 0;
+      this.gravityFlipData[gfBase + 2] = 0;
+    }
+
     this.lavaY[f] = h.lavaActive && h.lavaY !== null ? h.lavaY : Number.NaN;
     this.lavaStage[f] = h.lavaStage;
     this.aliveCounts[f] = view.aliveCount;
@@ -322,6 +363,10 @@ export class ScrubChunkBuilder {
         ? this.blackHoleData
         : this.blackHoleData.slice(0, n * SCRUB_BLACK_HOLE_STRIDE),
       blackHoleMode: exact ? this.blackHoleMode : this.blackHoleMode.slice(0, n),
+      gravityFlipPhase: exact ? this.gravityFlipPhase : this.gravityFlipPhase.slice(0, n),
+      gravityFlipData: exact
+        ? this.gravityFlipData
+        : this.gravityFlipData.slice(0, n * SCRUB_GRAVITY_FLIP_STRIDE),
       lavaY: exact ? this.lavaY : this.lavaY.slice(0, n),
       lavaStage: exact ? this.lavaStage : this.lavaStage.slice(0, n),
       aliveCounts: exact ? this.aliveCounts : this.aliveCounts.slice(0, n),
@@ -340,6 +385,8 @@ export class ScrubChunkBuilder {
     this.gateData = new Float32Array(this.capacity * SCRUB_GATE_STRIDE);
     this.blackHoleData = new Float32Array(this.capacity * SCRUB_BLACK_HOLE_STRIDE);
     this.blackHoleMode = new Uint8Array(this.capacity);
+    this.gravityFlipPhase = new Uint8Array(this.capacity);
+    this.gravityFlipData = new Float32Array(this.capacity * SCRUB_GRAVITY_FLIP_STRIDE);
     this.lavaY = new Float32Array(this.capacity);
     this.lavaStage = new Uint8Array(this.capacity);
     this.aliveCounts = new Uint16Array(this.capacity);
@@ -431,6 +478,8 @@ export class ScrubCache {
       chunk.gateData.byteLength +
       chunk.blackHoleData.byteLength +
       chunk.blackHoleMode.byteLength +
+      chunk.gravityFlipPhase.byteLength +
+      chunk.gravityFlipData.byteLength +
       chunk.lavaY.byteLength +
       chunk.lavaStage.byteLength +
       chunk.aliveCounts.byteLength +
@@ -527,8 +576,10 @@ export class ScrubCache {
         bannerText: null,
         suddenDeathGate: null,
         blackHole: null,
+        gravityFlip: null,
       },
       blackHole: null,
+      gravityFlip: null,
       winner: null,
       timelineEvents,
       getRanking: () => ranking,
@@ -797,6 +848,46 @@ export class ScrubCache {
       }
     }
 
+    // Gravity Flip state: interpolate smoothly within matching phase; snap cleanly across transitions
+    const gfCode0 = c0.chunk.gravityFlipPhase[c0.localIdx] ?? 0;
+    const gfCode1 = c1.chunk.gravityFlipPhase[c1.localIdx] ?? 0;
+    const gf0Base = c0.localIdx * SCRUB_GRAVITY_FLIP_STRIDE;
+    const gf1Base = c1.localIdx * SCRUB_GRAVITY_FLIP_STRIDE;
+    let gravityFlip: GravityFlipViewState | null = null;
+    if (gfCode0 !== 0 && gfCode0 === gfCode1) {
+      const phase = decodeGravityFlipPhaseCode(gfCode0);
+      if (phase !== null) {
+        const gd0 = c0.chunk.gravityFlipData;
+        const gd1 = c1.chunk.gravityFlipData;
+        const lerpGf = (k: number): number => {
+          const a = gd0[gf0Base + k] ?? 0;
+          const b = gd1[gf1Base + k] ?? a;
+          return idx0 === idx1 ? a : a + (b - a) * u;
+        };
+        gravityFlip = {
+          active: true,
+          phase,
+          phaseProgress: clamp(lerpGf(0), 0, 1),
+          countdownSec: Math.max(0, lerpGf(1)),
+          effectiveGravityY: lerpGf(2),
+        };
+      }
+    } else {
+      const discCode = discrete.chunk.gravityFlipPhase[discrete.localIdx] ?? 0;
+      const phase = decodeGravityFlipPhaseCode(discCode);
+      if (phase !== null) {
+        const gd = discrete.chunk.gravityFlipData;
+        const gb = discrete.localIdx * SCRUB_GRAVITY_FLIP_STRIDE;
+        gravityFlip = {
+          active: true,
+          phase,
+          phaseProgress: clamp(gd[gb] ?? 0, 0, 1),
+          countdownSec: Math.max(0, gd[gb + 1] ?? 0),
+          effectiveGravityY: gd[gb + 2] ?? 0,
+        };
+      }
+    }
+
     const bannerIdx = discrete.chunk.bannerIndices[discrete.localIdx] ?? -1;
     const bannerText =
       bannerIdx >= 0 ? (discrete.chunk.bannerTable[bannerIdx] ?? null) : null;
@@ -860,8 +951,10 @@ export class ScrubCache {
       bannerText,
       suddenDeathGate,
       blackHole,
+      gravityFlip,
     };
     view.blackHole = blackHole;
+    view.gravityFlip = gravityFlip;
     view.winner = winner;
 
     return view;

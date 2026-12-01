@@ -1,5 +1,5 @@
 import { DEFAULT_AUDIO_CONFIG } from '../engine/constants';
-import type { AudioConfig } from '../engine/types';
+import type { AudioConfig, GravityFlipPhase } from '../engine/types';
 import {
   createBrownNoiseBuffer,
   createMasterAudioChain,
@@ -13,6 +13,7 @@ const PITCH_BAND_COOLDOWN_MS = 25;
 const MIN_COLLISION_IMPULSE = 1.6;
 const BLACK_HOLE_SLINGSHOT_COOLDOWN_MS = 45;
 const BLACK_HOLE_ELIM_COOLDOWN_MS = 60;
+const GRAVITY_FLIP_CUE_COOLDOWN_MS = 100;
 
 /**
  * Live Web Audio API procedural sound engine.
@@ -37,6 +38,7 @@ export class ProceduralAudioEngine {
   private lastElimSoundMs = 0;
   private lastBlackHoleSlingshotMs = 0;
   private lastBlackHoleElimMs = 0;
+  private lastGravityFlipCueMs = 0;
   private disposed = false;
 
   private readonly onVisibilityChange = (): void => {
@@ -184,6 +186,39 @@ export class ProceduralAudioEngine {
       this.ctx,
       this.chain.input,
       { type: 'blackHoleSlingshot' },
+      this.config,
+      this.ctx.currentTime,
+    );
+  }
+
+  playGravityFlipPhase(phase: GravityFlipPhase, prevPhase: GravityFlipPhase): void {
+    if (
+      this.disposed ||
+      !this.ctx ||
+      !this.chain ||
+      this.ctx.state !== 'running' ||
+      document.hidden ||
+      this.config.masterVolume <= 0
+    ) {
+      return;
+    }
+    const cueType =
+      phase === 'warning'
+        ? 'gravityFlipWarning'
+        : phase === 'flipped'
+          ? 'gravityFlipStart'
+          : prevPhase === 'flipped'
+            ? 'gravityFlipEnd'
+            : null;
+    if (!cueType) return;
+
+    const nowMs = performance.now();
+    if (nowMs - this.lastGravityFlipCueMs < GRAVITY_FLIP_CUE_COOLDOWN_MS) return;
+    this.lastGravityFlipCueMs = nowMs;
+    synthesizeCue(
+      this.ctx,
+      this.chain.input,
+      { type: cueType },
       this.config,
       this.ctx.currentTime,
     );

@@ -21,8 +21,27 @@ export type RuleId =
   | 'infection'
   | 'size-growth'
   | 'sudden-death-gate'
-  | 'blackHole';
+  | 'blackHole'
+  | 'gravityFlip';
 export type BlackHoleMode = 'slingshot' | 'eventHorizon';
+export type GravityFlipPhase = 'normal' | 'warning' | 'flipped';
+
+export interface GravityFlipRuleParams {
+  onsetTime: number; // 0–120 s
+  intervalSec: number; // 6–45 s
+  flipDurationSec: number; // 2–12 s (clamped <= intervalSec - 2.5)
+  warningSec: number; // 1.0–3.0 s
+  flipStrength: number; // 0.6–1.6x relative to base SimConfig.gravity
+}
+
+/** Read-only Gravity Flip cycle state consumed by renderer, HUD, and ScrubCache. */
+export interface GravityFlipViewState {
+  readonly active: boolean;
+  readonly phase: GravityFlipPhase;
+  readonly phaseProgress: number; // 0..1 within current phase
+  readonly countdownSec: number; // seconds until next flip (normal/warning) or flip end (flipped)
+  readonly effectiveGravityY: number; // active Rapier world.gravity.y
+}
 
 export interface BlackHoleRuleParams {
   onsetTime: number; // 0–120 s
@@ -213,6 +232,7 @@ export interface HazardRenderState {
   readonly bannerText: string | null;
   readonly suddenDeathGate: SuddenDeathGateRenderState | null;
   readonly blackHole: BlackHoleViewState | null;
+  readonly gravityFlip: GravityFlipViewState | null;
 }
 
 export type RunState = 'running' | 'paused' | 'winner' | 'exporting';
@@ -251,6 +271,7 @@ export interface RuleContext {
   readonly rapier: RapierModule;
   readonly arena: Arena;
   readonly entities: EntityLookup;
+  readonly baseGravity: number;
   readonly simTime: number;
   readonly tick: number;
   readonly dt: number;
@@ -267,6 +288,7 @@ export interface RuleHazardInfo {
   readonly bannerText?: string;
   readonly suddenDeathGate?: SuddenDeathGateRenderState;
   readonly blackHole?: BlackHoleViewState | null;
+  readonly gravityFlip?: GravityFlipViewState | null;
 }
 
 export interface RulePlugin {
@@ -351,6 +373,7 @@ export interface SimulationView {
   readonly infectedCount: number;
   readonly hazards: HazardRenderState;
   readonly blackHole: BlackHoleViewState | null;
+  readonly gravityFlip: GravityFlipViewState | null;
   readonly winner: WinnerRecord | null;
   readonly timelineEvents: readonly TimelineEvent[];
   /** Alive entity ids ordered by rank (#1 first). */

@@ -11,7 +11,7 @@ import {
   type Texture,
 } from 'pixi.js';
 import { FIXED_DT, PIXELS_PER_METER } from '../engine/constants';
-import type { SimulationView, VisualThemeId } from '../engine/types';
+import type { Arena, SimulationView, VisualThemeId } from '../engine/types';
 import { THEME } from './theme';
 
 const PPM = PIXELS_PER_METER;
@@ -19,6 +19,9 @@ const PARTICLE_POOL_SIZE = 160;
 const EMBER_POOL_SIZE = 64;
 const BH_DUST_POOL_SIZE = 20;
 const BH_UNIT_RADIUS = 100;
+const GF_STREAK_POOL_SIZE = 28;
+const GF_BP_ARROW_POOL_SIZE = 16;
+const GF_RAIL_WIDTH_PX = 52;
 const PARTICLE_GRAVITY = 640; // px/s^2 visual gravity for splashes
 const WAVE_MARGIN_PX = 28; // Vertical headroom above nominal lavaY for undulating crest
 const UNDER_GLOW_HEIGHT_PX = 210;
@@ -54,6 +57,22 @@ interface BlackHoleDustSpec {
   readonly phase: number;
   readonly baseScale: number;
   readonly colorSlot: 0 | 1 | 2;
+}
+
+interface GravityStreakSpec {
+  readonly sprite: Sprite;
+  readonly xNorm: number; // 0..1 across inner arena width
+  readonly speedPx: number;
+  readonly phase: number;
+  readonly scaleX: number;
+  readonly scaleY: number;
+  readonly colorSlot: 0 | 1;
+}
+
+interface GravityArrowSpec {
+  readonly sprite: Sprite;
+  readonly isLeft: boolean;
+  readonly phase: number;
 }
 
 const LAVA_VERTEX_GLSL = `
@@ -192,6 +211,23 @@ export class HazardLayer {
   private readonly emberContainer = new Container();
   private readonly particleContainer = new Container();
 
+  // Pre-allocated Gravity Flip flux container inside `underGlowContainer` (strictly behind orbs & HUD)
+  private readonly gravityFluxContainer = new Container();
+  private readonly gfStreakContainer = new Container();
+  private readonly gfBpArrowContainer = new Container();
+  private gfRailLeftSprite: Sprite | null = null;
+  private gfRailRightSprite: Sprite | null = null;
+  private gfRailTex: Texture | null = null;
+  private gfStreakTex: Texture | null = null;
+  private gfArrowTex: Texture | null = null;
+  private readonly gfStreaks: GravityStreakSpec[] = [];
+  private readonly gfArrows: GravityArrowSpec[] = [];
+  private arenaMinXPx = 0;
+  private arenaMaxXPx = 1920;
+  private arenaMinYPx = 0;
+  private arenaMaxYPx = 4000;
+  private hasArenaBounds = false;
+
   // Pre-allocated Black Hole container inside `underGlowContainer` (strictly behind CreatureLayer)
   private readonly blackHoleContainer = new Container();
   private readonly bhSciFiContainer = new Container();
@@ -222,6 +258,9 @@ export class HazardLayer {
   private shaderReady = false;
 
   constructor() {
+    this.gravityFluxContainer.visible = false;
+    this.gravityFluxContainer.addChild(this.gfStreakContainer, this.gfBpArrowContainer);
+
     this.blackHoleContainer.visible = false;
     this.bhSciFiContainer.addChild(
       this.bhOuterAccretionG,
@@ -236,7 +275,7 @@ export class HazardLayer {
       this.bhBpCoreStrokeG,
     );
     this.blackHoleContainer.addChild(this.bhSciFiContainer, this.bhBlueprintContainer);
-    this.underGlowContainer.addChild(this.blackHoleContainer);
+    this.underGlowContainer.addChild(this.gravityFluxContainer, this.blackHoleContainer);
 
     this.container.addChild(
       this.gateG,
@@ -380,6 +419,147 @@ export class HazardLayer {
 
     // 6. Pre-build static unit-radius Black Hole visuals & dust pool (Guardrail #4: zero per-frame redraws)
     this.initBlackHoleAssets(renderer);
+
+    // 7. Pre-build static Gravity Flip rail strips, 28 upward flux streaks & 16 Blueprint arrows
+    this.initGravityFlipAssets(renderer);
+  }
+
+  /**
+   * Guardrail #4: re-anchors pre-built Gravity Flip rail strips and shaft bounds whenever
+   * `PixiRenderer` binds a scene or switches arena presets (zero per-frame `.clear()` or allocations).
+   */
+  setArena(arena: Arena): void {
+    const b = arena.bounds;
+    this.arenaMinXPx = b.minX * PPM;
+    this.arenaMaxXPx = b.maxX * PPM;
+    this.arenaMinYPx = b.minY * PPM;
+    this.arenaMaxYPx = b.maxY * PPM;
+    this.hasArenaBounds = true;
+    this.layoutGravityRails();
+  }
+
+  private layoutGravityRails(): void {
+    const shaftH = Math.max(100, this.arenaMaxYPx - this.arenaMinYPx);
+    if (this.gfRailLeftSprite) {
+      this.gfRailLeftSprite.position.set(this.arenaMinXPx, this.arenaMinYPx);
+      this.gfRailLeftSprite.width = GF_RAIL_WIDTH_PX;
+      this.gfRailLeftSprite.height = shaftH;
+    }
+    if (this.gfRailRightSprite) {
+      // Negative width flips the inner-edge gradient to face inward from the right rail
+      this.gfRailRightSprite.position.set(this.arenaMaxXPx, this.arenaMinYPx);
+      this.gfRailRightSprite.scale.set(-1, shaftH / 32);
+    }
+  }
+
+  private initGravityFlipAssets(renderer: Renderer): void {
+    // 7a. Pre-bake horizontal inward-fading side rail glow strip (52x32, bright at x=0 -> fades to 0 at x=52)
+    const railG = new Graphics();
+    const bands = 16;
+    const bandW = GF_RAIL_WIDTH_PX / bands;
+    for (let i = 0; i < bands; i++) {
+      const t = 1 - i / bands; // 1 at wall edge -> 0 inward
+      const alpha = t * t * 0.52;
+      railG.rect(i * bandW, 0, bandW + 0.5, 32).fill({ color: 0xffffff, alpha });
+    }
+    // Crisp 3px inner edge LED rail accent
+    railG.rect(0, 0, 3.5, 32).fill({ color: 0xffffff, alpha: 0.95 });
+    this.gfRailTex = renderer.generateTexture({
+      target: railG,
+      frame: new Rectangle(0, 0, GF_RAIL_WIDTH_PX, 32),
+      antialias: false,
+      resolution: 1,
+    });
+    railG.destroy();
+
+    this.gfRailLeftSprite = new Sprite(this.gfRailTex);
+    this.gfRailLeftSprite.blendMode = 'add';
+    this.gfRailRightSprite = new Sprite(this.gfRailTex);
+    this.gfRailRightSprite.blendMode = 'add';
+    this.gravityFluxContainer.addChildAt(this.gfRailLeftSprite, 0);
+    this.gravityFluxContainer.addChildAt(this.gfRailRightSprite, 1);
+
+    // 7b. Pre-bake glowing vertical anti-gravity energy flux streak texture (12x120)
+    const streakG = new Graphics();
+    streakG
+      .roundRect(-5, -56, 10, 112, 5)
+      .fill({ color: 0xffffff, alpha: 0.16 })
+      .roundRect(-2.4, -48, 4.8, 96, 2.4)
+      .fill({ color: 0xffffff, alpha: 0.55 })
+      .roundRect(-1.1, -36, 2.2, 72, 1.1)
+      .fill({ color: 0xffffff, alpha: 0.96 });
+    this.gfStreakTex = renderer.generateTexture({
+      target: streakG,
+      frame: new Rectangle(-6, -58, 12, 116),
+      antialias: true,
+      resolution: 1,
+    });
+    streakG.destroy();
+
+    let gfHash = 0x243f6a88;
+    const nextGf01 = (): number => {
+      gfHash = (Math.imul(gfHash, 1664525) + 1013904223) >>> 0;
+      return gfHash / 4294967296;
+    };
+
+    for (let i = 0; i < GF_STREAK_POOL_SIZE; i++) {
+      const sprite = new Sprite(this.gfStreakTex);
+      sprite.anchor.set(0.5);
+      sprite.blendMode = 'add';
+      sprite.visible = false;
+      this.gfStreakContainer.addChild(sprite);
+      this.gfStreaks.push({
+        sprite,
+        xNorm: 0.04 + ((i + 0.5) / GF_STREAK_POOL_SIZE) * 0.92 + (nextGf01() - 0.5) * 0.025,
+        speedPx: 300 + nextGf01() * 340,
+        phase: nextGf01(),
+        scaleX: 0.65 + nextGf01() * 0.7,
+        scaleY: 0.7 + nextGf01() * 0.95,
+        colorSlot: (i % 2) as 0 | 1,
+      });
+    }
+
+    // 7c. Pre-bake 2D Blueprint crisp upward dashed vector arrow texture (24x88)
+    const arrowG = new Graphics();
+    // Upward chevron head
+    arrowG
+      .moveTo(-9, -24)
+      .lineTo(0, -38)
+      .lineTo(9, -24)
+      .stroke({ width: 2.5, color: 0xffffff, alpha: 0.96 });
+    // Dashed vertical stem
+    arrowG
+      .moveTo(0, -36)
+      .lineTo(0, -14)
+      .moveTo(0, -6)
+      .lineTo(0, 12)
+      .moveTo(0, 20)
+      .lineTo(0, 36)
+      .stroke({ width: 2, color: 0xffffff, alpha: 0.85 });
+    this.gfArrowTex = renderer.generateTexture({
+      target: arrowG,
+      frame: new Rectangle(-12, -42, 24, 84),
+      antialias: true,
+      resolution: 1,
+    });
+    arrowG.destroy();
+
+    const perSide = GF_BP_ARROW_POOL_SIZE / 2;
+    for (let i = 0; i < GF_BP_ARROW_POOL_SIZE; i++) {
+      const sprite = new Sprite(this.gfArrowTex);
+      sprite.anchor.set(0.5);
+      sprite.visible = false;
+      this.gfBpArrowContainer.addChild(sprite);
+      this.gfArrows.push({
+        sprite,
+        isLeft: i < perSide,
+        phase: (i % perSide) / perSide,
+      });
+    }
+
+    if (this.hasArenaBounds) {
+      this.layoutGravityRails();
+    }
   }
 
   private initBlackHoleAssets(renderer: Renderer): void {
@@ -513,6 +693,7 @@ export class HazardLayer {
     this.visualSeed = 1;
     if (this.lavaMesh) this.lavaMesh.visible = false;
     if (this.underGlowSprite) this.underGlowSprite.visible = false;
+    this.gravityFluxContainer.visible = false;
     this.blackHoleContainer.visible = false;
     this.emberContainer.visible = false;
     this.lavaFallbackG.clear();
@@ -561,6 +742,24 @@ export class HazardLayer {
 
     // Guardrail #3: interpolated visual simTime keeps shader & embers smooth at 60 FPS in 0.25x Slow-Mo
     const visualSimTime = Math.max(0, view.simTime - (1 - alpha) * FIXED_DT);
+
+    // Ensure arena rail bounds stay anchored if bounds changed (Guardrail #4)
+    const minXPx = b.minX * PPM;
+    const maxXPx = b.maxX * PPM;
+    const minYPx = b.minY * PPM;
+    const maxYPx = b.maxY * PPM;
+    if (
+      !this.hasArenaBounds ||
+      Math.abs(minXPx - this.arenaMinXPx) > 0.5 ||
+      Math.abs(maxXPx - this.arenaMaxXPx) > 0.5 ||
+      Math.abs(minYPx - this.arenaMinYPx) > 0.5 ||
+      Math.abs(maxYPx - this.arenaMaxYPx) > 0.5
+    ) {
+      this.setArena(view.arena);
+    }
+
+    // -1. Gravity Flip anti-gravity flux & warning rails (Guardrail #4 & #5: zero per-frame redraws, instant hide on normal/scrub)
+    this.syncGravityFlip(h.gravityFlip, visualSimTime, is25d);
 
     // 0. Black Hole Gravity Well (Guardrail #4: transform/tint/alpha only; Guardrail #5: instant hide on toggle-off)
     const bh = h.blackHole;
@@ -783,9 +982,114 @@ export class HazardLayer {
       this.bhHaloTex.destroy(true);
       this.bhHaloTex = null;
     }
+    if (this.gfRailTex) {
+      this.gfRailTex.destroy(true);
+      this.gfRailTex = null;
+    }
+    if (this.gfStreakTex) {
+      this.gfStreakTex.destroy(true);
+      this.gfStreakTex = null;
+    }
+    if (this.gfArrowTex) {
+      this.gfArrowTex.destroy(true);
+      this.gfArrowTex = null;
+    }
     if (this.particleTex) {
       this.particleTex.destroy(true);
       this.particleTex = null;
+    }
+  }
+
+  private syncGravityFlip(
+    gf: SimulationView['hazards']['gravityFlip'],
+    visualSimTime: number,
+    is25d: boolean,
+  ): void {
+    // Guardrail #5: immediately hide on inactive, normal phase, or scrubbing backward out of warning/flipped
+    if (!gf || !gf.active || gf.phase === 'normal') {
+      this.gravityFluxContainer.visible = false;
+      return;
+    }
+
+    this.gravityFluxContainer.visible = true;
+    const shaftW = Math.max(20, this.arenaMaxXPx - this.arenaMinXPx);
+    const shaftH = Math.max(100, this.arenaMaxYPx - this.arenaMinYPx);
+    const isFlipped = gf.phase === 'flipped';
+
+    if (!isFlipped) {
+      // Warning phase: pulsing cyan/amber bulkhead rail strips (subtle urgency)
+      const pulse = 0.5 + 0.5 * Math.sin(visualSimTime * 11.5);
+      const railTint = pulse > 0.55 ? THEME.amber : THEME.cyan;
+      const railAlpha = 0.3 + 0.52 * pulse;
+      if (this.gfRailLeftSprite) {
+        this.gfRailLeftSprite.tint = railTint;
+        this.gfRailLeftSprite.alpha = railAlpha;
+      }
+      if (this.gfRailRightSprite) {
+        this.gfRailRightSprite.tint = railTint;
+        this.gfRailRightSprite.alpha = railAlpha;
+      }
+
+      this.gfStreakContainer.visible = false;
+      this.gfBpArrowContainer.visible = !is25d;
+      if (!is25d) {
+        for (const a of this.gfArrows) {
+          const ax = a.isLeft ? this.arenaMinXPx + 26 : this.arenaMaxXPx - 26;
+          const ay = this.arenaMinYPx + a.phase * shaftH;
+          a.sprite.visible = true;
+          a.sprite.position.set(ax, ay);
+          a.sprite.tint = THEME.amber;
+          a.sprite.alpha = 0.25 + 0.45 * pulse;
+        }
+      }
+      return;
+    }
+
+    // Flipped phase: bright cyan/teal anti-gravity rails + upward-drifting energy flux streaks / Blueprint arrows
+    const flipPulse = 0.5 + 0.5 * Math.sin(visualSimTime * 6.5);
+    const railAlpha = (is25d ? 0.55 : 0.34) + 0.28 * flipPulse;
+    if (this.gfRailLeftSprite) {
+      this.gfRailLeftSprite.tint = THEME.cyan;
+      this.gfRailLeftSprite.alpha = railAlpha;
+    }
+    if (this.gfRailRightSprite) {
+      this.gfRailRightSprite.tint = THEME.cyan;
+      this.gfRailRightSprite.alpha = railAlpha;
+    }
+
+    if (is25d) {
+      this.gfStreakContainer.visible = true;
+      this.gfBpArrowContainer.visible = false;
+
+      for (const s of this.gfStreaks) {
+        // Pure deterministic upward wrap across [arenaMinYPx, arenaMaxYPx]
+        const raw = (s.phase + (visualSimTime * s.speedPx) / shaftH) % 1;
+        const cycle = raw < 0 ? raw + 1 : raw;
+        const sy = this.arenaMaxYPx - cycle * shaftH;
+        const sx = this.arenaMinXPx + s.xNorm * shaftW;
+        const edgeFade = Math.sin(cycle * Math.PI);
+        s.sprite.visible = true;
+        s.sprite.position.set(sx, sy);
+        s.sprite.scale.set(s.scaleX, s.scaleY);
+        s.sprite.tint = s.colorSlot === 0 ? THEME.cyan : 0x2dd4bf;
+        s.sprite.alpha = (0.28 + 0.52 * edgeFade) * (0.85 + 0.15 * flipPulse);
+      }
+    } else {
+      this.gfStreakContainer.visible = false;
+      this.gfBpArrowContainer.visible = true;
+
+      const arrowSpeedPx = 220;
+      for (const a of this.gfArrows) {
+        const raw = (a.phase + (visualSimTime * arrowSpeedPx) / shaftH) % 1;
+        const cycle = raw < 0 ? raw + 1 : raw;
+        const ax = a.isLeft ? this.arenaMinXPx + 26 : this.arenaMaxXPx - 26;
+        const ay = this.arenaMaxYPx - cycle * shaftH;
+        const edgeFade = Math.sin(cycle * Math.PI);
+        a.sprite.visible = true;
+        a.sprite.position.set(ax, ay);
+        a.sprite.tint = THEME.cyan;
+        a.sprite.alpha = 0.35 + 0.6 * edgeFade;
+      }
     }
   }
 

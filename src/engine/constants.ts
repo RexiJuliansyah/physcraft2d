@@ -15,6 +15,7 @@ import type {
   CameraKeyframeType,
   CameraMode,
   FollowWeightKey,
+  GravityFlipRuleParams,
   RuleConfigEntry,
   RuleId,
   RuleStackConfig,
@@ -148,6 +149,60 @@ export function encodeBlackHoleParams(
   };
 }
 
+export const GRAVITY_FLIP_LIMITS = {
+  onsetTime: { min: 0, max: 120, step: 1 },
+  intervalSec: { min: 6, max: 45, step: 1 },
+  flipDurationSec: { min: 2, max: 12, step: 0.5 },
+  warningSec: { min: 1.0, max: 3.0, step: 0.5 },
+  flipStrength: { min: 0.6, max: 1.6, step: 0.1 },
+} as const;
+
+export const DEFAULT_GRAVITY_FLIP_PARAMS: Readonly<GravityFlipRuleParams> = {
+  onsetTime: 12,
+  intervalSec: 14,
+  flipDurationSec: 4.5,
+  warningSec: 2.0,
+  flipStrength: 1.0,
+};
+
+export function decodeGravityFlipParams(params: Record<string, number>): GravityFlipRuleParams {
+  const L = GRAVITY_FLIP_LIMITS;
+  const readNum = (key: string, fallback: number): number => {
+    const raw = params[key];
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+  };
+
+  const onsetTime = clamp(
+    readNum('onsetTime', DEFAULT_GRAVITY_FLIP_PARAMS.onsetTime),
+    L.onsetTime.min,
+    L.onsetTime.max,
+  );
+  const intervalSec = clamp(
+    readNum('intervalSec', DEFAULT_GRAVITY_FLIP_PARAMS.intervalSec),
+    L.intervalSec.min,
+    L.intervalSec.max,
+  );
+  // Enforce strictly <= intervalSec - 2.5 so a normal phase always exists
+  const maxDur = Math.min(L.flipDurationSec.max, Math.max(L.flipDurationSec.min, intervalSec - 2.5));
+  const flipDurationSec = clamp(
+    readNum('flipDurationSec', DEFAULT_GRAVITY_FLIP_PARAMS.flipDurationSec),
+    L.flipDurationSec.min,
+    maxDur,
+  );
+  const warningSec = clamp(
+    readNum('warningSec', DEFAULT_GRAVITY_FLIP_PARAMS.warningSec),
+    L.warningSec.min,
+    L.warningSec.max,
+  );
+  const flipStrength = clamp(
+    readNum('flipStrength', DEFAULT_GRAVITY_FLIP_PARAMS.flipStrength),
+    L.flipStrength.min,
+    L.flipStrength.max,
+  );
+
+  return { onsetTime, intervalSec, flipDurationSec, warningSec, flipStrength };
+}
+
 export const RULE_CATALOG: readonly RuleMetadata[] = [
   {
     id: 'rising-lava',
@@ -207,6 +262,19 @@ export const RULE_CATALOG: readonly RuleMetadata[] = [
       { key: 'coreRadius', label: 'Core Radius', min: 18, max: 56, step: 2, defaultValue: 28, unit: 'px' },
       { key: 'mode', label: 'Mode', min: 0, max: 1, step: 1, defaultValue: 0, unit: '' },
       { key: 'drift', label: 'Drift', min: 0, max: 1, step: 1, defaultValue: 1, unit: '' },
+    ],
+  },
+  {
+    id: 'gravityFlip',
+    label: 'Gravity Flip',
+    accentHex: '#06B6D4',
+    defaultEnabled: false,
+    params: [
+      { key: 'onsetTime', label: 'Onset', min: 0, max: 120, step: 1, defaultValue: 12, unit: 's' },
+      { key: 'intervalSec', label: 'Interval', min: 6, max: 45, step: 1, defaultValue: 14, unit: 's' },
+      { key: 'flipDurationSec', label: 'Duration', min: 2, max: 12, step: 0.5, defaultValue: 4.5, unit: 's' },
+      { key: 'warningSec', label: 'Warning', min: 1.0, max: 3.0, step: 0.5, defaultValue: 2.0, unit: 's' },
+      { key: 'flipStrength', label: 'Strength', min: 0.6, max: 1.6, step: 0.1, defaultValue: 1.0, unit: 'x' },
     ],
   },
 ];
@@ -326,6 +394,14 @@ export function sanitizeRuleEntry(entry: RuleConfigEntry): RuleConfigEntry {
         entry.id === 'blackHole' && (p.key === 'mode' || p.key === 'drift')
           ? Math.round(clamped)
           : clamped;
+    }
+    if (entry.id === 'gravityFlip') {
+      const decoded = decodeGravityFlipParams(params);
+      params['onsetTime'] = decoded.onsetTime;
+      params['intervalSec'] = decoded.intervalSec;
+      params['flipDurationSec'] = decoded.flipDurationSec;
+      params['warningSec'] = decoded.warningSec;
+      params['flipStrength'] = decoded.flipStrength;
     }
   }
   return { id: entry.id, enabled: entry.enabled, params };
