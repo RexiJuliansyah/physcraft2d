@@ -1,4 +1,4 @@
-import type { AspectRatio, ExportProfileId } from '../engine/types';
+import type { AspectRatio, AudioConfig, ExportProfileId } from '../engine/types';
 
 export interface ExportProfile {
   readonly id: ExportProfileId;
@@ -138,4 +138,14 @@ export async function resolveAudioConfig(
 export function formatExportFilename(seed: number, profileId: ExportProfileId): string {
   const safeProfile = profileId.replace(/:/g, '-');
   return `physcraft-${seed}-${safeProfile}.mp4`;
+}
+
+/** Companion Remotion metadata filename with the exact same basename as the exported `.mp4`. */
+export function formatExportMetaFilename(mp4Filename: string): string {
+  return mp4Filename.replace(/\.mp4$/i, '') + '.meta.json';
+}
+
+/** True when studio audio is muted (`!audioEnabled`) or effective volume is 0. */
+export function isExportAudioMuted(audioEnabled: boolean, audioConfig: AudioConfig): boolean {
+  return !audioEnabled || audioConfig.masterVolume <= 0;
 }

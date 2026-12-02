@@ -11,9 +11,16 @@ import { SimulationEngine } from '../src/engine/SimulationEngine';
 import {
   EXPORT_PROFILES,
   formatExportFilename,
+  formatExportMetaFilename,
+  isExportAudioMuted,
   resolveAudioConfig,
   resolveVideoConfig,
 } from '../src/export/ExportProfiles';
+import {
+  ExportTelemetryCollector,
+  extractStageHazards,
+  formatHexColor,
+} from '../src/export/ExportMetadata';
 import {
   runWebCodecsExport,
   type ExportProgressSnapshot,
@@ -21,24 +28,33 @@ import {
 } from '../src/export/WebCodecsExporter';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
 import { RuleRegistry } from '../src/rules/RulePlugin';
-import type { BrandingConfig, SimConfig } from '../src/engine/types';
+import type { Arena, BrandingConfig, SimConfig } from '../src/engine/types';
 
 function createMockRenderTarget(): ExportRenderTarget & {
   beginCalls: number;
   renderCalls: number;
   lastBranding: BrandingConfig | null;
+  lastCleanExport: boolean | undefined;
 } {
   const state = {
     canvas: {} as HTMLCanvasElement,
     beginCalls: 0,
     renderCalls: 0,
     lastBranding: null as BrandingConfig | null,
+    lastCleanExport: undefined as boolean | undefined,
     setFx() {},
     setBranding(branding: BrandingConfig) {
       state.lastBranding = branding;
     },
-    beginExportSession() {
+    beginExportSession(
+      _w: number,
+      _h: number,
+      _scene: SimulationEngine,
+      _cam: unknown,
+      options?: { readonly cleanExport?: boolean },
+    ) {
       state.beginCalls += 1;
+      state.lastCleanExport = options?.cleanExport;
     },
     notifyElimination() {},
     notifyStageBanner() {},
@@ -497,5 +513,282 @@ describe('WebCodecsExporter Orchestration (VRAM Safety, Keyframes, Abort & Seed 
     const types = rec.cues.map((c) => c.cue.type);
     expect(types).toContain('sawDeploy');
     expect(types.filter((t) => t === 'sawSlice')).toHaveLength(4);
+  });
+});
+
+describe('Remotion Export Enhancements (Mute-Aware, Clean Export, .meta.json)', () => {
+  it('computes companion .meta.json filenames, hex colors, and mute detection accurately', () => {
+    expect(formatExportMetaFilename('physcraft-9421-1080p-16-9.mp4')).toBe(
+      'physcraft-9421-1080p-16-9.meta.json',
+    );
+    expect(formatExportMetaFilename('physcraft-9421-shorts-9-16.mp4')).toBe(
+      'physcraft-9421-shorts-9-16.meta.json',
+    );
+    expect(formatHexColor(0x22d3ee)).toBe('#22d3ee');
+    expect(formatHexColor(0x0000ff)).toBe('#0000ff');
+
+    expect(isExportAudioMuted(false, { ...DEFAULT_AUDIO_CONFIG, masterVolume: 80 })).toBe(true);
+    expect(isExportAudioMuted(true, { ...DEFAULT_AUDIO_CONFIG, masterVolume: 0 })).toBe(true);
+    expect(isExportAudioMuted(true, { ...DEFAULT_AUDIO_CONFIG, masterVolume: 50 })).toBe(false);
+  });
+
+  it('extracts active stage hazards deterministically for Remotion hook generation', () => {
+    const fakeArena = {
+      pistons: [{}],
+      sawblades: [],
+      windZones: [],
+      closingWalls: [],
+      lavaZones: [{}],
+      blackHoles: [{}],
+      laserBeams: [{}],
+      suddenDeathGates: [{}],
+      kinematics: [],
+      boostPads: [],
+      conveyorBelts: [],
+      conveyorSpeed: 0,
+    } as unknown as Arena;
+
+    expect(extractStageHazards(fakeArena)).toEqual([
+      'pistons',
+      'lavaZones',
+      'blackHoles',
+      'laserBeams',
+      'suddenDeathGates',
+    ]);
+  });
+
+  it('skips audio probing/encoding when muted, forwards cleanExport, and emits full .meta.json', async () => {
+    const target = createMockRenderTarget();
+    let probeAudioCalls = 0;
+    let createAudioEncoderCalls = 0;
+    let renderAudioCalls = 0;
+    let encodeAudioCalls = 0;
+
+    class MockEncodedVideoChunk {
+      readonly type: 'key' | 'delta';
+      readonly timestamp: number;
+      readonly duration = 16667;
+      readonly byteLength = 16;
+      constructor(type: 'key' | 'delta', timestamp: number) {
+        this.type = type;
+        this.timestamp = timestamp;
+      }
+      copyTo(dest: BufferSource): void {
+        const view = new Uint8Array(
+          ArrayBuffer.isView(dest) ? dest.buffer : dest,
+          ArrayBuffer.isView(dest) ? dest.byteOffset : 0,
+          16,
+        );
+        view.fill(0x22);
+      }
+    }
+
+    const prevEVC = (globalThis as Record<string, unknown>)['EncodedVideoChunk'];
+    (globalThis as Record<string, unknown>)['EncodedVideoChunk'] = MockEncodedVideoChunk;
+
+    const phases: ExportProgressSnapshot['phase'][] = [];
+    let lastWarning: string | null = null;
+
+    let result: Awaited<ReturnType<typeof runWebCodecsExport>>;
+    try {
+      result = await runWebCodecsExport(
+        {
+          profileId: '1080p-16:9',
+          durationMode: 'fixed',
+          fixedDurationSec: 1, // 60 frames: fast fixed run with no winner yet
+          maxDurationSec: 30,
+          outroFrames: 30,
+          simConfig: {
+            ...DEFAULT_SIM_CONFIG,
+            seed: 4242,
+            count: 12,
+            appendages: { legged: false, miniWheel: false, wings: false },
+          },
+          cameraConfig: { ...DEFAULT_CAMERA_CONFIG },
+          fx: {
+            visualTheme: 'industrial25d',
+            eyeExpressions: true,
+            showRanksAndNames: true,
+            killFeedOverlay: true,
+            neonMotionTrails: true,
+            screenShake: true,
+          },
+          audioConfig: { ...DEFAULT_AUDIO_CONFIG, masterVolume: 85 },
+          audioMuted: true,
+          cleanExport: true,
+          exportMetadata: true,
+          branding: { ...DEFAULT_BRANDING_CONFIG },
+        },
+        target,
+        new AbortController().signal,
+        (snap) => {
+          phases.push(snap.phase);
+          if (snap.warning) lastWarning = snap.warning;
+        },
+        {
+          checkWebCodecs: () => true,
+          checkAudioEncoder: () => true,
+          probeVideo: (p) =>
+            Promise.resolve({
+              codec: 'avc1.640028',
+              width: p.width,
+              height: p.height,
+              bitrate: p.bitrate,
+              framerate: 60,
+            }),
+          probeAudio: () => {
+            probeAudioCalls += 1;
+            return Promise.resolve({
+              codec: 'mp4a.40.2',
+              sampleRate: 48_000,
+              numberOfChannels: 2,
+              bitrate: 192_000,
+            });
+          },
+          createAudioEncoder: (init) => {
+            createAudioEncoderCalls += 1;
+            return new AudioEncoder(init);
+          },
+          renderAudio: (...args) => {
+            renderAudioCalls += 1;
+            return Promise.resolve(args as unknown as AudioBuffer);
+          },
+          encodeAudio: () => {
+            encodeAudioCalls += 1;
+            return Promise.resolve();
+          },
+          createVideoEncoder: (init) => {
+            let encodedCount = 0;
+            const enc = {
+              state: 'configured',
+              encodeQueueSize: 0,
+              configure() {},
+              encode(_frame: VideoFrame, opts?: VideoEncoderEncodeOptions) {
+                const ts = Math.round((encodedCount * 1_000_000) / 60);
+                const fakeChunk = new MockEncodedVideoChunk(
+                  opts?.keyFrame ? 'key' : 'delta',
+                  ts,
+                ) as unknown as EncodedVideoChunk;
+                const meta: EncodedVideoChunkMetadata =
+                  encodedCount === 0
+                    ? {
+                        decoderConfig: {
+                          codec: 'avc1.640028',
+                          codedWidth: 1920,
+                          codedHeight: 1080,
+                          description: new Uint8Array([
+                            1, 100, 0, 40, 255, 225, 0, 4, 103, 100, 0, 40, 1, 0, 2, 104, 238,
+                          ]),
+                        },
+                      }
+                    : {};
+                encodedCount += 1;
+                init.output(fakeChunk, meta);
+              },
+              flush: () => Promise.resolve(),
+              close() {
+                enc.state = 'closed';
+              },
+            };
+            return enc as unknown as VideoEncoder;
+          },
+          createVideoFrame: () => ({ close() {} }) as unknown as VideoFrame,
+        },
+      );
+    } finally {
+      if (prevEVC === undefined) {
+        delete (globalThis as Record<string, unknown>)['EncodedVideoChunk'];
+      } else {
+        (globalThis as Record<string, unknown>)['EncodedVideoChunk'] = prevEVC;
+      }
+    }
+
+    // 1. Mute-aware bypass assertions
+    expect(probeAudioCalls).toBe(0);
+    expect(createAudioEncoderCalls).toBe(0);
+    expect(renderAudioCalls).toBe(0);
+    expect(encodeAudioCalls).toBe(0);
+    expect(phases).not.toContain('audio');
+    expect(lastWarning).toBeNull();
+    expect(result?.hasAudio).toBe(false);
+    expect(result?.audioMuted).toBe(true);
+
+    // 2. Clean Export assertions
+    expect(target.lastCleanExport).toBe(true);
+    expect(result?.cleanExport).toBe(true);
+
+    // 3. Companion .meta.json schema & live-survivor podium fallback assertions
+    expect(result?.metaFilename).toBe('physcraft-4242-1080p-16-9.meta.json');
+    expect(result?.metadataBlob).not.toBeNull();
+    const meta = result?.metadata;
+    expect(meta?.version).toBe(1);
+    expect(meta?.video.cleanExport).toBe(true);
+    expect(meta?.video.hasAudio).toBe(false);
+    expect(meta?.video.audioMuted).toBe(true);
+    expect(meta?.video.totalFrames).toBe(60);
+    expect(meta?.stage.source).toBe('preset');
+    expect(meta?.stage.hazards).toContain('spinners');
+    expect(meta?.winner).toBeNull();
+    expect(meta?.podium).toHaveLength(3);
+    expect(meta?.podium.every((p) => p.status === 'alive' && p.t === null)).toBe(true);
+    expect(meta?.podium.every((p) => /^#[0-9a-f]{6}$/.test(p.color))).toBe(true);
+
+    // Timeline sampled every 0.25s (frames 0, 15, 30, 45) + final frame (59)
+    expect(meta?.timeline.map((s) => s.t)).toEqual([0, 0.25, 0.5, 0.75, 0.983]);
+    expect(meta?.timeline[0]?.alive).toBe(12);
+    expect(meta?.timeline[0]?.eliminated).toBe(0);
+    expect(meta?.timeline[0]?.top3).toHaveLength(3);
+  });
+
+  it('handles zero-collision runs cleanly with firstHitSec === null', () => {
+    const collector = new ExportTelemetryCollector(4);
+    const fakeArena = {
+      presetId: 'abyssal-plunge' as const,
+      label: 'Empty Test',
+      orientation: 'vertical' as const,
+      conveyorSpeed: 0,
+      finishLineX: null,
+      bounds: { minX: 0, minY: 0, maxX: 20, maxY: 40 },
+      spawn: { minX: 2, minY: 2, maxX: 18, maxY: 8 },
+      spawnZones: [],
+      finishGates: [],
+      gateZoneY: 30,
+      statics: [],
+      kinematics: [],
+      pistons: [],
+      boostPads: [],
+      conveyorBelts: [],
+      sawblades: [],
+      windZones: [],
+      closingWalls: [],
+      preStep() {},
+    };
+    const meta = collector.finalize({
+      filename: 'physcraft-1-1080p-16-9.mp4',
+      metaFilename: 'physcraft-1-1080p-16-9.meta.json',
+      profileId: '1080p-16:9',
+      aspectRatio: '16:9',
+      width: 1920,
+      height: 1080,
+      totalFrames: 15,
+      outroFramesRendered: 0,
+      hasAudio: false,
+      audioMuted: true,
+      cleanExport: true,
+      durationMode: 'fixed',
+      simConfig: DEFAULT_SIM_CONFIG,
+      cameraConfig: DEFAULT_CAMERA_CONFIG,
+      visualTheme: 'industrial25d',
+      branding: DEFAULT_BRANDING_CONFIG,
+      arena: fakeArena,
+      entities: [],
+      aliveCount: 0,
+      simTime: 0.25,
+      winner: null,
+      ranking: [],
+    });
+    expect(meta.simulation.firstHitSec).toBeNull();
+    expect(meta.simulation.totalCollisions).toBe(0);
+    expect(meta.stage.hazards).toEqual([]);
   });
 });

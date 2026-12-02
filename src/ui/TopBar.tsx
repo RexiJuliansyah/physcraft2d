@@ -528,8 +528,8 @@ export function TopBar() {
             }}
             title={
               audioEnabled
-                ? 'Studio Audio ON (M) — MP4 export audio stays enabled'
-                : 'Studio Audio Muted (M) — MP4 export audio stays enabled'
+                ? 'Studio Audio ON (M) — Exports Video + Audio'
+                : 'Studio Audio Muted (M) — Exports Video-Only MP4'
             }
             aria-label={audioEnabled ? 'Mute studio audio' : 'Unmute studio audio'}
             aria-pressed={!audioEnabled}

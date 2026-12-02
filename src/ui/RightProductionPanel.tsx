@@ -16,7 +16,7 @@ import {
   CAMERA_LIMITS,
   DEFAULT_BRANDING_CONFIG,
 } from '../engine/constants';
-import { EXPORT_PROFILE_LIST } from '../export/ExportProfiles';
+import { EXPORT_PROFILE_LIST, isExportAudioMuted } from '../export/ExportProfiles';
 import { useStudioStore } from '../store/studioStore';
 import { SectionCard, SliderControl, ToggleRow } from './controls';
 import type {
@@ -64,9 +64,13 @@ export function RightProductionPanel() {
   const commitBranding = useStudioStore((s) => s.commitBranding);
   const audio = useStudioStore((s) => s.audio);
   const setAudioParam = useStudioStore((s) => s.setAudioParam);
+  const audioEnabled = useStudioStore((s) => s.audioEnabled);
+  const cleanExport = useStudioStore((s) => s.cleanExport);
   const bgFileInputRef = useRef<HTMLInputElement>(null);
 
   if (!open) return null;
+
+  const exportAudioMuted = isExportAudioMuted(audioEnabled, audio);
 
   return (
     <aside className="flex w-[300px] min-w-[280px] shrink-0 flex-col border-l border-border-subtle bg-bg-panel">
@@ -221,6 +225,21 @@ export function RightProductionPanel() {
             <div className="flex items-center justify-between">
               <span className="text-text-muted">Fixed Timestep</span>
               <span className="text-accent-lime">1/60s [Locked]</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-text-muted">Audio Track</span>
+              <span
+                data-testid="panel-audio-track-status"
+                className={exportAudioMuted ? 'text-accent-amber' : 'text-accent-lime'}
+              >
+                {exportAudioMuted ? 'Video-Only (Muted)' : '48kHz AAC'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-text-muted">Export HUD</span>
+              <span className={cleanExport ? 'text-cyan-300' : 'text-slate-300'}>
+                {cleanExport ? 'Clean Footage' : 'In-Canvas HUD'}
+              </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-text-muted">Frame Buffer</span>

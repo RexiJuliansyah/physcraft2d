@@ -110,6 +110,7 @@ export class PixiRenderer {
   private exploreCamera: EditorCameraState | null = null;
   private editorPreviewView: SimulationView | null = null;
   private editorModeActive = false;
+  private exportCleanMode = false;
 
   // Peak-clamped, cooldown-gated micro screen shake (applied ONLY to worldContainer, never hudContainer)
   private readonly shake = new ScreenShakeController();
@@ -189,6 +190,10 @@ export class PixiRenderer {
 
   get height(): number {
     return this.app.renderer.height;
+  }
+
+  get isHudVisible(): boolean {
+    return this.hudContainer.visible;
   }
 
   /** Bind a fresh simulation run (after engine reset). Always restores HUD & creatures cleanly. */
@@ -359,12 +364,14 @@ export class PixiRenderer {
    * Prepares the single WebGL2 canvas for deterministic offline export.
    * Guardrail #1: explicitly enforces `resolution = 1` so backing store === exact profile pixels.
    * Guardrail #2: clears all stale live-preview visual state (HUD, trails, splashes, shake) before Frame 0.
+   * When `options.cleanExport` is true, hides `hudContainer` and skips all HUD syncing/toasts for pure footage.
    */
   beginExportSession(
     width: number,
     height: number,
     exportScene: SimulationView,
     exportCamera: AutoDirectorCamera,
+    options?: { readonly cleanExport?: boolean },
   ): void {
     if (!this.initialized || this.disposed) return;
     this.app.renderer.resize(width, height, 1);
@@ -372,6 +379,8 @@ export class PixiRenderer {
     this.hud.resize(width, height);
     this.setScene(exportScene, exportCamera);
     this.hud.setBranding(this.branding);
+    this.exportCleanMode = Boolean(options?.cleanExport);
+    this.hudContainer.visible = !this.exportCleanMode;
   }
 
   /** Restores preview resolution, aspect ratio, and live simulation visuals after export or cancel. */
@@ -381,6 +390,8 @@ export class PixiRenderer {
     liveCamera: AutoDirectorCamera,
   ): void {
     if (!this.initialized || this.disposed) return;
+    this.exportCleanMode = false;
+    this.hudContainer.visible = !this.editorModeActive;
     this.aspect = previewAspect;
     const res = ASPECT_RESOLUTION[previewAspect];
     this.app.renderer.resize(res.width, res.height, 1);
@@ -521,7 +532,9 @@ export class PixiRenderer {
     aliveCount = 100,
   ): void {
     this.trails.clearEntity(entityId);
-    this.hud.pushElimination(name, colorHex, reason, simTime);
+    if (!this.exportCleanMode) {
+      this.hud.pushElimination(name, colorHex, reason, simTime);
+    }
     if (spawnVisualFx) {
       const lavaDir = this.scene?.hazards.lavaDirection ?? 'bottom';
       if (reason === 'crushed') {
@@ -559,7 +572,9 @@ export class PixiRenderer {
     isHeavyEscalation = false,
     allowShake = true,
   ): void {
-    this.hud.pushStageBanner(label, simTime);
+    if (!this.exportCleanMode) {
+      this.hud.pushStageBanner(label, simTime);
+    }
     if (allowShake) {
       this.triggerShake(
         computeMilestoneShakeTrauma(isHeavyEscalation ? 'heavyStage' : 'stage'),
@@ -635,16 +650,18 @@ export class PixiRenderer {
       this.creatures.sync(scene, alpha);
       this.sparks.sync(dtRenderSec);
       this.hazards.sync(scene, alpha, dtRenderSec);
-      this.hud.sync(
-        scene,
-        {
-          offsetX: this.worldContainer.x,
-          offsetY: this.worldContainer.y,
-          scale: this.worldContainer.scale.x,
-        },
-        alpha,
-        this.fx,
-      );
+      if (!this.exportCleanMode) {
+        this.hud.sync(
+          scene,
+          {
+            offsetX: this.worldContainer.x,
+            offsetY: this.worldContainer.y,
+            scale: this.worldContainer.scale.x,
+          },
+          alpha,
+          this.fx,
+        );
+      }
     }
     this.app.renderer.render(this.app.stage);
   }

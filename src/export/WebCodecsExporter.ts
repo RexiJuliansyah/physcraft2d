@@ -26,11 +26,13 @@ import {
   EXPORT_FPS,
   EXPORT_PROFILES,
   formatExportFilename,
+  formatExportMetaFilename,
   isAudioEncoderAvailable,
   isWebCodecsAvailable,
   resolveAudioConfig,
   resolveVideoConfig,
 } from './ExportProfiles';
+import { ExportTelemetryCollector, type ExportMetadataV1 } from './ExportMetadata';
 
 export type ExportDurationMode = 'winner' | 'fixed';
 
@@ -58,12 +60,15 @@ export interface ExportProgressSnapshot {
   readonly error: string | null;
   readonly resultSummary: {
     readonly filename: string;
+    readonly metaFilename: string | null;
     readonly totalFrames: number;
     readonly durationSec: number;
     readonly sizeMb: number;
     readonly width: number;
     readonly height: number;
     readonly hasAudio: boolean;
+    readonly audioMuted: boolean;
+    readonly cleanExport: boolean;
     readonly winnerName: string | null;
   } | null;
 }
@@ -82,6 +87,12 @@ export interface ExportRequest {
   readonly cameraKeyframes?: readonly CameraKeyframe[];
   readonly fx: RenderFx;
   readonly audioConfig: AudioConfig;
+  /** When true (studio muted or volume 0), skips audio probing, capture, synthesis, and AAC muxing. */
+  readonly audioMuted?: boolean;
+  /** When true, hides ALL in-engine HUD/overlays in exported frames for pure Remotion footage. */
+  readonly cleanExport?: boolean;
+  /** When true (default), collects and returns Remotion-ready `<basename>.meta.json` payload. */
+  readonly exportMetadata?: boolean;
   readonly branding: BrandingConfig;
 }
 
@@ -94,7 +105,12 @@ export interface ExportResult {
   readonly width: number;
   readonly height: number;
   readonly hasAudio: boolean;
+  readonly audioMuted: boolean;
+  readonly cleanExport: boolean;
   readonly winnerName: string | null;
+  readonly metadata: ExportMetadataV1 | null;
+  readonly metaFilename: string | null;
+  readonly metadataBlob: Blob | null;
 }
 
 /** Minimal renderer contract required by WebCodecsExporter (enables headless unit testing). */
@@ -107,6 +123,7 @@ export interface ExportRenderTarget {
     height: number,
     exportScene: SimulationEngine,
     exportCamera: AutoDirectorCamera,
+    options?: { readonly cleanExport?: boolean },
   ): void;
   notifyElimination(
     entityId: number,
@@ -229,6 +246,10 @@ export async function runWebCodecsExport(
 
   const profile = EXPORT_PROFILES[req.profileId];
   const filename = formatExportFilename(req.simConfig.seed, profile.id);
+  const metaFilename = formatExportMetaFilename(filename);
+  const audioMuted = Boolean(req.audioMuted) || req.audioConfig.masterVolume <= 0;
+  const cleanExport = req.cleanExport ?? false;
+  const exportMetadata = req.exportMetadata ?? true;
   const startedAtMs = performance.now();
 
   const estimatedMaxFrames =
@@ -238,6 +259,7 @@ export async function runWebCodecsExport(
 
   let warning: string | null = null;
   let encodedVideoBytes = 0;
+  let hasAudio = false;
 
   const emitProgress = (
     phase: ExportPhase,
@@ -248,7 +270,8 @@ export async function runWebCodecsExport(
   ): void => {
     const elapsedSec = Math.max(0.001, (performance.now() - startedAtMs) / 1000);
     const ratio = estTotal > 0 ? Math.min(1, renderedFrames / estTotal) : 0;
-    let progressPct = Math.round(ratio * 88);
+    const renderWeight = hasAudio ? 88 : 94;
+    let progressPct = Math.round(ratio * renderWeight);
     if (phase === 'probing') progressPct = 2;
     else if (phase === 'audio') progressPct = 92;
     else if (phase === 'muxing') progressPct = 97;
@@ -291,20 +314,22 @@ export async function runWebCodecsExport(
 
   const probeAudio = deps.probeAudio ?? resolveAudioConfig;
   let audioConfig: AudioEncoderConfig | null = null;
-  if (checkAudioEnc() && req.audioConfig.masterVolume > 0) {
-    audioConfig = await probeAudio();
-    if (!audioConfig) {
-      warning = 'AAC AudioEncoder unsupported on this browser — exporting video-only MP4.';
+  if (!audioMuted) {
+    if (checkAudioEnc()) {
+      audioConfig = await probeAudio();
+      if (!audioConfig) {
+        warning = 'AAC AudioEncoder unsupported on this browser — exporting video-only MP4.';
+      }
+    } else {
+      warning = 'WebCodecs AudioEncoder unavailable — exporting video-only MP4.';
     }
-  } else if (req.audioConfig.masterVolume > 0 && !checkAudioEnc()) {
-    warning = 'WebCodecs AudioEncoder unavailable — exporting video-only MP4.';
   }
   if (signal.aborted) {
     emitProgress('cancelled', 0, estimatedMaxFrames, 'stable');
     return null;
   }
 
-  const hasAudio = audioConfig !== null;
+  hasAudio = audioConfig !== null;
 
   // 2. Configure mp4-muxer (ArrayBufferTarget + fastStart: 'in-memory')
   const target = new ArrayBufferTarget();
@@ -379,10 +404,12 @@ export async function runWebCodecsExport(
   exportCamera.setConfig(req.cameraConfig);
   exportCamera.setKeyframes(req.cameraKeyframes ?? []);
 
-  const cueRecorder = new AudioCueRecorder();
+  const cueRecorder = hasAudio ? new AudioCueRecorder() : null;
+  const telemetry = exportMetadata ? new ExportTelemetryCollector(exportEngine.entities.length) : null;
+  let currentFrameIndex = 0;
   let currentOutputTimeSec = 0;
 
-  // Bind isolated export engine events to renderer visual FX & cueRecorder (exact output time!)
+  // Bind isolated export engine events to renderer visual FX, cueRecorder, and Remotion telemetry
   const unsubEvents = [
     exportEngine.events.on('collision', (ev) => {
       if (ev.impulse >= 11) {
@@ -392,57 +419,58 @@ export async function runWebCodecsExport(
       if (shakeTrauma > 0) {
         renderer.triggerShake(shakeTrauma, 'collision');
       }
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordCollision(currentOutputTimeSec, ev.impulse, ev.radius ?? 0.3);
       }
+      telemetry?.recordCollision(currentFrameIndex, exportEngine.simTime, ev.impulse);
     }),
     exportEngine.events.on('blackHoleSlingshot', (ev) => {
       renderer.notifyBlackHoleSlingshot?.(ev.x, ev.y, ev.speed, exportEngine.tick);
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordBlackHoleSlingshot(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('gravityFlipPhaseChanged', (ev) => {
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordGravityFlipPhase(currentOutputTimeSec, ev.phase, ev.prevPhase);
       }
     }),
     exportEngine.events.on('pistonSlam', (ev) => {
       renderer.notifyPistonSlam?.(ev.pistonId, ev.x, ev.y, ev.width, exportEngine.tick);
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordPistonSlam(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('boostPadHit', (ev) => {
       renderer.notifyBoostPadHit?.(ev.padId, ev.x, ev.y, ev.dirX, ev.dirY, exportEngine.tick);
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordBoostPadHit(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('laserPhaseChanged', (ev) => {
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordLaserPhase(currentOutputTimeSec, ev.phase, ev.prevPhase);
       }
     }),
     exportEngine.events.on('laserDeflect', (ev) => {
       renderer.notifyLaserDeflect?.(ev.x, ev.y, ev.nx, ev.ny, ev.colorHex, exportEngine.tick);
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordLaserDeflect(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('sawbladeDeploy', () => {
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordSawDeploy(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('windGustHit', (ev) => {
       renderer.notifyWindGustHit?.(ev.x, ev.y, ev.dirX, ev.dirY, exportEngine.tick);
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordWindGust(currentOutputTimeSec);
       }
     }),
     exportEngine.events.on('closingWallsEngaged', () => {
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordClosingWallEngage(currentOutputTimeSec);
       }
     }),
@@ -458,9 +486,19 @@ export async function runWebCodecsExport(
         true,
         exportEngine.aliveCount,
       );
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordElimination(currentOutputTimeSec, ev.reason);
       }
+      telemetry?.recordElimination(
+        currentFrameIndex,
+        exportEngine.simTime,
+        ev.entityId,
+        ev.name,
+        ev.colorHex,
+        ev.reason,
+        ev.tick,
+        exportEngine.aliveCount,
+      );
     }),
     exportEngine.events.on('stageChanged', (ev) => {
       renderer.notifyStageBanner(ev.label, exportEngine.simTime, ev.triggerSlowMo, true);
@@ -468,14 +506,26 @@ export async function runWebCodecsExport(
       if (ev.triggerSlowMo) {
         exportCamera.triggerSlowMo();
       }
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordStageChanged(currentOutputTimeSec, ev.stage);
       }
+      telemetry?.recordStageBanner(currentFrameIndex, exportEngine.simTime, ev.label);
     }),
     exportEngine.events.on('winnerFound', () => {
       renderer.triggerShake(computeMilestoneShakeTrauma('winner'), 'milestone');
-      if (hasAudio) {
+      if (cueRecorder) {
         cueRecorder.recordWinnerFound(currentOutputTimeSec);
+      }
+      if (telemetry && exportEngine.winner) {
+        telemetry.recordWinner(
+          currentFrameIndex,
+          exportEngine.simTime,
+          exportEngine.winner,
+          exportEngine.arena,
+          exportEngine.aliveCount,
+          exportEngine.entities,
+          exportEngine.getRanking(),
+        );
       }
     }),
   ];
@@ -484,11 +534,14 @@ export async function runWebCodecsExport(
     // Guardrails #1 & #2: exact pixel resolution = 1 & full visual state reset before Frame 0
     renderer.setFx(req.fx);
     renderer.setBranding(req.branding);
-    renderer.beginExportSession(profile.width, profile.height, exportEngine, exportCamera);
+    renderer.beginExportSession(profile.width, profile.height, exportEngine, exportCamera, {
+      cleanExport,
+    });
 
     let frameIndex = 0;
     let visualStepAccum = 0;
     let outroRemaining = -1;
+    let outroFramesRendered = 0;
     let estTotalFrames = estimatedMaxFrames;
 
     // 4. Deterministic Offline Video Render Loop (decoupled from requestAnimationFrame)
@@ -499,6 +552,7 @@ export async function runWebCodecsExport(
         if (outroRemaining < 0 && frameIndex >= estimatedMaxFrames) break;
       }
 
+      currentFrameIndex = frameIndex;
       currentOutputTimeSec = frameIndex / EXPORT_FPS;
       let renderAlpha = 1;
 
@@ -508,6 +562,7 @@ export async function runWebCodecsExport(
           estTotalFrames = frameIndex + req.outroFrames;
         }
         outroRemaining -= 1;
+        outroFramesRendered += 1;
         renderAlpha = 1;
       } else if (frameIndex > 0) {
         // Mirror 1x + 0.25x Auto Slow-Mo stepping verbatim without mutating physics dt = 1/60s
@@ -528,8 +583,21 @@ export async function runWebCodecsExport(
         }
       }
 
+      // Sample Remotion HUD timeline & lead-change telemetry on exact output video timestamps
+      if (telemetry) {
+        telemetry.onFrame(
+          frameIndex,
+          exportEngine.simTime,
+          exportCamera.isSlowMoActive,
+          exportEngine.entities,
+          exportEngine.aliveCount,
+          exportEngine.getRanking(),
+          exportEngine.winner,
+        );
+      }
+
       // Sample continuous lava rumble envelope on exact output timeline
-      if (hasAudio) {
+      if (cueRecorder) {
         const h = exportEngine.hazards;
         const lavaFront = h.lavaFront ?? h.lavaY;
         let proximity01 = 0;
@@ -589,8 +657,8 @@ export async function runWebCodecsExport(
     const totalFrames = frameIndex;
     const durationSec = totalFrames / EXPORT_FPS;
 
-    // 5. Offline Synchronized Audio Synthesis & AAC Encoding Pass
-    if (hasAudio && audioEncoder && totalFrames > 0) {
+    // 5. Offline Synchronized Audio Synthesis & AAC Encoding Pass (completely bypassed when muted)
+    if (hasAudio && audioEncoder && cueRecorder && totalFrames > 0) {
       emitProgress('audio', totalFrames, totalFrames, 'stable');
       await yieldMacrotask();
 
@@ -624,6 +692,36 @@ export async function runWebCodecsExport(
 
     muxer.finalize();
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
+    const metadata = telemetry
+      ? telemetry.finalize({
+          filename,
+          metaFilename,
+          profileId: profile.id,
+          aspectRatio: profile.aspectRatio,
+          width: profile.width,
+          height: profile.height,
+          totalFrames,
+          outroFramesRendered,
+          hasAudio,
+          audioMuted,
+          cleanExport,
+          durationMode: req.durationMode,
+          simConfig: req.simConfig,
+          cameraConfig: req.cameraConfig,
+          visualTheme: req.fx.visualTheme,
+          branding: req.branding,
+          arena: exportEngine.arena,
+          entities: exportEngine.entities,
+          aliveCount: exportEngine.aliveCount,
+          simTime: exportEngine.simTime,
+          winner: exportEngine.winner,
+          ranking: exportEngine.getRanking(),
+        })
+      : null;
+    const metadataBlob = metadata
+      ? new Blob([JSON.stringify(metadata, null, 2)], { type: 'application/json' })
+      : null;
+
     const result: ExportResult = {
       blob,
       filename,
@@ -633,18 +731,26 @@ export async function runWebCodecsExport(
       width: profile.width,
       height: profile.height,
       hasAudio,
+      audioMuted,
+      cleanExport,
       winnerName: exportEngine.winner?.name ?? null,
+      metadata,
+      metaFilename: metadata ? metaFilename : null,
+      metadataBlob,
     };
 
     emitProgress('done', totalFrames, totalFrames, 'stable', {
       resultSummary: {
         filename: result.filename,
+        metaFilename: result.metaFilename,
         totalFrames: result.totalFrames,
         durationSec: result.durationSec,
         sizeMb: result.bytes / (1024 * 1024),
         width: result.width,
         height: result.height,
         hasAudio: result.hasAudio,
+        audioMuted: result.audioMuted,
+        cleanExport: result.cleanExport,
         winnerName: result.winnerName,
       },
     });

@@ -4,18 +4,24 @@ import {
   CheckCircle2,
   Circle,
   Clapperboard,
+  Download,
+  FileJson2,
   Film,
   Loader2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { studioController } from '../controller/StudioController';
 import {
   EXPORT_FPS,
   EXPORT_PROFILE_LIST,
+  isExportAudioMuted,
   isWebCodecsAvailable,
 } from '../export/ExportProfiles';
 import type { ExportDurationMode, ExportPhase, FrameBufferStatus } from '../export/WebCodecsExporter';
 import { useStudioStore } from '../store/studioStore';
+import { ToggleRow } from './controls';
 
 function formatSeconds(sec: number): string {
   const s = Math.max(0, Math.round(sec));
@@ -62,6 +68,12 @@ export function ExportModal() {
   const count = useStudioStore((s) => s.simConfig.count);
   const exportProfileId = useStudioStore((s) => s.exportProfileId);
   const setExportProfileId = useStudioStore((s) => s.setExportProfileId);
+  const audioEnabled = useStudioStore((s) => s.audioEnabled);
+  const audio = useStudioStore((s) => s.audio);
+  const cleanExport = useStudioStore((s) => s.cleanExport);
+  const setCleanExport = useStudioStore((s) => s.setCleanExport);
+  const exportMetadataJson = useStudioStore((s) => s.exportMetadataJson);
+  const setExportMetadataJson = useStudioStore((s) => s.setExportMetadataJson);
 
   const [durationMode, setDurationMode] = useState<ExportDurationMode>('winner');
   const [fixedDurationSec, setFixedDurationSec] = useState<number>(10);
@@ -71,6 +83,7 @@ export function ExportModal() {
   if (!open) return null;
 
   const webCodecsReady = isWebCodecsAvailable();
+  const audioMuted = isExportAudioMuted(audioEnabled, audio);
   const isTerminal =
     progress !== null &&
     (progress.phase === 'done' || progress.phase === 'cancelled' || progress.phase === 'error');
@@ -84,6 +97,8 @@ export function ExportModal() {
       fixedDurationSec: Math.max(2, Math.min(600, fixedDurationSec)),
       maxDurationSec: Math.max(30, Math.min(900, maxDurationSec)),
       outroFrames: Math.round(outroSec * EXPORT_FPS),
+      cleanExport,
+      exportMetadata: exportMetadataJson,
     });
   };
 
@@ -286,13 +301,80 @@ export function ExportModal() {
                 )}
               </div>
 
+              {/* Post-Production / Remotion Pipeline Options */}
+              <div className="space-y-2.5 rounded-lg border border-border-subtle bg-bg-card p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-display text-[11px] font-semibold tracking-wider text-text-secondary uppercase">
+                    Post-Production &amp; Audio
+                  </span>
+                  <span
+                    data-testid="export-audio-mode-badge"
+                    title={
+                      audioMuted
+                        ? 'Studio audio is muted — audio capture, synthesis, and AAC muxing will be skipped'
+                        : 'Studio audio is active — exporting synchronized 48 kHz AAC stereo audio'
+                    }
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                      audioMuted
+                        ? 'border-accent-amber/45 bg-accent-amber/15 text-accent-amber'
+                        : 'border-accent-lime/40 bg-accent-lime/10 text-accent-lime'
+                    }`}
+                  >
+                    {audioMuted ? (
+                      <VolumeX className="h-3 w-3" />
+                    ) : (
+                      <Volume2 className="h-3 w-3" />
+                    )}
+                    <span>{audioMuted ? 'Video-Only (Muted)' : 'Video + Audio'}</span>
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="space-y-0.5">
+                    <ToggleRow
+                      label="Clean Export (Pure Footage — No HUD)"
+                      checked={cleanExport}
+                      onChange={setCleanExport}
+                      title="Hide leaderboard, eliminated counter, reticle, hazard banners, watermark, and winner card in exported MP4 frames"
+                    />
+                    <p className="text-[10px] text-text-muted">
+                      Hides all burned-in HUD, banners, watermark &amp; winner card for Remotion overlays.
+                    </p>
+                  </div>
+
+                  <div className="space-y-0.5 border-t border-border-subtle/70 pt-2">
+                    <ToggleRow
+                      label="Export metadata (.meta.json)"
+                      checked={exportMetadataJson}
+                      onChange={setExportMetadataJson}
+                      title="Auto-download companion <basename>.meta.json with winner, podium, highlights & 0.25s HUD timeline"
+                    />
+                    <p className="text-[10px] text-text-muted">
+                      Auto-downloads companion <span className="font-mono text-slate-300">.meta.json</span> with podium, highlights &amp; 0.25s HUD timeline.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
               {/* Determinism Summary */}
               <div className="rounded-lg border border-border-subtle bg-bg-header/70 px-3 py-2 text-[11px] text-text-secondary">
                 Renders <span className="font-mono text-slate-200">{count}</span> creatures from
                 tick <span className="font-mono text-slate-200">0</span> at locked{' '}
-                <span className="font-mono text-accent-lime">1/60s</span> with synchronized{' '}
-                <span className="font-mono text-slate-200">48 kHz AAC</span> audio and In-Canvas
-                HUD. Live preview resumes cleanly afterward.
+                <span className="font-mono text-accent-lime">1/60s</span> —{' '}
+                <span className={`font-mono ${audioMuted ? 'text-accent-amber' : 'text-slate-200'}`}>
+                  {audioMuted ? 'Video-Only (Muted)' : '48 kHz AAC'}
+                </span>
+                ,{' '}
+                <span className="font-mono text-cyan-300">
+                  {cleanExport ? 'Pure Footage (No HUD)' : 'In-Canvas HUD'}
+                </span>
+                {exportMetadataJson ? (
+                  <>
+                    {' '}
+                    + <span className="font-mono text-slate-200">.meta.json</span>
+                  </>
+                ) : null}
+                . Live preview resumes cleanly afterward.
               </div>
             </>
           ) : null}
@@ -390,8 +472,32 @@ export function ExportModal() {
                     {progress.resultSummary.width}×{progress.resultSummary.height} • 60.00 FPS •{' '}
                     {progress.resultSummary.durationSec.toFixed(2)}s •{' '}
                     {progress.resultSummary.sizeMb.toFixed(2)} MB •{' '}
-                    {progress.resultSummary.hasAudio ? 'H.264 + AAC' : 'H.264 (Video-only)'}
+                    {progress.resultSummary.hasAudio
+                      ? 'H.264 + AAC'
+                      : progress.resultSummary.audioMuted
+                        ? 'H.264 (Video-Only • Muted)'
+                        : 'H.264 (Video-Only)'}{' '}
+                    • {progress.resultSummary.cleanExport ? 'Pure Footage' : 'In-Canvas HUD'}
                   </div>
+                  {progress.resultSummary.metaFilename ? (
+                    <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-300">
+                      <span className="flex min-w-0 items-center gap-1.5 truncate">
+                        <FileJson2 className="h-3.5 w-3.5 shrink-0 text-accent-cyan" />
+                        <span className="truncate">{progress.resultSummary.metaFilename}</span>
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="download-meta-json-btn"
+                        onClick={() => {
+                          studioController.downloadLastExportMeta();
+                        }}
+                        className="flex shrink-0 items-center gap-1 rounded border border-accent-cyan/45 bg-accent-cyan/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 transition-colors hover:bg-accent-cyan/25"
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>.meta.json</span>
+                      </button>
+                    </div>
+                  ) : null}
                   {progress.resultSummary.winnerName ? (
                     <div className="text-cyan-300">
                       Winner: {progress.resultSummary.winnerName}

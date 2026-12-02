@@ -51,22 +51,25 @@ export type AudioKey = keyof AudioConfig;
 
 const PERF_BUFFER_SIZE = 60;
 const STORAGE_KEY_AUDIO_ENABLED = 'physcraft.audioEnabled';
+const STORAGE_KEY_CLEAN_EXPORT = 'physcraft.cleanExport';
+const STORAGE_KEY_EXPORT_METADATA = 'physcraft.exportMetadataJson';
 
-function loadAudioEnabledPref(): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) return true;
+function loadBoolPref(key: string, defaultValue: boolean): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return defaultValue;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY_AUDIO_ENABLED);
+    const raw = window.localStorage.getItem(key);
     if (raw === 'false' || raw === '0') return false;
-    return true;
+    if (raw === 'true' || raw === '1') return true;
+    return defaultValue;
   } catch {
-    return true;
+    return defaultValue;
   }
 }
 
-function saveAudioEnabledPref(enabled: boolean): void {
+function saveBoolPref(key: string, value: boolean): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY_AUDIO_ENABLED, enabled ? 'true' : 'false');
+    window.localStorage.setItem(key, value ? 'true' : 'false');
   } catch {
     // Ignore storage quota / private mode failures
   }
@@ -172,7 +175,7 @@ export interface StudioState {
   bgImage: BgImageConfig;
   bgImageName: string | null;
   audio: AudioConfig;
-  /** Live studio monitor audio toggle (persisted in localStorage, strictly outside SimConfig & MP4 export). */
+  /** Studio audio toggle (persisted in localStorage; muting also exports Video-Only MP4). */
   audioEnabled: boolean;
   branding: BrandingConfig;
   autoSaveLocal: boolean;
@@ -184,6 +187,10 @@ export interface StudioState {
   exportModalOpen: boolean;
   isExporting: boolean;
   exportProgress: ExportProgressSnapshot | null;
+  /** Hide all in-engine HUD/overlays during MP4 export for pure Remotion footage (default true). */
+  cleanExport: boolean;
+  /** Auto-export companion `<basename>.meta.json` alongside `.mp4` (default true). */
+  exportMetadataJson: boolean;
 
   // ---- Batch Seed Hunter UI Slice (strictly out of SimConfig — never marks isDirty) ----
   seedHunterModalOpen: boolean;
@@ -255,6 +262,8 @@ export interface StudioState {
   setExportModalOpen: (open: boolean) => void;
   setIsExporting: (exporting: boolean) => void;
   setExportProgress: (progress: ExportProgressSnapshot | null) => void;
+  setCleanExport: (enabled: boolean) => void;
+  setExportMetadataJson: (enabled: boolean) => void;
 
   // ---- Seed Hunter UI Actions ----
   setSeedHunterModalOpen: (open: boolean) => void;
@@ -309,7 +318,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   bgImage: sanitizeBgImageConfig(bootBundle.bgImage),
   bgImageName: null,
   audio: { ...bootBundle.audio },
-  audioEnabled: loadAudioEnabledPref(),
+  audioEnabled: loadBoolPref(STORAGE_KEY_AUDIO_ENABLED, true),
   branding: sanitizeBrandingConfig(bootBundle.branding),
   autoSaveLocal: stored.autoSave,
   statusToast: null,
@@ -319,6 +328,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   exportModalOpen: false,
   isExporting: false,
   exportProgress: null,
+  cleanExport: loadBoolPref(STORAGE_KEY_CLEAN_EXPORT, true),
+  exportMetadataJson: loadBoolPref(STORAGE_KEY_EXPORT_METADATA, true),
 
   seedHunterModalOpen: false,
   isHuntingSeeds: false,
@@ -693,6 +704,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ exportProgress });
   },
 
+  setCleanExport: (cleanExport) => {
+    saveBoolPref(STORAGE_KEY_CLEAN_EXPORT, cleanExport);
+    set({ cleanExport });
+  },
+
+  setExportMetadataJson: (exportMetadataJson) => {
+    saveBoolPref(STORAGE_KEY_EXPORT_METADATA, exportMetadataJson);
+    set({ exportMetadataJson });
+  },
+
   setSeedHunterModalOpen: (seedHunterModalOpen) => {
     set((s) => ({
       seedHunterModalOpen,
@@ -723,13 +744,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   setAudioEnabled: (audioEnabled) => {
-    saveAudioEnabledPref(audioEnabled);
+    saveBoolPref(STORAGE_KEY_AUDIO_ENABLED, audioEnabled);
     set({ audioEnabled });
   },
 
   toggleAudioEnabled: () => {
     const next = !get().audioEnabled;
-    saveAudioEnabledPref(next);
+    saveBoolPref(STORAGE_KEY_AUDIO_ENABLED, next);
     set({ audioEnabled: next });
   },
 

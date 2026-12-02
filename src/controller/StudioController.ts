@@ -14,6 +14,7 @@ import {
 import { PRNG } from '../engine/PRNG';
 import { ensureRapierInit } from '../engine/rapierInit';
 import { SimulationEngine } from '../engine/SimulationEngine';
+import { isExportAudioMuted } from '../export/ExportProfiles';
 import {
   runWebCodecsExport,
   type ExportDurationMode,
@@ -97,6 +98,8 @@ export interface StartExportOptions {
   readonly fixedDurationSec: number;
   readonly maxDurationSec: number;
   readonly outroFrames: number;
+  readonly cleanExport?: boolean;
+  readonly exportMetadata?: boolean;
 }
 
 export interface StartSeedHuntOptions {
@@ -132,6 +135,8 @@ class StudioControllerImpl {
   private pendingSeedLoadAfterHunt: { readonly seed: number; readonly openExport: boolean } | null =
     null;
   private activeBlobUrls = new Set<string>();
+  private metaDownloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastExportMeta: { readonly blob: Blob; readonly filename: string } | null = null;
   private mountGeneration = 0;
   private bgRequestSeq = 0;
   private keyframeSeq = 0;
@@ -366,6 +371,8 @@ class StudioControllerImpl {
       this.huntAbort = null;
     }
     this.pendingSeedLoadAfterHunt = null;
+    this.clearPendingMetaDownload();
+    this.lastExportMeta = null;
     this.revokeAllBlobUrls();
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -515,7 +522,7 @@ class StudioControllerImpl {
     useStudioStore.getState().setSpeed(speed);
   }
 
-  /** Toggle live studio monitor audio (never alters SimConfig, isDirty, or offline MP4 export audio). */
+  /** Toggle studio audio (muting also switches MP4 export to faster Video-Only mode). */
   toggleAudioEnabled(): void {
     const store = useStudioStore.getState();
     const next = !store.audioEnabled;
@@ -1139,6 +1146,8 @@ class StudioControllerImpl {
   closeExportModal(): void {
     const store = useStudioStore.getState();
     if (store.isExporting) return; // Require explicit Cancel Export while running
+    this.clearPendingMetaDownload();
+    this.lastExportMeta = null;
     this.revokeAllBlobUrls();
     store.setExportModalOpen(false);
     store.setExportProgress(null);
@@ -1148,9 +1157,17 @@ class StudioControllerImpl {
     this.exportAbort?.abort();
   }
 
+  /** Manual fallback download for the most recently exported `.meta.json` (fresh user gesture). */
+  downloadLastExportMeta(): boolean {
+    if (!this.lastExportMeta) return false;
+    this.triggerBlobDownload(this.lastExportMeta.blob, this.lastExportMeta.filename);
+    return true;
+  }
+
   /**
    * Detaches live preview `rAF`, runs isolated deterministic WebCodecs MP4 export,
-   * auto-downloads `.mp4`, and guarantees full preview restoration inside `finally`.
+   * auto-downloads `.mp4` (and staggered `.meta.json` when enabled), and guarantees full
+   * preview restoration inside `finally`.
    */
   async startExport(options: StartExportOptions): Promise<void> {
     if (!this.engine || !this.renderer || this.exportAbort !== null || this.huntAbort !== null) {
@@ -1163,6 +1180,11 @@ class StudioControllerImpl {
     const liveEngine = this.engine;
     const renderer = this.renderer;
 
+    // Snapshot mute, Clean Export, and metadata preferences once before export begins
+    const audioMuted = isExportAudioMuted(store.audioEnabled, store.audio);
+    const cleanExport = options.cleanExport ?? store.cleanExport;
+    const exportMetadata = options.exportMetadata ?? store.exportMetadataJson;
+
     // 1. Terminate pre-bake worker & cancel any active seek, detach live rAF & silence rumble
     this.clearPrebakeDebounce();
     this.prebaker.cancel(false);
@@ -1173,6 +1195,8 @@ class StudioControllerImpl {
       this.rafId = null;
     }
     this.audio?.updateRumble(false, 0, 0, false);
+    this.clearPendingMetaDownload();
+    this.lastExportMeta = null;
     this.revokeAllBlobUrls();
 
     const abortController = new AbortController();
@@ -1196,6 +1220,9 @@ class StudioControllerImpl {
           cameraKeyframes: store.cameraKeyframes,
           fx: { ...store.fx },
           audioConfig: store.audio,
+          audioMuted,
+          cleanExport,
+          exportMetadata,
           branding: sanitizeBrandingConfig(store.branding),
         },
         renderer,
@@ -1206,10 +1233,21 @@ class StudioControllerImpl {
       );
 
       if (result) {
-        this.triggerMp4Download(result.blob, result.filename);
+        this.triggerBlobDownload(result.blob, result.filename);
+        if (exportMetadata && result.metadataBlob && result.metaFilename) {
+          const metaBlob = result.metadataBlob;
+          const metaFilename = result.metaFilename;
+          this.lastExportMeta = { blob: metaBlob, filename: metaFilename };
+          // Stagger companion `.meta.json` download slightly so Chromium registers both cleanly
+          this.metaDownloadTimer = setTimeout(() => {
+            this.metaDownloadTimer = null;
+            this.triggerBlobDownload(metaBlob, metaFilename);
+          }, 180);
+        }
+        const metaNote = exportMetadata && result.metaFilename ? ' + .meta.json' : '';
         this.showToast(
           'ok',
-          `Exported ${result.filename} (${(result.bytes / (1024 * 1024)).toFixed(2)} MB).`,
+          `Exported ${result.filename}${metaNote} (${(result.bytes / (1024 * 1024)).toFixed(2)} MB).`,
         );
       }
     } catch (err) {
@@ -1232,7 +1270,7 @@ class StudioControllerImpl {
       this.exportAbort = null;
       useStudioStore.getState().setIsExporting(false);
 
-      // Guardrail #1 & #5: always restore preview canvas, live engine scene, and rAF loop cleanly
+      // Guardrail #1 & #5: always restore preview canvas, live engine scene, HUD visibility, and rAF loop cleanly
       const latest = useStudioStore.getState();
       const restoredAspect = latest.aspectRatio || previewAspect;
       if (this.renderer === renderer && this.engine === liveEngine) {
@@ -1257,20 +1295,30 @@ class StudioControllerImpl {
     }
   }
 
-  /** Guardrail #5: triggers download and revokes object URL cleanly so MP4 buffers aren't pinned. */
-  private triggerMp4Download(blob: Blob, filename: string): void {
+  private clearPendingMetaDownload(): void {
+    if (this.metaDownloadTimer !== null) {
+      clearTimeout(this.metaDownloadTimer);
+      this.metaDownloadTimer = null;
+    }
+  }
+
+  /** Guardrail #5: triggers download via a temporary DOM anchor and revokes object URL cleanly. */
+  private triggerBlobDownload(blob: Blob, filename: string): void {
     const url = URL.createObjectURL(blob);
     this.activeBlobUrls.add(url);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     setTimeout(() => {
       if (this.activeBlobUrls.has(url)) {
         URL.revokeObjectURL(url);
         this.activeBlobUrls.delete(url);
       }
-    }, 10_000);
+    }, 15_000);
   }
 
   private revokeAllBlobUrls(): void {
