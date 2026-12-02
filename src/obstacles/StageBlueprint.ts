@@ -5,8 +5,12 @@
 import {
   CONVEYOR_SPEED_MAX,
   CONVEYOR_SPEED_MIN,
+  MAX_BLACK_HOLES,
   MAX_CLOSING_WALLS,
+  MAX_LASER_BEAMS,
+  MAX_LAVA_ZONES,
   MAX_SAWBLADES,
+  MAX_SUDDEN_DEATH_GATES,
   MAX_WIND_ZONES,
   STAGE_BLUEPRINT_VERSION,
   STAGE_LIMITS,
@@ -17,6 +21,9 @@ import type {
   BoostPadObstacle,
   Bounds,
   ConveyorBeltObstacle,
+  GravityShiftDirection,
+  LavaZoneDirection,
+  LavaZoneMode,
   PistonMotionProfile,
   StageFinishGate,
   StaticObstacleShape,
@@ -95,6 +102,82 @@ export interface StageClosingWallBlueprint {
   readonly onsetTime?: number;
 }
 
+export interface LavaZoneSpec {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly mode: LavaZoneMode;
+  readonly direction?: LavaZoneDirection;
+  readonly riseSpeed?: number;
+  readonly maxRise?: number;
+  readonly onsetTime?: number;
+}
+
+export interface BlackHoleSpec {
+  readonly id: number;
+  readonly centerX: number;
+  readonly centerY: number;
+  readonly pullRadius: number;
+  readonly killRadius: number;
+  readonly strength: number;
+  readonly onsetTime?: number;
+}
+
+export interface LaserBeamSpec {
+  readonly id: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly angle: number;
+  readonly length: number;
+  readonly sweepAngle?: number;
+  readonly sweepSpeed?: number;
+  readonly onsetTime?: number;
+  readonly pulseIntervalSec?: number;
+  readonly dutyCycle?: number;
+}
+
+export interface SuddenDeathGateSpec {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly angle: number;
+  readonly onsetTime: number;
+  readonly closeDuration: number;
+}
+
+export interface StageInfectionRuleSpec {
+  readonly enabled: boolean;
+  readonly initialInfected?: number;
+  readonly speedBoost?: number;
+}
+
+export interface StageSizeGrowthRuleSpec {
+  readonly enabled: boolean;
+  readonly growthPerBounce?: number;
+  readonly maxRadius?: number;
+  readonly cooldownMs?: number;
+}
+
+export interface StageGravityFlipRuleSpec {
+  readonly enabled: boolean;
+  readonly onsetTime?: number;
+  readonly intervalSec?: number;
+  readonly flipDurationSec?: number;
+  readonly warningSec?: number;
+  readonly flipStrength?: number;
+  readonly shiftDir?: GravityShiftDirection;
+}
+
+export interface StageGlobalRulesSpec {
+  readonly infection?: StageInfectionRuleSpec;
+  readonly sizeGrowth?: StageSizeGrowthRuleSpec;
+  readonly gravityFlip?: StageGravityFlipRuleSpec;
+}
+
 /**
  * Versioned, 100% JSON-serializable stage specification.
  * All spatial coordinates and dimensions are in world meters (`[0..width] × [0..height]`).
@@ -126,6 +209,16 @@ export interface StageBlueprint {
   readonly sawblades: readonly StageSawbladeBlueprint[];
   readonly windZones: readonly StageWindZoneBlueprint[];
   readonly closingWalls: readonly StageClosingWallBlueprint[];
+  /** Optional backward-compatible stage-placed Lava Zones (`0–16`). */
+  readonly lavaZones?: readonly LavaZoneSpec[];
+  /** Optional backward-compatible stage-placed Black Hole singularities (`0–8`). */
+  readonly blackHoles?: readonly BlackHoleSpec[];
+  /** Optional backward-compatible stage-placed Laser Sweeper beams (`0–12`). */
+  readonly laserBeams?: readonly LaserBeamSpec[];
+  /** Optional backward-compatible stage-placed Sudden Death Gates (`0–4`). */
+  readonly suddenDeathGates?: readonly SuddenDeathGateSpec[];
+  /** Optional persisted global-only rules applied on `▶ TEST RUN` / JSON import. */
+  readonly stageRules?: StageGlobalRulesSpec;
 }
 
 export type StageBlueprintParseResult =
@@ -511,6 +604,237 @@ function sanitizeFinishGate(
   };
 }
 
+function sanitizeLavaZone(
+  raw: unknown,
+  fallbackId: number,
+  width: number,
+  height: number,
+): LavaZoneSpec | null {
+  if (!isRecord(raw)) return null;
+  const x = raw['x'];
+  const y = raw['y'];
+  if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) {
+    return null;
+  }
+  const mode: LavaZoneMode = raw['mode'] === 'rising' ? 'rising' : 'static';
+  const dirRaw = raw['direction'];
+  const direction: LavaZoneDirection | undefined =
+    dirRaw === 'right' ? 'right' : dirRaw === 'up' ? 'up' : mode === 'rising' ? 'up' : undefined;
+  const riseSpeedRaw = raw['riseSpeed'];
+  const riseSpeed =
+    typeof riseSpeedRaw === 'number' && Number.isFinite(riseSpeedRaw)
+      ? clamp(riseSpeedRaw, 0.1, 15)
+      : mode === 'rising'
+        ? 1.8
+        : undefined;
+  const maxRiseRaw = raw['maxRise'];
+  const maxRise =
+    typeof maxRiseRaw === 'number' && Number.isFinite(maxRiseRaw)
+      ? clamp(maxRiseRaw, 0, Math.max(width, height))
+      : mode === 'rising'
+        ? Math.min(24, height * 0.5)
+        : undefined;
+  const onsetRaw = raw['onsetTime'];
+  const onsetTime =
+    typeof onsetRaw === 'number' && Number.isFinite(onsetRaw) ? clamp(onsetRaw, 0, 300) : undefined;
+
+  return {
+    id: Math.max(0, Math.round(finiteNum(raw['id'], fallbackId))),
+    x: clamp(x, 0, width),
+    y: clamp(y, 0, height),
+    width: clamp(finiteNum(raw['width'], 12), 1.0, width + 4),
+    height: clamp(finiteNum(raw['height'], 3.0), 0.6, height + 4),
+    mode,
+    ...(direction !== undefined ? { direction } : {}),
+    ...(riseSpeed !== undefined ? { riseSpeed } : {}),
+    ...(maxRise !== undefined ? { maxRise } : {}),
+    ...(onsetTime !== undefined ? { onsetTime } : {}),
+  };
+}
+
+function sanitizeBlackHole(
+  raw: unknown,
+  fallbackId: number,
+  width: number,
+  height: number,
+): BlackHoleSpec | null {
+  if (!isRecord(raw)) return null;
+  const cx = raw['centerX'];
+  const cy = raw['centerY'];
+  if (typeof cx !== 'number' || !Number.isFinite(cx) || typeof cy !== 'number' || !Number.isFinite(cy)) {
+    return null;
+  }
+  const pullRadius = clamp(finiteNum(raw['pullRadius'], 6.5), 1.2, 32);
+  const killRadius = clamp(finiteNum(raw['killRadius'], 0.9), 0.25, Math.max(0.25, pullRadius - 0.4));
+  const onsetRaw = raw['onsetTime'];
+  const onsetTime =
+    typeof onsetRaw === 'number' && Number.isFinite(onsetRaw) ? clamp(onsetRaw, 0, 300) : undefined;
+  return {
+    id: Math.max(0, Math.round(finiteNum(raw['id'], fallbackId))),
+    centerX: clamp(cx, 0.5, width - 0.5),
+    centerY: clamp(cy, 0.5, height - 0.5),
+    pullRadius,
+    killRadius,
+    strength: clamp(finiteNum(raw['strength'], 1.8), 0.2, 6.0),
+    ...(onsetTime !== undefined ? { onsetTime } : {}),
+  };
+}
+
+function sanitizeLaserBeam(
+  raw: unknown,
+  fallbackId: number,
+  width: number,
+  height: number,
+): LaserBeamSpec | null {
+  if (!isRecord(raw)) return null;
+  const ox = raw['originX'];
+  const oy = raw['originY'];
+  if (typeof ox !== 'number' || !Number.isFinite(ox) || typeof oy !== 'number' || !Number.isFinite(oy)) {
+    return null;
+  }
+  const maxDim = Math.hypot(width, height);
+  const sweepAngleRaw = raw['sweepAngle'];
+  const sweepAngle =
+    typeof sweepAngleRaw === 'number' && Number.isFinite(sweepAngleRaw)
+      ? clamp(sweepAngleRaw, 0, Math.PI)
+      : undefined;
+  const sweepSpeedRaw = raw['sweepSpeed'];
+  const sweepSpeed =
+    typeof sweepSpeedRaw === 'number' && Number.isFinite(sweepSpeedRaw)
+      ? clamp(sweepSpeedRaw, 0, 10)
+      : undefined;
+  const onsetRaw = raw['onsetTime'];
+  const onsetTime =
+    typeof onsetRaw === 'number' && Number.isFinite(onsetRaw) ? clamp(onsetRaw, 0, 300) : undefined;
+  const pulseRaw = raw['pulseIntervalSec'];
+  const pulseIntervalSec =
+    typeof pulseRaw === 'number' && Number.isFinite(pulseRaw) ? clamp(pulseRaw, 0, 30) : undefined;
+  const dutyRaw = raw['dutyCycle'];
+  const dutyCycle =
+    typeof dutyRaw === 'number' && Number.isFinite(dutyRaw) ? clamp(dutyRaw, 0.15, 1.0) : undefined;
+
+  return {
+    id: Math.max(0, Math.round(finiteNum(raw['id'], fallbackId))),
+    originX: clamp(ox, 0, width),
+    originY: clamp(oy, 0, height),
+    angle: cleanZero(finiteNum(raw['angle'], 0)),
+    length: clamp(finiteNum(raw['length'], 18), 1.5, maxDim),
+    ...(sweepAngle !== undefined ? { sweepAngle } : {}),
+    ...(sweepSpeed !== undefined ? { sweepSpeed } : {}),
+    ...(onsetTime !== undefined ? { onsetTime } : {}),
+    ...(pulseIntervalSec !== undefined ? { pulseIntervalSec } : {}),
+    ...(dutyCycle !== undefined ? { dutyCycle } : {}),
+  };
+}
+
+function sanitizeSuddenDeathGate(
+  raw: unknown,
+  fallbackId: number,
+  width: number,
+  height: number,
+): SuddenDeathGateSpec | null {
+  if (!isRecord(raw)) return null;
+  const x = raw['x'];
+  const y = raw['y'];
+  if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) {
+    return null;
+  }
+  return {
+    id: Math.max(0, Math.round(finiteNum(raw['id'], fallbackId))),
+    x: clamp(x, 0.5, width - 0.5),
+    y: clamp(y, 0.5, height - 0.5),
+    width: clamp(finiteNum(raw['width'], 14), 2.0, Math.max(width, height)),
+    height: clamp(finiteNum(raw['height'], 1.8), 0.6, 8.0),
+    angle: cleanZero(finiteNum(raw['angle'], 0)),
+    onsetTime: clamp(finiteNum(raw['onsetTime'], 20), 0, 300),
+    closeDuration: clamp(finiteNum(raw['closeDuration'], 10), 0.5, 120),
+  };
+}
+
+function sanitizeStageRules(raw: unknown): StageGlobalRulesSpec | undefined {
+  if (!isRecord(raw)) return undefined;
+  let infection: StageInfectionRuleSpec | undefined;
+  if (typeof raw['infection'] === 'boolean') {
+    infection = { enabled: raw['infection'] };
+  } else if (isRecord(raw['infection'])) {
+    const r = raw['infection'];
+    const initInf = r['initialInfected'];
+    const spd = r['speedBoost'];
+    infection = {
+      enabled: typeof r['enabled'] === 'boolean' ? r['enabled'] : true,
+      ...(typeof initInf === 'number' && Number.isFinite(initInf)
+        ? { initialInfected: Math.round(clamp(initInf, 1, 10)) }
+        : {}),
+      ...(typeof spd === 'number' && Number.isFinite(spd)
+        ? { speedBoost: Math.round(clamp(spd, 1.0, 1.5) * 100) / 100 }
+        : {}),
+    };
+  }
+
+  let sizeGrowth: StageSizeGrowthRuleSpec | undefined;
+  if (typeof raw['sizeGrowth'] === 'boolean') {
+    sizeGrowth = { enabled: raw['sizeGrowth'] };
+  } else if (isRecord(raw['sizeGrowth'])) {
+    const r = raw['sizeGrowth'];
+    const gpb = r['growthPerBounce'];
+    const maxR = r['maxRadius'];
+    const cd = r['cooldownMs'];
+    sizeGrowth = {
+      enabled: typeof r['enabled'] === 'boolean' ? r['enabled'] : true,
+      ...(typeof gpb === 'number' && Number.isFinite(gpb)
+        ? { growthPerBounce: Math.round(clamp(gpb, 0.2, 2.0) * 10) / 10 }
+        : {}),
+      ...(typeof maxR === 'number' && Number.isFinite(maxR)
+        ? { maxRadius: Math.round(clamp(maxR, 18, 48)) }
+        : {}),
+      ...(typeof cd === 'number' && Number.isFinite(cd)
+        ? { cooldownMs: Math.round(clamp(cd, 50, 500)) }
+        : {}),
+    };
+  }
+
+  let gravityFlip: StageGravityFlipRuleSpec | undefined;
+  if (typeof raw['gravityFlip'] === 'boolean') {
+    gravityFlip = { enabled: raw['gravityFlip'] };
+  } else if (isRecord(raw['gravityFlip'])) {
+    const r = raw['gravityFlip'];
+    const onset = r['onsetTime'];
+    const iv = r['intervalSec'];
+    const dur = r['flipDurationSec'];
+    const warn = r['warningSec'];
+    const str = r['flipStrength'];
+    const dir = r['shiftDir'];
+    const validDir: GravityShiftDirection | undefined =
+      dir === 'left' || dir === 'right' || dir === 'up' ? dir : undefined;
+    gravityFlip = {
+      enabled: typeof r['enabled'] === 'boolean' ? r['enabled'] : true,
+      ...(typeof onset === 'number' && Number.isFinite(onset)
+        ? { onsetTime: clamp(onset, 0, 120) }
+        : {}),
+      ...(typeof iv === 'number' && Number.isFinite(iv)
+        ? { intervalSec: clamp(iv, 6, 45) }
+        : {}),
+      ...(typeof dur === 'number' && Number.isFinite(dur)
+        ? { flipDurationSec: clamp(dur, 2, 12) }
+        : {}),
+      ...(typeof warn === 'number' && Number.isFinite(warn)
+        ? { warningSec: clamp(warn, 1.0, 3.0) }
+        : {}),
+      ...(typeof str === 'number' && Number.isFinite(str)
+        ? { flipStrength: Math.round(clamp(str, 0.6, 1.6) * 10) / 10 }
+        : {}),
+      ...(validDir !== undefined ? { shiftDir: validDir } : {}),
+    };
+  }
+
+  if (!infection && !sizeGrowth && !gravityFlip) return undefined;
+  return {
+    ...(infection ? { infection } : {}),
+    ...(sizeGrowth ? { sizeGrowth } : {}),
+    ...(gravityFlip ? { gravityFlip } : {}),
+  };
+}
+
 /**
  * Strictly validates and clamps any unknown input into a safe `StageBlueprint`.
  * Returns `null` only if the root input is not a plain object or has an unsupported version.
@@ -640,6 +964,44 @@ export function sanitizeStageBlueprint(input: unknown): StageBlueprint | null {
     }
   }
 
+  const lavaZones: LavaZoneSpec[] = [];
+  if (Array.isArray(input['lavaZones'])) {
+    for (let i = 0; i < input['lavaZones'].length && lavaZones.length < MAX_LAVA_ZONES; i++) {
+      const lz = sanitizeLavaZone(input['lavaZones'][i], i + 1, width, height);
+      if (lz) lavaZones.push(lz);
+    }
+  }
+
+  const blackHoles: BlackHoleSpec[] = [];
+  if (Array.isArray(input['blackHoles'])) {
+    for (let i = 0; i < input['blackHoles'].length && blackHoles.length < MAX_BLACK_HOLES; i++) {
+      const bh = sanitizeBlackHole(input['blackHoles'][i], i + 1, width, height);
+      if (bh) blackHoles.push(bh);
+    }
+  }
+
+  const laserBeams: LaserBeamSpec[] = [];
+  if (Array.isArray(input['laserBeams'])) {
+    for (let i = 0; i < input['laserBeams'].length && laserBeams.length < MAX_LASER_BEAMS; i++) {
+      const lb = sanitizeLaserBeam(input['laserBeams'][i], i + 1, width, height);
+      if (lb) laserBeams.push(lb);
+    }
+  }
+
+  const suddenDeathGates: SuddenDeathGateSpec[] = [];
+  if (Array.isArray(input['suddenDeathGates'])) {
+    for (
+      let i = 0;
+      i < input['suddenDeathGates'].length && suddenDeathGates.length < MAX_SUDDEN_DEATH_GATES;
+      i++
+    ) {
+      const sdg = sanitizeSuddenDeathGate(input['suddenDeathGates'][i], i + 1, width, height);
+      if (sdg) suddenDeathGates.push(sdg);
+    }
+  }
+
+  const stageRules = sanitizeStageRules(input['stageRules']);
+
   const rawConveyorSpeed = input['conveyorSpeed'];
   const conveyorSpeed =
     typeof rawConveyorSpeed === 'number' && Number.isFinite(rawConveyorSpeed)
@@ -680,15 +1042,36 @@ export function sanitizeStageBlueprint(input: unknown): StageBlueprint | null {
     sawblades,
     windZones,
     closingWalls,
+    ...(lavaZones.length > 0 ? { lavaZones } : {}),
+    ...(blackHoles.length > 0 ? { blackHoles } : {}),
+    ...(laserBeams.length > 0 ? { laserBeams } : {}),
+    ...(suddenDeathGates.length > 0 ? { suddenDeathGates } : {}),
+    ...(stageRules !== undefined ? { stageRules } : {}),
   };
 }
 
 /** Deep-clones a `StageBlueprint` via pure structural copy (bit-exact; zero float re-normalization). */
 export function cloneStageBlueprint(bp: StageBlueprint): StageBlueprint {
+  const clonedRules: StageGlobalRulesSpec | undefined = bp.stageRules
+    ? {
+        ...(bp.stageRules.infection ? { infection: { ...bp.stageRules.infection } } : {}),
+        ...(bp.stageRules.sizeGrowth ? { sizeGrowth: { ...bp.stageRules.sizeGrowth } } : {}),
+        ...(bp.stageRules.gravityFlip ? { gravityFlip: { ...bp.stageRules.gravityFlip } } : {}),
+      }
+    : undefined;
+
   return {
-    ...bp,
+    version: bp.version,
+    id: bp.id,
+    name: bp.name,
+    orientation: bp.orientation,
+    width: bp.width,
+    height: bp.height,
     spawnZones: bp.spawnZones.map((z) => ({ ...z })),
     finishGates: bp.finishGates.map((fg) => ({ ...fg })),
+    ...(bp.conveyorSpeed !== undefined ? { conveyorSpeed: bp.conveyorSpeed } : {}),
+    ...(bp.finishLineX !== undefined ? { finishLineX: bp.finishLineX } : {}),
+    ...(bp.gateZoneY !== undefined ? { gateZoneY: bp.gateZoneY } : {}),
     staticObstacles: bp.staticObstacles.map((st) => ({
       ...st,
       points: st.points.map((p) => ({ x: p.x, y: p.y })),
@@ -700,6 +1083,19 @@ export function cloneStageBlueprint(bp: StageBlueprint): StageBlueprint {
     sawblades: bp.sawblades.map((sb) => ({ ...sb })),
     windZones: bp.windZones.map((wz) => ({ ...wz })),
     closingWalls: bp.closingWalls.map((cw) => ({ ...cw })),
+    ...(bp.lavaZones && bp.lavaZones.length > 0
+      ? { lavaZones: bp.lavaZones.map((lz) => ({ ...lz })) }
+      : {}),
+    ...(bp.blackHoles && bp.blackHoles.length > 0
+      ? { blackHoles: bp.blackHoles.map((bh) => ({ ...bh })) }
+      : {}),
+    ...(bp.laserBeams && bp.laserBeams.length > 0
+      ? { laserBeams: bp.laserBeams.map((lb) => ({ ...lb })) }
+      : {}),
+    ...(bp.suddenDeathGates && bp.suddenDeathGates.length > 0
+      ? { suddenDeathGates: bp.suddenDeathGates.map((sdg) => ({ ...sdg })) }
+      : {}),
+    ...(clonedRules && Object.keys(clonedRules).length > 0 ? { stageRules: clonedRules } : {}),
   };
 }
 

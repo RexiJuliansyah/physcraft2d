@@ -6,24 +6,32 @@ import {
   Rectangle,
   Shader,
   Sprite,
+  Texture,
   TilingSprite,
   UniformGroup,
   type Renderer,
-  type Texture,
 } from 'pixi.js';
 import {
   FIXED_DT,
+  MAX_BLACK_HOLES,
   MAX_CLOSING_WALLS,
+  MAX_LASER_BEAMS,
+  MAX_LAVA_ZONES,
   MAX_SAWBLADES,
+  MAX_SUDDEN_DEATH_GATES,
   MAX_WIND_ZONES,
   PIXELS_PER_METER,
 } from '../engine/constants';
 import type {
   Arena,
+  BlackHoleObstacle,
   ClosingWallObstacle,
+  LaserBeamObstacle,
   LavaDirection,
+  LavaZoneObstacle,
   SawbladeObstacle,
   SimulationView,
+  SuddenDeathGateObstacle,
   VisualThemeId,
   WindZoneObstacle,
 } from '../engine/types';
@@ -191,6 +199,56 @@ interface ClosingWallVisualSlot {
   readonly bpLeadEdge: Sprite;
   readonly bpSpikes: TilingSprite;
   readonly bpArrows: readonly Sprite[];
+}
+
+interface StageLavaZoneVisualSlot {
+  readonly sciFiRoot: Container;
+  readonly glowHalo: Sprite;
+  readonly magmaTile: TilingSprite;
+  readonly topRim: Sprite;
+  readonly botRim: Sprite;
+  readonly leftRim: Sprite;
+  readonly rightRim: Sprite;
+  readonly bpRoot: Container;
+  readonly bpFill: Sprite;
+  readonly bpTop: TilingSprite;
+  readonly bpBot: TilingSprite;
+  readonly bpLeft: TilingSprite;
+  readonly bpRight: TilingSprite;
+}
+
+interface StageBlackHoleVisualSlot {
+  readonly root: Container;
+  readonly sciFiRoot: Container;
+  readonly haloSprite: Sprite;
+  readonly outerG: Graphics;
+  readonly innerG: Graphics;
+  readonly coreG: Graphics;
+  readonly rimG: Graphics;
+  readonly bpRoot: Container;
+  readonly bpPullG: Graphics;
+  readonly bpCoreFillG: Graphics;
+  readonly bpCoreStrokeG: Graphics;
+}
+
+interface StageGateVisualSlot {
+  readonly root: Container;
+  readonly sciFiRoot: Container;
+  readonly postLeft: Graphics;
+  readonly postRight: Graphics;
+  readonly thresholdLine: TilingSprite;
+  readonly leftJawFill: Sprite;
+  readonly leftJawStripe: TilingSprite;
+  readonly leftJawTeeth: Sprite;
+  readonly rightJawFill: Sprite;
+  readonly rightJawStripe: TilingSprite;
+  readonly rightJawTeeth: Sprite;
+  readonly bpRoot: Container;
+  readonly bpThreshold: TilingSprite;
+  readonly bpLeftJaw: Sprite;
+  readonly bpLeftEdge: Sprite;
+  readonly bpRightJaw: Sprite;
+  readonly bpRightEdge: Sprite;
 }
 
 const LAVA_VERTEX_GLSL = `
@@ -376,11 +434,20 @@ export class HazardLayer {
   private cwStrutTex: Texture | null = null;
   private cwBpHatchTex: Texture | null = null;
 
-  // Pre-allocated Industrial Laser Sweeper slots (max 2 emitters, zero per-frame redraws/allocations)
+  // Pre-allocated Industrial Laser Sweeper slots (2 rule emitters + MAX_LASER_BEAMS stage beams, zero per-frame redraws)
   private readonly laserSlots: LaserBeamVisualSlot[] = [];
   private laserBeamTex: Texture | null = null;
   private laserCoreTex: Texture | null = null;
   private laserDashTex: Texture | null = null;
+
+  // Pre-allocated Stage-Placed Lava Zones, Black Holes & Sudden Death Gates pools (zero per-frame allocations)
+  private readonly lavaZoneContainer = new Container();
+  private readonly lavaZoneSlots: StageLavaZoneVisualSlot[] = [];
+  private lzMagmaTex: Texture | null = null;
+  private readonly stageBlackHoleContainer = new Container();
+  private readonly stageBlackHoleSlots: StageBlackHoleVisualSlot[] = [];
+  private readonly stageGateContainer = new Container();
+  private readonly stageGateSlots: StageGateVisualSlot[] = [];
 
   // Pre-allocated Gravity Flip flux container inside `underGlowContainer` (strictly behind orbs & HUD)
   private readonly gravityFluxContainer = new Container();
@@ -448,20 +515,26 @@ export class HazardLayer {
     );
     this.blackHoleContainer.addChild(this.bhSciFiContainer, this.bhBlueprintContainer);
     this.windZoneContainer.visible = false;
+    this.stageBlackHoleContainer.visible = false;
     this.underGlowContainer.addChild(
       this.gravityFluxContainer,
       this.windZoneContainer,
       this.blackHoleContainer,
+      this.stageBlackHoleContainer,
     );
 
     this.bpLavaContainer.visible = false;
+    this.lavaZoneContainer.visible = false;
+    this.stageGateContainer.visible = false;
     this.sawbladeContainer.visible = false;
     this.sawbladeContainer.addChild(this.sawRailContainer, this.sawBladeContainer);
     this.closingWallContainer.visible = false;
     this.laserContainer.visible = false;
     this.container.addChild(
       this.gateG,
+      this.stageGateContainer,
       this.closingWallContainer,
+      this.lavaZoneContainer,
       this.bpLavaContainer,
       this.sawbladeContainer,
       this.laserContainer,
@@ -621,6 +694,9 @@ export class HazardLayer {
 
     // 11. Pre-build fixed 8-slot Closing / Shrinking Walls pool (Guardrail #2: canonical depthPx x spanPx)
     this.initClosingWallAssets(renderer);
+
+    // 12. Pre-build stage-placed Lava Zones (16), Black Holes (8) & Sudden Death Gates (4) pools
+    this.initStageHazardPools(renderer);
   }
 
   /**
@@ -844,7 +920,8 @@ export class HazardLayer {
 
     this.bpLavaContainer.addChild(this.bpLavaFill, this.bpLavaGlow, this.bpLavaFrontLine);
 
-    for (let i = 0; i < 2; i++) {
+    const totalLaserSlots = 2 + MAX_LASER_BEAMS;
+    for (let i = 0; i < totalLaserSlots; i++) {
       const root = new Container();
       root.visible = false;
 
@@ -1773,6 +1850,322 @@ export class HazardLayer {
     }
   }
 
+  private initStageHazardPools(renderer: Renderer): void {
+    const coreTex = this.laserCoreTex ?? Texture.WHITE;
+    const beamTex = this.laserBeamTex ?? coreTex;
+    const dashTex = this.laserDashTex ?? coreTex;
+    const stripeTex = this.cwHazardStripeTex ?? dashTex;
+    const haloTex = this.bhHaloTex ?? beamTex;
+
+    // 12a. Pre-bake tileable 128x128 molten magma crust + crack veins texture for stage Lava Zones
+    const mg = new Graphics()
+      .rect(0, 0, 128, 128)
+      .fill({ color: 0x3b0b08, alpha: 0.96 });
+    const veins: readonly (readonly [number, number, number, number, number, number])[] = [
+      [0, 18, 44, 42, 92, 22],
+      [92, 22, 128, 18, 128, 18],
+      [16, 0, 38, 64, 18, 128],
+      [82, 0, 66, 56, 98, 128],
+      [0, 86, 54, 72, 128, 86],
+      [38, 44, 68, 54, 96, 82],
+    ];
+    for (const [x0, y0, cx, cy, x1, y1] of veins) {
+      mg.moveTo(x0, y0)
+        .quadraticCurveTo(cx, cy, x1, y1)
+        .stroke({ width: 9, color: 0x9a1c0b, alpha: 0.72 });
+      mg.moveTo(x0, y0)
+        .quadraticCurveTo(cx, cy, x1, y1)
+        .stroke({ width: 4.5, color: THEME.lava, alpha: 0.92 });
+      mg.moveTo(x0, y0)
+        .quadraticCurveTo(cx, cy, x1, y1)
+        .stroke({ width: 1.8, color: 0xfef08a, alpha: 0.95 });
+    }
+    this.lzMagmaTex = renderer.generateTexture({
+      target: mg,
+      frame: new Rectangle(0, 0, 128, 128),
+      antialias: true,
+      resolution: 1,
+    });
+    mg.destroy();
+
+    for (let i = 0; i < MAX_LAVA_ZONES; i++) {
+      const sciFiRoot = new Container();
+      sciFiRoot.visible = false;
+
+      const glowHalo = new Sprite(beamTex);
+      glowHalo.anchor.set(0.5);
+      glowHalo.blendMode = 'add';
+      glowHalo.tint = THEME.lava;
+
+      const magmaTile = new TilingSprite({
+        texture: this.lzMagmaTex,
+        width: 200,
+        height: 80,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+
+      const makeRim = (): Sprite => {
+        const s = new Sprite(coreTex);
+        s.anchor.set(0.5);
+        s.blendMode = 'add';
+        return s;
+      };
+      const topRim = makeRim();
+      const botRim = makeRim();
+      const leftRim = makeRim();
+      const rightRim = makeRim();
+
+      sciFiRoot.addChild(glowHalo, magmaTile, topRim, botRim, leftRim, rightRim);
+
+      const bpRoot = new Container();
+      bpRoot.visible = false;
+      const bpFill = new Sprite(coreTex);
+      bpFill.anchor.set(0.5);
+      bpFill.tint = THEME.lavaDeep;
+      bpFill.alpha = 0.48;
+
+      const makeBpEdge = (): TilingSprite =>
+        new TilingSprite({
+          texture: dashTex,
+          width: 100,
+          height: 3.5,
+          anchor: { x: 0.5, y: 0.5 },
+        });
+      const bpTop = makeBpEdge();
+      const bpBot = makeBpEdge();
+      const bpLeft = makeBpEdge();
+      bpLeft.rotation = Math.PI * 0.5;
+      const bpRight = makeBpEdge();
+      bpRight.rotation = Math.PI * 0.5;
+
+      bpRoot.addChild(bpFill, bpTop, bpBot, bpLeft, bpRight);
+      this.lavaZoneContainer.addChild(sciFiRoot, bpRoot);
+
+      this.lavaZoneSlots.push({
+        sciFiRoot,
+        glowHalo,
+        magmaTile,
+        topRim,
+        botRim,
+        leftRim,
+        rightRim,
+        bpRoot,
+        bpFill,
+        bpTop,
+        bpBot,
+        bpLeft,
+        bpRight,
+      });
+    }
+
+    // 12b. Pre-allocate MAX_BLACK_HOLES = 8 unit-radius singularity visual slots
+    const R = BH_UNIT_RADIUS;
+    const dashCount = 32;
+    const step = (Math.PI * 2) / dashCount;
+    for (let i = 0; i < MAX_BLACK_HOLES; i++) {
+      const root = new Container();
+      root.visible = false;
+
+      const sciFiRoot = new Container();
+      const haloSprite = new Sprite(haloTex);
+      haloSprite.anchor.set(0.5);
+      haloSprite.blendMode = 'add';
+
+      const outerG = new Graphics()
+        .arc(0, 0, R * 0.96, 0.0, 1.35)
+        .stroke({ width: 3.2, color: 0xffffff, alpha: 0.42 })
+        .arc(0, 0, R * 0.96, 2.2, 3.65)
+        .stroke({ width: 3.2, color: 0xffffff, alpha: 0.38 })
+        .arc(0, 0, R * 0.72, 0.7, 2.55)
+        .stroke({ width: 2.8, color: 0xffffff, alpha: 0.54 })
+        .arc(0, 0, R * 0.72, 3.8, 5.55)
+        .stroke({ width: 2.8, color: 0xffffff, alpha: 0.5 });
+      outerG.blendMode = 'add';
+
+      const innerG = new Graphics()
+        .arc(0, 0, R * 0.95, 0.15, 1.95)
+        .stroke({ width: 4.0, color: 0xffffff, alpha: 0.68 })
+        .arc(0, 0, R * 0.95, 3.25, 5.1)
+        .stroke({ width: 4.0, color: 0xffffff, alpha: 0.65 })
+        .arc(0, 0, R * 0.74, 1.5, 3.4)
+        .stroke({ width: 3.2, color: 0xffffff, alpha: 0.8 });
+      innerG.blendMode = 'add';
+
+      const coreG = new Graphics()
+        .circle(0, 0, R)
+        .fill({ color: 0x03020a, alpha: 0.98 })
+        .circle(0, 0, R * 0.78)
+        .fill({ color: 0x010105, alpha: 1 });
+
+      const rimG = new Graphics()
+        .circle(0, 0, R * 1.12)
+        .stroke({ width: 10, color: 0xffffff, alpha: 0.28 })
+        .circle(0, 0, R * 1.02)
+        .stroke({ width: 4.5, color: 0xffffff, alpha: 0.94 });
+      rimG.blendMode = 'add';
+
+      sciFiRoot.addChild(haloSprite, outerG, innerG, coreG, rimG);
+
+      const bpRoot = new Container();
+      const bpPullG = new Graphics();
+      for (let d = 0; d < dashCount; d++) {
+        const a0 = d * step;
+        bpPullG.arc(0, 0, R, a0, a0 + step * 0.56).stroke({ width: 2.2, color: 0xffffff, alpha: 0.78 });
+      }
+      const bpCoreFillG = new Graphics().circle(0, 0, R).fill({ color: 0x03020a, alpha: 0.86 });
+      const bpCoreStrokeG = new Graphics()
+        .circle(0, 0, R)
+        .stroke({ width: 3.5, color: 0xffffff, alpha: 0.96 })
+        .moveTo(-R * 1.5, 0)
+        .lineTo(-R * 0.45, 0)
+        .moveTo(R * 0.45, 0)
+        .lineTo(R * 1.5, 0)
+        .moveTo(0, -R * 1.5)
+        .lineTo(0, -R * 0.45)
+        .moveTo(0, R * 0.45)
+        .lineTo(0, R * 1.5)
+        .stroke({ width: 2.2, color: 0xffffff, alpha: 0.82 });
+      bpRoot.addChild(bpPullG, bpCoreFillG, bpCoreStrokeG);
+
+      root.addChild(sciFiRoot, bpRoot);
+      this.stageBlackHoleContainer.addChild(root);
+      this.stageBlackHoleSlots.push({
+        root,
+        sciFiRoot,
+        haloSprite,
+        outerG,
+        innerG,
+        coreG,
+        rimG,
+        bpRoot,
+        bpPullG,
+        bpCoreFillG,
+        bpCoreStrokeG,
+      });
+    }
+
+    // 12c. Pre-allocate MAX_SUDDEN_DEATH_GATES = 4 oriented armored gate barriers
+    const makeGatePost = (): Graphics =>
+      new Graphics()
+        .roundRect(-8, -14, 16, 28, 4)
+        .fill({ color: THEME.bulkheadPanel, alpha: 1 })
+        .stroke({ width: 2, color: THEME.crimson, alpha: 0.95 })
+        .circle(0, 0, 3.5)
+        .fill({ color: 0xfda4af, alpha: 0.95 });
+
+    for (let i = 0; i < MAX_SUDDEN_DEATH_GATES; i++) {
+      const root = new Container();
+      root.visible = false;
+
+      const sciFiRoot = new Container();
+      const thresholdLine = new TilingSprite({
+        texture: dashTex,
+        width: 200,
+        height: 4,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      thresholdLine.tint = THEME.crimson;
+
+      const leftJawFill = new Sprite(coreTex);
+      leftJawFill.anchor.set(0.5);
+      leftJawFill.tint = 0x240b15;
+
+      const leftJawStripe = new TilingSprite({
+        texture: stripeTex,
+        width: 60,
+        height: 36,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      leftJawStripe.alpha = 0.72;
+
+      const leftJawTeeth = new Sprite(coreTex);
+      leftJawTeeth.anchor.set(0.5);
+      leftJawTeeth.tint = 0xfda4af;
+
+      const rightJawFill = new Sprite(coreTex);
+      rightJawFill.anchor.set(0.5);
+      rightJawFill.tint = 0x240b15;
+
+      const rightJawStripe = new TilingSprite({
+        texture: stripeTex,
+        width: 60,
+        height: 36,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      rightJawStripe.alpha = 0.72;
+
+      const rightJawTeeth = new Sprite(coreTex);
+      rightJawTeeth.anchor.set(0.5);
+      rightJawTeeth.tint = 0xfda4af;
+
+      const postLeft = makeGatePost();
+      const postRight = makeGatePost();
+
+      sciFiRoot.addChild(
+        thresholdLine,
+        leftJawFill,
+        leftJawStripe,
+        leftJawTeeth,
+        rightJawFill,
+        rightJawStripe,
+        rightJawTeeth,
+        postLeft,
+        postRight,
+      );
+
+      const bpRoot = new Container();
+      const bpThreshold = new TilingSprite({
+        texture: dashTex,
+        width: 200,
+        height: 3.5,
+        anchor: { x: 0.5, y: 0.5 },
+      });
+      bpThreshold.tint = THEME.crimson;
+
+      const bpLeftJaw = new Sprite(coreTex);
+      bpLeftJaw.anchor.set(0.5);
+      bpLeftJaw.tint = 0x2b101d;
+      bpLeftJaw.alpha = 0.92;
+
+      const bpLeftEdge = new Sprite(coreTex);
+      bpLeftEdge.anchor.set(0.5);
+      bpLeftEdge.tint = THEME.crimson;
+
+      const bpRightJaw = new Sprite(coreTex);
+      bpRightJaw.anchor.set(0.5);
+      bpRightJaw.tint = 0x2b101d;
+      bpRightJaw.alpha = 0.92;
+
+      const bpRightEdge = new Sprite(coreTex);
+      bpRightEdge.anchor.set(0.5);
+      bpRightEdge.tint = THEME.crimson;
+
+      bpRoot.addChild(bpThreshold, bpLeftJaw, bpLeftEdge, bpRightJaw, bpRightEdge);
+      root.addChild(sciFiRoot, bpRoot);
+      this.stageGateContainer.addChild(root);
+
+      this.stageGateSlots.push({
+        root,
+        sciFiRoot,
+        postLeft,
+        postRight,
+        thresholdLine,
+        leftJawFill,
+        leftJawStripe,
+        leftJawTeeth,
+        rightJawFill,
+        rightJawStripe,
+        rightJawTeeth,
+        bpRoot,
+        bpThreshold,
+        bpLeftJaw,
+        bpLeftEdge,
+        bpRightJaw,
+        bpRightEdge,
+      });
+    }
+  }
+
   reset(): void {
     for (const p of this.particles) {
       p.active = false;
@@ -1805,6 +2198,22 @@ export class HazardLayer {
       slot.bpRoot.visible = false;
     }
     this.laserContainer.visible = false;
+    this.lavaZoneContainer.visible = false;
+    for (let i = 0; i < this.lavaZoneSlots.length; i++) {
+      const slot = this.lavaZoneSlots[i] as StageLavaZoneVisualSlot;
+      slot.sciFiRoot.visible = false;
+      slot.bpRoot.visible = false;
+    }
+    this.stageBlackHoleContainer.visible = false;
+    for (let i = 0; i < this.stageBlackHoleSlots.length; i++) {
+      const slot = this.stageBlackHoleSlots[i] as StageBlackHoleVisualSlot;
+      slot.root.visible = false;
+    }
+    this.stageGateContainer.visible = false;
+    for (let i = 0; i < this.stageGateSlots.length; i++) {
+      const slot = this.stageGateSlots[i] as StageGateVisualSlot;
+      slot.root.visible = false;
+    }
     this.bpLavaContainer.visible = false;
     this.emberContainer.visible = false;
     this.gateG.clear();
@@ -2187,11 +2596,16 @@ export class HazardLayer {
     // 2.15. Closing / Shrinking Walls (Guardrail #2: canonical depthPx x spanPx, unstretched struts & spikes)
     this.syncClosingWalls(view.closingWalls, alpha, visualSimTime, is25d);
 
+    // 2.2. Stage-Placed Black Holes, Sudden Death Gates & Lava Zones (zero per-frame allocations)
+    this.syncStageBlackHoles(view.blackHoles ?? [], visualSimTime, is25d);
+    this.syncStageGates(view.suddenDeathGates ?? [], visualSimTime, is25d);
+    this.syncStageLavaZones(view.lavaZones ?? [], visualSimTime, is25d);
+
     // 2.25. Circular Sawblades (Guardrails #1 & #5: canonical 40px ref scale, unstretched caps, instant hide)
     this.syncSawblades(view.sawblades, alpha, visualSimTime, is25d);
 
-    // 2.5. Industrial Laser Sweeper beams & turrets (Guardrail #4 & #5: zero redraws, instant hide)
-    this.syncLaserSweeper(h.laserSweeper, visualSimTime, is25d);
+    // 2.5. Industrial Laser Sweeper beams & turrets (rule + stage-placed beams; zero redraws)
+    this.syncLaserSweeper(h.laserSweeper, view.laserBeams ?? [], visualSimTime, is25d);
 
     // 3. Step pooled splash particles
     const dt = Math.min(0.05, Math.max(0.004, dtRenderSec));
@@ -2287,6 +2701,10 @@ export class HazardLayer {
     if (this.cwBpHatchTex) {
       this.cwBpHatchTex.destroy(true);
       this.cwBpHatchTex = null;
+    }
+    if (this.lzMagmaTex) {
+      this.lzMagmaTex.destroy(true);
+      this.lzMagmaTex = null;
     }
     if (this.particleTex) {
       this.particleTex.destroy(true);
@@ -2708,39 +3126,86 @@ export class HazardLayer {
 
   private syncLaserSweeper(
     ls: SimulationView['hazards']['laserSweeper'],
+    stageBeams: readonly LaserBeamObstacle[],
     visualSimTime: number,
     is25d: boolean,
   ): void {
-    // Guardrail #5: immediately hide on disabled, null, idle, or zero beams
-    if (!ls || !ls.active || ls.phase === 'idle' || ls.beams.length === 0) {
+    const ruleBeams = ls && ls.active && ls.phase !== 'idle' ? ls.beams : [];
+    const totalCount = Math.min(this.laserSlots.length, ruleBeams.length + stageBeams.length);
+    if (totalCount === 0) {
       this.laserContainer.visible = false;
+      for (let i = 0; i < this.laserSlots.length; i++) {
+        const slot = this.laserSlots[i];
+        if (slot) slot.root.visible = false;
+      }
       return;
     }
 
     this.laserContainer.visible = true;
-    const isFiring = ls.phase === 'firing';
-    const isDeflect = ls.mode === 'deflect';
-    const primaryColor = isDeflect ? THEME.amber : 0xef4444;
-    const secondaryColor = isDeflect ? 0xfde047 : 0xf97316;
-    const beamDiamPx = Math.max(6, ls.beamHalfWidth * 2 * PPM);
-    const chargePulse = 0.5 + 0.5 * Math.sin(visualSimTime * (12 + ls.phaseProgress * 22));
+    const rulePhase = ls?.phase ?? 'idle';
+    const ruleProgress = ls?.phaseProgress ?? 0;
+    const ruleIsDeflect = ls?.mode === 'deflect';
+    const ruleDiamPx = Math.max(6, (ls?.beamHalfWidth ?? 0.16) * 2 * PPM);
     const fireShimmer = 0.92 + 0.08 * Math.sin(visualSimTime * 58);
 
     for (let i = 0; i < this.laserSlots.length; i++) {
       const slot = this.laserSlots[i] as LaserBeamVisualSlot;
-      const beam = ls.beams[i];
-      if (!beam) {
+      if (i >= totalCount) {
         slot.root.visible = false;
         continue;
       }
 
-      slot.root.visible = true;
-      const ox = beam.originX * PPM;
-      const oy = beam.originY * PPM;
-      const ex = beam.endX * PPM;
-      const ey = beam.endY * PPM;
+      const isRuleBeam = i < ruleBeams.length;
+      let ox: number;
+      let oy: number;
+      let ex: number;
+      let ey: number;
+      let angle: number;
+      let phase: 'idle' | 'charging' | 'firing';
+      let phaseProgress: number;
+      let isDeflect: boolean;
+      let beamDiamPx: number;
+
+      if (isRuleBeam) {
+        const b = ruleBeams[i];
+        if (!b) {
+          slot.root.visible = false;
+          continue;
+        }
+        ox = b.originX * PPM;
+        oy = b.originY * PPM;
+        ex = b.endX * PPM;
+        ey = b.endY * PPM;
+        angle = b.angle;
+        phase = rulePhase;
+        phaseProgress = ruleProgress;
+        isDeflect = ruleIsDeflect;
+        beamDiamPx = ruleDiamPx;
+      } else {
+        const sb = stageBeams[i - ruleBeams.length];
+        if (!sb) {
+          slot.root.visible = false;
+          continue;
+        }
+        ox = sb.originX * PPM;
+        oy = sb.originY * PPM;
+        ex = sb.endX * PPM;
+        ey = sb.endY * PPM;
+        angle = sb.currentAngle;
+        phase = sb.phase;
+        phaseProgress = sb.phase === 'charging' ? 0.65 : sb.phase === 'firing' ? 1 : 0.15;
+        isDeflect = false;
+        beamDiamPx = 12;
+      }
+
+      const isFiring = phase === 'firing';
+      const isIdle = phase === 'idle';
+      const primaryColor = isDeflect ? THEME.amber : 0xef4444;
+      const secondaryColor = isDeflect ? 0xfde047 : 0xf97316;
+      const chargePulse = 0.5 + 0.5 * Math.sin(visualSimTime * (12 + phaseProgress * 22));
       const lenPx = Math.max(4, Math.hypot(ex - ox, ey - oy));
-      const angle = beam.angle;
+
+      slot.root.visible = true;
 
       if (is25d) {
         slot.sciFiRoot.visible = true;
@@ -2750,28 +3215,32 @@ export class HazardLayer {
         slot.turret.rotation = angle;
         slot.lensGlow.tint = isFiring ? 0xffffff : primaryColor;
         slot.lensGlow.scale.set(
-          isFiring ? 2.1 * fireShimmer : 0.8 + ls.phaseProgress * 1.1 + chargePulse * 0.35,
+          isFiring ? 2.1 * fireShimmer : isIdle ? 0.55 : 0.8 + phaseProgress * 1.1 + chargePulse * 0.35,
         );
-        slot.lensGlow.alpha = isFiring ? 0.95 : 0.45 + 0.5 * chargePulse;
+        slot.lensGlow.alpha = isFiring ? 0.95 : isIdle ? 0.35 : 0.45 + 0.5 * chargePulse;
 
         if (!isFiring) {
-          slot.sightline.visible = true;
-          slot.sightline.position.set(ox, oy);
-          slot.sightline.rotation = angle;
-          slot.sightline.width = lenPx;
-          slot.sightline.height = 5 + ls.phaseProgress * 7;
-          slot.sightline.tint = primaryColor;
-          slot.sightline.alpha = 0.28 + ls.phaseProgress * 0.42 + chargePulse * 0.25;
+          slot.sightline.visible = !isIdle;
+          if (!isIdle) {
+            slot.sightline.position.set(ox, oy);
+            slot.sightline.rotation = angle;
+            slot.sightline.width = lenPx;
+            slot.sightline.height = 5 + phaseProgress * 7;
+            slot.sightline.tint = primaryColor;
+            slot.sightline.alpha = 0.28 + phaseProgress * 0.42 + chargePulse * 0.25;
+          }
 
           slot.beamOuter.visible = false;
           slot.beamMid.visible = false;
           slot.beamCore.visible = false;
 
-          slot.scorchFlare.visible = true;
-          slot.scorchFlare.position.set(ex, ey);
-          slot.scorchFlare.tint = primaryColor;
-          slot.scorchFlare.scale.set(0.65 + chargePulse * 0.55);
-          slot.scorchFlare.alpha = 0.45 + 0.45 * chargePulse;
+          slot.scorchFlare.visible = !isIdle;
+          if (!isIdle) {
+            slot.scorchFlare.position.set(ex, ey);
+            slot.scorchFlare.tint = primaryColor;
+            slot.scorchFlare.scale.set(0.65 + chargePulse * 0.55);
+            slot.scorchFlare.alpha = 0.45 + 0.45 * chargePulse;
+          }
         } else {
           slot.sightline.visible = false;
 
@@ -2814,22 +3283,26 @@ export class HazardLayer {
         slot.bpEmitter.tint = primaryColor;
 
         if (!isFiring) {
-          slot.bpSightline.visible = true;
-          slot.bpSightline.position.set(ox, oy);
-          slot.bpSightline.rotation = angle;
-          slot.bpSightline.width = lenPx;
-          slot.bpSightline.height = 3.5;
-          slot.bpSightline.tilePosition.x = visualSimTime * 90;
-          slot.bpSightline.tint = primaryColor;
-          slot.bpSightline.alpha = 0.45 + 0.5 * chargePulse;
+          slot.bpSightline.visible = !isIdle;
+          if (!isIdle) {
+            slot.bpSightline.position.set(ox, oy);
+            slot.bpSightline.rotation = angle;
+            slot.bpSightline.width = lenPx;
+            slot.bpSightline.height = 3.5;
+            slot.bpSightline.tilePosition.x = visualSimTime * 90;
+            slot.bpSightline.tint = primaryColor;
+            slot.bpSightline.alpha = 0.45 + 0.5 * chargePulse;
+          }
 
           slot.bpBeam.visible = false;
           slot.bpCore.visible = false;
-          slot.bpScorchRing.visible = true;
-          slot.bpScorchRing.position.set(ex, ey);
-          slot.bpScorchRing.tint = primaryColor;
-          slot.bpScorchRing.scale.set(0.55 + 0.25 * chargePulse);
-          slot.bpScorchRing.alpha = 0.65;
+          slot.bpScorchRing.visible = !isIdle;
+          if (!isIdle) {
+            slot.bpScorchRing.position.set(ex, ey);
+            slot.bpScorchRing.tint = primaryColor;
+            slot.bpScorchRing.scale.set(0.55 + 0.25 * chargePulse);
+            slot.bpScorchRing.alpha = 0.65;
+          }
         } else {
           slot.bpSightline.visible = false;
 
@@ -2854,6 +3327,316 @@ export class HazardLayer {
           slot.bpScorchRing.tint = primaryColor;
           slot.bpScorchRing.scale.set(1.0 + 0.22 * Math.sin(visualSimTime * 36));
           slot.bpScorchRing.alpha = 0.95;
+        }
+      }
+    }
+  }
+
+  private syncStageBlackHoles(
+    holes: readonly BlackHoleObstacle[],
+    visualSimTime: number,
+    is25d: boolean,
+  ): void {
+    const count = Math.min(this.stageBlackHoleSlots.length, holes.length);
+    if (count === 0) {
+      this.stageBlackHoleContainer.visible = false;
+      for (let i = 0; i < this.stageBlackHoleSlots.length; i++) {
+        const s = this.stageBlackHoleSlots[i];
+        if (s) s.root.visible = false;
+      }
+      return;
+    }
+
+    this.stageBlackHoleContainer.visible = true;
+    for (let i = 0; i < this.stageBlackHoleSlots.length; i++) {
+      const slot = this.stageBlackHoleSlots[i] as StageBlackHoleVisualSlot;
+      const bh = i < count ? holes[i] : undefined;
+      if (!bh) {
+        slot.root.visible = false;
+        continue;
+      }
+
+      slot.root.visible = true;
+      slot.root.position.set(bh.centerX * PPM, bh.centerY * PPM);
+      const intensity = bh.active ? Math.max(0.3, bh.intensity) : 0.28;
+      const pullPx = Math.max(24, bh.pullRadius * PPM);
+      const corePx = Math.max(8, bh.killRadius * PPM);
+      const pulse = 0.5 + 0.5 * Math.sin(visualSimTime * 5.8 + i);
+
+      if (is25d) {
+        slot.sciFiRoot.visible = true;
+        slot.bpRoot.visible = false;
+
+        slot.haloSprite.scale.set(pullPx / BH_UNIT_RADIUS);
+        slot.haloSprite.tint = 0xf43f5e;
+        slot.haloSprite.alpha = (0.55 + 0.2 * pulse) * intensity;
+
+        slot.outerG.scale.set(Math.max(corePx * 1.85, pullPx * 0.62) / BH_UNIT_RADIUS);
+        slot.outerG.rotation = visualSimTime * 1.35 + i;
+        slot.outerG.tint = 0xe11d48;
+        slot.outerG.alpha = (0.65 + 0.2 * pulse) * intensity;
+
+        slot.innerG.scale.set(Math.max(corePx * 2.1, pullPx * 0.34) / BH_UNIT_RADIUS);
+        slot.innerG.rotation = -visualSimTime * 2.8 + i;
+        slot.innerG.tint = THEME.lava;
+        slot.innerG.alpha = (0.75 + 0.2 * pulse) * intensity;
+
+        slot.coreG.scale.set(corePx / BH_UNIT_RADIUS);
+        slot.coreG.alpha = Math.max(0.55, intensity);
+
+        slot.rimG.scale.set((corePx * (1 + pulse * 0.08)) / BH_UNIT_RADIUS);
+        slot.rimG.tint = THEME.lava;
+        slot.rimG.alpha = (0.78 + 0.22 * pulse) * intensity;
+      } else {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = true;
+
+        slot.bpPullG.scale.set(pullPx / BH_UNIT_RADIUS);
+        slot.bpPullG.rotation = visualSimTime * 0.2;
+        slot.bpPullG.tint = THEME.crimson;
+        slot.bpPullG.alpha = 0.72 * intensity;
+
+        slot.bpCoreFillG.scale.set(corePx / BH_UNIT_RADIUS);
+        slot.bpCoreFillG.alpha = Math.max(0.5, intensity);
+
+        slot.bpCoreStrokeG.scale.set(corePx / BH_UNIT_RADIUS);
+        slot.bpCoreStrokeG.tint = THEME.lava;
+        slot.bpCoreStrokeG.alpha = 0.95 * intensity;
+      }
+    }
+  }
+
+  private syncStageLavaZones(
+    zones: readonly LavaZoneObstacle[],
+    visualSimTime: number,
+    is25d: boolean,
+  ): void {
+    const count = Math.min(this.lavaZoneSlots.length, zones.length);
+    if (count === 0) {
+      this.lavaZoneContainer.visible = false;
+      for (let i = 0; i < this.lavaZoneSlots.length; i++) {
+        const s = this.lavaZoneSlots[i];
+        if (s) {
+          s.sciFiRoot.visible = false;
+          s.bpRoot.visible = false;
+        }
+      }
+      return;
+    }
+
+    this.lavaZoneContainer.visible = true;
+    for (let i = 0; i < this.lavaZoneSlots.length; i++) {
+      const slot = this.lavaZoneSlots[i] as StageLavaZoneVisualSlot;
+      const z = i < count ? zones[i] : undefined;
+      if (!z) {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = false;
+        continue;
+      }
+
+      const cxPx = ((z.curMinX + z.curMaxX) * 0.5) * PPM;
+      const cyPx = ((z.curMinY + z.curMaxY) * 0.5) * PPM;
+      const wPx = Math.max(16, (z.curMaxX - z.curMinX) * PPM);
+      const hPx = Math.max(16, (z.curMaxY - z.curMinY) * PPM);
+      const halfW = wPx * 0.5;
+      const halfH = hPx * 0.5;
+      const pulse = 0.5 + 0.5 * Math.sin(visualSimTime * 5.2 + i);
+      const baseAlpha = z.active ? 1.0 : 0.34;
+      const isRisingUp = z.mode === 'rising' && z.direction === 'up';
+      const isRisingRight = z.mode === 'rising' && z.direction === 'right';
+
+      if (is25d) {
+        slot.sciFiRoot.visible = true;
+        slot.bpRoot.visible = false;
+        slot.sciFiRoot.position.set(cxPx, cyPx);
+        slot.sciFiRoot.alpha = baseAlpha;
+
+        slot.glowHalo.width = wPx + 28;
+        slot.glowHalo.height = hPx + 28;
+        slot.glowHalo.alpha = 0.26 + 0.14 * pulse;
+
+        slot.magmaTile.width = wPx;
+        slot.magmaTile.height = hPx;
+        slot.magmaTile.tilePosition.x = visualSimTime * 14 + i * 24;
+        slot.magmaTile.tilePosition.y = -visualSimTime * 22;
+        slot.magmaTile.alpha = 0.88;
+
+        slot.topRim.position.set(0, -halfH);
+        slot.topRim.width = wPx;
+        slot.topRim.height = isRisingUp ? 5 : 3;
+        slot.topRim.tint = isRisingUp ? 0xfef08a : THEME.lava;
+        slot.topRim.alpha = isRisingUp ? 0.96 : 0.72;
+
+        slot.botRim.position.set(0, halfH);
+        slot.botRim.width = wPx;
+        slot.botRim.height = 3;
+        slot.botRim.tint = THEME.lava;
+        slot.botRim.alpha = 0.65;
+
+        slot.leftRim.position.set(-halfW, 0);
+        slot.leftRim.width = 3;
+        slot.leftRim.height = hPx;
+        slot.leftRim.tint = THEME.lava;
+        slot.leftRim.alpha = 0.65;
+
+        slot.rightRim.position.set(halfW, 0);
+        slot.rightRim.width = isRisingRight ? 5 : 3;
+        slot.rightRim.height = hPx;
+        slot.rightRim.tint = isRisingRight ? 0xfef08a : THEME.lava;
+        slot.rightRim.alpha = isRisingRight ? 0.96 : 0.72;
+      } else {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = true;
+        slot.bpRoot.position.set(cxPx, cyPx);
+        slot.bpRoot.alpha = baseAlpha;
+
+        slot.bpFill.width = wPx;
+        slot.bpFill.height = hPx;
+
+        slot.bpTop.position.set(0, -halfH);
+        slot.bpTop.width = wPx;
+        slot.bpTop.tint = isRisingUp ? 0xfef08a : THEME.lava;
+        slot.bpTop.tilePosition.x = visualSimTime * 55;
+
+        slot.bpBot.position.set(0, halfH);
+        slot.bpBot.width = wPx;
+        slot.bpBot.tint = THEME.lava;
+
+        slot.bpLeft.position.set(-halfW, 0);
+        slot.bpLeft.width = hPx;
+        slot.bpLeft.tint = THEME.lava;
+
+        slot.bpRight.position.set(halfW, 0);
+        slot.bpRight.width = hPx;
+        slot.bpRight.tint = isRisingRight ? 0xfef08a : THEME.lava;
+        slot.bpRight.tilePosition.x = visualSimTime * 55;
+      }
+    }
+  }
+
+  private syncStageGates(
+    gates: readonly SuddenDeathGateObstacle[],
+    visualSimTime: number,
+    is25d: boolean,
+  ): void {
+    const count = Math.min(this.stageGateSlots.length, gates.length);
+    if (count === 0) {
+      this.stageGateContainer.visible = false;
+      for (let i = 0; i < this.stageGateSlots.length; i++) {
+        const s = this.stageGateSlots[i];
+        if (s) s.root.visible = false;
+      }
+      return;
+    }
+
+    this.stageGateContainer.visible = true;
+    for (let i = 0; i < this.stageGateSlots.length; i++) {
+      const slot = this.stageGateSlots[i] as StageGateVisualSlot;
+      const g = i < count ? gates[i] : undefined;
+      if (!g) {
+        slot.root.visible = false;
+        continue;
+      }
+
+      slot.root.visible = true;
+      slot.root.position.set(g.x * PPM, g.y * PPM);
+      slot.root.rotation = g.angle;
+
+      const spanPx = Math.max(32, g.width * PPM);
+      const thickPx = Math.max(14, g.height * PPM);
+      const halfSpan = spanPx * 0.5;
+      const jawLenPx = Math.max(0, halfSpan * g.progress);
+      const hasJaws = jawLenPx > 2;
+      const pulse = 0.5 + 0.5 * Math.sin(visualSimTime * (g.active ? 12 : 4));
+
+      if (is25d) {
+        slot.sciFiRoot.visible = true;
+        slot.bpRoot.visible = false;
+
+        slot.postLeft.position.set(-halfSpan, 0);
+        slot.postRight.position.set(halfSpan, 0);
+
+        slot.thresholdLine.width = spanPx;
+        slot.thresholdLine.tilePosition.x = visualSimTime * 45;
+        slot.thresholdLine.alpha = g.progress >= 0.99 ? 0.15 : 0.35 + 0.35 * pulse;
+
+        if (hasJaws) {
+          const leftCx = -halfSpan + jawLenPx * 0.5;
+          const rightCx = halfSpan - jawLenPx * 0.5;
+
+          slot.leftJawFill.visible = true;
+          slot.leftJawFill.position.set(leftCx, 0);
+          slot.leftJawFill.width = jawLenPx;
+          slot.leftJawFill.height = thickPx;
+
+          slot.leftJawStripe.visible = true;
+          slot.leftJawStripe.position.set(leftCx, 0);
+          slot.leftJawStripe.width = Math.max(4, jawLenPx - 6);
+          slot.leftJawStripe.height = Math.max(6, thickPx - 6);
+
+          slot.leftJawTeeth.visible = true;
+          slot.leftJawTeeth.position.set(-halfSpan + jawLenPx - 2, 0);
+          slot.leftJawTeeth.width = 4;
+          slot.leftJawTeeth.height = thickPx;
+
+          slot.rightJawFill.visible = true;
+          slot.rightJawFill.position.set(rightCx, 0);
+          slot.rightJawFill.width = jawLenPx;
+          slot.rightJawFill.height = thickPx;
+
+          slot.rightJawStripe.visible = true;
+          slot.rightJawStripe.position.set(rightCx, 0);
+          slot.rightJawStripe.width = Math.max(4, jawLenPx - 6);
+          slot.rightJawStripe.height = Math.max(6, thickPx - 6);
+
+          slot.rightJawTeeth.visible = true;
+          slot.rightJawTeeth.position.set(halfSpan - jawLenPx + 2, 0);
+          slot.rightJawTeeth.width = 4;
+          slot.rightJawTeeth.height = thickPx;
+        } else {
+          slot.leftJawFill.visible = false;
+          slot.leftJawStripe.visible = false;
+          slot.leftJawTeeth.visible = false;
+          slot.rightJawFill.visible = false;
+          slot.rightJawStripe.visible = false;
+          slot.rightJawTeeth.visible = false;
+        }
+      } else {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = true;
+
+        slot.bpThreshold.width = spanPx;
+        slot.bpThreshold.tilePosition.x = visualSimTime * 45;
+        slot.bpThreshold.alpha = 0.4 + 0.35 * pulse;
+
+        if (hasJaws) {
+          const leftCx = -halfSpan + jawLenPx * 0.5;
+          const rightCx = halfSpan - jawLenPx * 0.5;
+
+          slot.bpLeftJaw.visible = true;
+          slot.bpLeftJaw.position.set(leftCx, 0);
+          slot.bpLeftJaw.width = jawLenPx;
+          slot.bpLeftJaw.height = thickPx;
+
+          slot.bpLeftEdge.visible = true;
+          slot.bpLeftEdge.position.set(-halfSpan + jawLenPx, 0);
+          slot.bpLeftEdge.width = 3.5;
+          slot.bpLeftEdge.height = thickPx;
+
+          slot.bpRightJaw.visible = true;
+          slot.bpRightJaw.position.set(rightCx, 0);
+          slot.bpRightJaw.width = jawLenPx;
+          slot.bpRightJaw.height = thickPx;
+
+          slot.bpRightEdge.visible = true;
+          slot.bpRightEdge.position.set(halfSpan - jawLenPx, 0);
+          slot.bpRightEdge.width = 3.5;
+          slot.bpRightEdge.height = thickPx;
+        } else {
+          slot.bpLeftJaw.visible = false;
+          slot.bpLeftEdge.visible = false;
+          slot.bpRightJaw.visible = false;
+          slot.bpRightEdge.visible = false;
         }
       }
     }

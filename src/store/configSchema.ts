@@ -185,6 +185,14 @@ export function parseStudioConfigJson(rawText: string): ConfigParseResult {
         } else if (id === 'rising-lava' && k === 'direction' && typeof v === 'string') {
           if (v === 'auto' || v === 'bottom' || v === 'left' || v === 'right' || v === 'top') {
             params[k] = encodeLavaDirectionSetting(v);
+          } else if (v === 'bottom-up' || v === 'up') {
+            params[k] = encodeLavaDirectionSetting('bottom');
+          } else if (v === 'left-right') {
+            params[k] = encodeLavaDirectionSetting('left');
+          } else if (v === 'right-left') {
+            params[k] = encodeLavaDirectionSetting('right');
+          } else if (v === 'top-down' || v === 'down') {
+            params[k] = encodeLavaDirectionSetting('top');
           }
         } else if (id === 'blackHole' && k === 'mode' && typeof v === 'string') {
           params[k] = v === 'eventHorizon' ? 1 : 0;

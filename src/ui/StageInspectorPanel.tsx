@@ -69,6 +69,7 @@ export function StageInspectorPanel() {
 
   const objects = listStageObjects(draft);
   const geom = selectedRef ? getStageObjectGeometry(draft, selectedRef) : null;
+  const hideSizeInputs = selectedRef?.kind === 'laserBeam';
 
   const applyPatchDiscrete = (patch: StageObjectPatch) => {
     if (!selectedRef) return;
@@ -402,6 +403,324 @@ export function StageInspectorPanel() {
         );
       }
 
+      case 'lavaZone': {
+        const lz = (draft.lavaZones ?? []).find((o) => o.id === selectedRef.id);
+        if (!lz) return null;
+        const isRising = lz.mode === 'rising';
+        const maxDim = Math.max(4, Math.max(draft.width, draft.height));
+        return (
+          <div className="space-y-2 border-t border-border-subtle pt-2">
+            <div className="space-y-1">
+              <span className="font-mono text-[10px] text-text-muted uppercase">Mode</span>
+              <div
+                role="group"
+                aria-label="Lava zone mode"
+                className="grid grid-cols-2 overflow-hidden rounded-md border border-border-subtle bg-bg-header"
+              >
+                {(['static', 'rising'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={lz.mode === mode}
+                    onClick={() => {
+                      applyPatchDiscrete({ lavaMode: mode });
+                    }}
+                    className={`py-1 font-mono text-[11px] font-medium capitalize transition-colors ${
+                      lz.mode === mode
+                        ? 'bg-orange-500/20 text-orange-200'
+                        : 'text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
+                    }`}
+                  >
+                    {mode}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {isRising ? (
+              <>
+                <div className="space-y-1">
+                  <span className="font-mono text-[10px] text-text-muted uppercase">Direction</span>
+                  <div
+                    role="group"
+                    aria-label="Lava rise direction"
+                    className="grid grid-cols-2 overflow-hidden rounded-md border border-border-subtle bg-bg-header"
+                  >
+                    {(['up', 'right'] as const).map((dir) => (
+                      <button
+                        key={dir}
+                        type="button"
+                        aria-pressed={(lz.direction ?? 'up') === dir}
+                        onClick={() => {
+                          applyPatchDiscrete({ lavaDirection: dir });
+                        }}
+                        className={`py-1 font-mono text-[11px] font-medium capitalize transition-colors ${
+                          (lz.direction ?? 'up') === dir
+                            ? 'bg-orange-500/20 text-orange-200'
+                            : 'text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
+                        }`}
+                      >
+                        {dir}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <SliderControl
+                  label="Rise Speed"
+                  value={lz.riseSpeed ?? 1.8}
+                  min={0.2}
+                  max={15}
+                  step={0.1}
+                  displayValue={`${(lz.riseSpeed ?? 1.8).toFixed(1)} m/s`}
+                  onGestureStart={() => {
+                    beginGesture(false);
+                  }}
+                  onChange={(v) => {
+                    applyPatchTransient({ riseSpeed: v });
+                  }}
+                  onGestureEnd={commitGesture}
+                />
+                <SliderControl
+                  label="Max Rise"
+                  value={lz.maxRise ?? 12}
+                  min={0.5}
+                  max={maxDim}
+                  step={0.5}
+                  displayValue={`${(lz.maxRise ?? 12).toFixed(1)}m`}
+                  onGestureStart={() => {
+                    beginGesture(false);
+                  }}
+                  onChange={(v) => {
+                    applyPatchTransient({ maxRise: v });
+                  }}
+                  onGestureEnd={commitGesture}
+                />
+                <SliderControl
+                  label="Onset"
+                  value={lz.onsetTime ?? 0}
+                  min={0}
+                  max={180}
+                  step={1}
+                  displayValue={`${Math.round(lz.onsetTime ?? 0)}s`}
+                  onGestureStart={() => {
+                    beginGesture(false);
+                  }}
+                  onChange={(v) => {
+                    applyPatchTransient({ onsetTime: v });
+                  }}
+                  onGestureEnd={commitGesture}
+                />
+              </>
+            ) : (
+              <p className="text-[10px] leading-snug text-text-muted">
+                Static magma pool is lethal immediately from t=0.
+              </p>
+            )}
+          </div>
+        );
+      }
+
+      case 'blackHole': {
+        const bh = (draft.blackHoles ?? []).find((o) => o.id === selectedRef.id);
+        if (!bh) return null;
+        const maxCore = Math.max(0.4, Math.round((bh.pullRadius - 0.4) * 100) / 100);
+        return (
+          <div className="space-y-2 border-t border-border-subtle pt-2">
+            <SliderControl
+              label="Core Radius"
+              value={bh.killRadius}
+              min={0.3}
+              max={maxCore}
+              step={0.1}
+              displayValue={`${bh.killRadius.toFixed(1)}m`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ killRadius: v });
+              }}
+              onGestureEnd={commitGesture}
+            />
+            <SliderControl
+              label="Pull Strength"
+              value={bh.strength}
+              min={0.4}
+              max={5.0}
+              step={0.1}
+              displayValue={`${bh.strength.toFixed(1)}x`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ strength: v });
+              }}
+              onGestureEnd={commitGesture}
+            />
+            <SliderControl
+              label="Onset"
+              value={bh.onsetTime ?? 0}
+              min={0}
+              max={180}
+              step={1}
+              displayValue={`${Math.round(bh.onsetTime ?? 0)}s`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ onsetTime: v });
+              }}
+              onGestureEnd={commitGesture}
+            />
+          </div>
+        );
+      }
+
+      case 'laserBeam': {
+        const lb = (draft.laserBeams ?? []).find((o) => o.id === selectedRef.id);
+        if (!lb) return null;
+        const maxLen = Math.max(2, Math.ceil(Math.hypot(draft.width, draft.height)));
+        const pulse = lb.pulseIntervalSec ?? 0;
+        const duty = lb.dutyCycle ?? 1;
+        return (
+          <div className="space-y-2 border-t border-border-subtle pt-2">
+            <SliderControl
+              label="Beam Length"
+              value={lb.length}
+              min={2}
+              max={maxLen}
+              step={0.5}
+              displayValue={`${lb.length.toFixed(1)}m`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ length: v });
+              }}
+              onGestureEnd={commitGesture}
+            />
+            <SliderControl
+              label="Sweep Angle"
+              value={Math.round((((lb.sweepAngle ?? 0) * 180) / Math.PI) * 10) / 10}
+              min={0}
+              max={180}
+              step={1}
+              displayValue={`${Math.round(((lb.sweepAngle ?? 0) * 180) / Math.PI)}°`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ sweepAngle: degToRad(v) });
+              }}
+              onGestureEnd={commitGesture}
+            />
+            <SliderControl
+              label="Sweep Speed"
+              value={lb.sweepSpeed ?? 0}
+              min={0}
+              max={8}
+              step={0.1}
+              displayValue={`${(lb.sweepSpeed ?? 0).toFixed(1)} rad/s`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ sweepSpeed: v });
+              }}
+              onGestureEnd={commitGesture}
+            />
+            <SliderControl
+              label="Pulse Interval"
+              value={pulse}
+              min={0}
+              max={20}
+              step={0.5}
+              displayValue={pulse <= 0 ? 'Steady' : `${pulse.toFixed(1)}s`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({
+                  pulseIntervalSec: v,
+                  ...(v > 0 ? { dutyCycle: duty < 0.2 ? 0.65 : duty } : {}),
+                });
+              }}
+              onGestureEnd={commitGesture}
+            />
+            {pulse > 0 ? (
+              <SliderControl
+                label="Duty Cycle"
+                value={Math.max(0.2, duty)}
+                min={0.2}
+                max={1}
+                step={0.05}
+                displayValue={`${Math.round(Math.max(0.2, duty) * 100)}%`}
+                onGestureStart={() => {
+                  beginGesture(false);
+                }}
+                onChange={(v) => {
+                  applyPatchTransient({ dutyCycle: v });
+                }}
+                onGestureEnd={commitGesture}
+              />
+            ) : null}
+            <SliderControl
+              label="Onset"
+              value={lb.onsetTime ?? 0}
+              min={0}
+              max={180}
+              step={1}
+              displayValue={`${Math.round(lb.onsetTime ?? 0)}s`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ onsetTime: v });
+              }}
+              onGestureEnd={commitGesture}
+            />
+          </div>
+        );
+      }
+
+      case 'suddenDeathGate': {
+        const gate = (draft.suddenDeathGates ?? []).find((o) => o.id === selectedRef.id);
+        if (!gate) return null;
+        return (
+          <div className="space-y-2 border-t border-border-subtle pt-2">
+            <SliderControl
+              label="Onset"
+              value={gate.onsetTime}
+              min={0}
+              max={180}
+              step={1}
+              displayValue={`${Math.round(gate.onsetTime)}s`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ onsetTime: v });
+              }}
+              onGestureEnd={commitGesture}
+            />
+            <SliderControl
+              label="Close Duration"
+              value={gate.closeDuration}
+              min={1}
+              max={60}
+              step={1}
+              displayValue={`${Math.round(gate.closeDuration)}s`}
+              onGestureStart={() => {
+                beginGesture(false);
+              }}
+              onChange={(v) => {
+                applyPatchTransient({ closeDuration: v });
+              }}
+              onGestureEnd={commitGesture}
+            />
+          </div>
+        );
+      }
+
       default:
         return null;
     }
@@ -464,24 +783,28 @@ export function StageInspectorPanel() {
                 </div>
               ) : (
                 <>
-                  <CompactNumInput
-                    label="W (m)"
-                    value={geom.width}
-                    min={0.5}
-                    max={draft.width}
-                    onCommit={(v) => {
-                      applyPatchDiscrete({ width: v });
-                    }}
-                  />
-                  <CompactNumInput
-                    label="H (m)"
-                    value={geom.height}
-                    min={0.4}
-                    max={draft.height}
-                    onCommit={(v) => {
-                      applyPatchDiscrete({ height: v });
-                    }}
-                  />
+                  {!hideSizeInputs ? (
+                    <>
+                      <CompactNumInput
+                        label="W (m)"
+                        value={geom.width}
+                        min={0.5}
+                        max={draft.width}
+                        onCommit={(v) => {
+                          applyPatchDiscrete({ width: v });
+                        }}
+                      />
+                      <CompactNumInput
+                        label="H (m)"
+                        value={geom.height}
+                        min={0.4}
+                        max={draft.height}
+                        onCommit={(v) => {
+                          applyPatchDiscrete({ height: v });
+                        }}
+                      />
+                    </>
+                  ) : null}
                 </>
               )}
             </div>

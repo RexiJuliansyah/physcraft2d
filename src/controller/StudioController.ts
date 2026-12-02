@@ -857,7 +857,7 @@ class StudioControllerImpl {
     }
 
     editorStore.commitGesture();
-    useStudioStore.getState().setCustomStage(sanitized);
+    useStudioStore.getState().setCustomStage(sanitized, true);
     editorStore.setStudioMode('simulate');
     this.renderer?.exitEditorScene();
     this.editorPreviewView = null;
@@ -1123,7 +1123,7 @@ class StudioControllerImpl {
       editorStore.commitGesture();
       const sanitized = sanitizeStageBlueprint(editorStore.draftBlueprint);
       if (sanitized) {
-        store.setCustomStage(sanitized);
+        store.setCustomStage(sanitized, true);
       }
       editorStore.setStudioMode('simulate');
       this.renderer?.exitEditorScene();

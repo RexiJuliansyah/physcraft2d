@@ -55,6 +55,18 @@ export const MAX_SAWBLADES = 16;
 export const MAX_WIND_ZONES = 12;
 /** Hard pool ceiling for unified stage-placed + rule-spawned Closing / Shrinking Walls. */
 export const MAX_CLOSING_WALLS = 8;
+/** Hard pool ceiling for stage-placed Lava Zones (`static` or `rising`). */
+export const MAX_LAVA_ZONES = 16;
+/** Hard pool ceiling for stage-placed Black Hole singularities. */
+export const MAX_BLACK_HOLES = 8;
+/** Hard pool ceiling for stage-placed Laser Sweeper beams. */
+export const MAX_LASER_BEAMS = 12;
+/** Hard pool ceiling for stage-placed Sudden Death Gates. */
+export const MAX_SUDDEN_DEATH_GATES = 4;
+
+/** Global-only rules exposed in `+ Add Rule...` & StageBlueprint `stageRules` (spatial hazards live in Stage Editor). */
+export const GLOBAL_RULE_IDS: readonly RuleId[] = ['infection', 'size-growth', 'gravityFlip'];
+export const GLOBAL_RULE_SET: ReadonlySet<RuleId> = new Set<RuleId>(GLOBAL_RULE_IDS);
 
 /** Hard limits for custom JSON `StageBlueprint` dimensions, speeds, and obstacle arrays. */
 export const STAGE_BLUEPRINT_VERSION = 1 as const;

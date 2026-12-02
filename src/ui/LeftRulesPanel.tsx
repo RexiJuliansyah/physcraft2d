@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   CONFIG_LIMITS,
+  GLOBAL_RULE_SET,
   RULE_CATALOG,
   decodeBlackHoleParams,
   decodeClosingWallAxis,
@@ -49,20 +50,24 @@ import type {
   WindDirectionSetting,
 } from '../engine/types';
 
-const LAVA_DIR_OPTIONS: readonly { readonly id: LavaDirectionSetting; readonly label: string }[] = [
-  { id: 'auto', label: 'Auto' },
-  { id: 'bottom', label: 'Bot' },
-  { id: 'left', label: 'Left' },
-  { id: 'right', label: 'Right' },
-  { id: 'top', label: 'Top' },
+const LAVA_DIR_OPTIONS: readonly {
+  readonly id: LavaDirectionSetting;
+  readonly label: string;
+  readonly title: string;
+}[] = [
+  { id: 'auto', label: 'Auto', title: 'Auto (Up on vertical stages, Right on horizontal stages)' },
+  { id: 'bottom', label: 'Up', title: 'Bottom-up (rises upward from bottom floor)' },
+  { id: 'left', label: 'Right', title: 'Left-to-right (sweeps rightward from left wall)' },
+  { id: 'right', label: 'Left', title: 'Right-to-left (sweeps leftward from right wall)' },
+  { id: 'top', label: 'Down', title: 'Top-down (descends downward from ceiling)' },
 ];
 
 const LAVA_DIR_SUMMARY: Readonly<Record<LavaDirectionSetting, string>> = {
   auto: 'Auto',
-  bottom: 'Bottom',
-  left: 'Left',
-  right: 'Right',
-  top: 'Top',
+  bottom: 'Up',
+  left: 'Right',
+  right: 'Left',
+  top: 'Down',
 };
 
 const GRAVITY_SHIFT_OPTIONS: readonly {
@@ -276,6 +281,7 @@ function RuleRow({
                         <button
                           key={opt.id}
                           type="button"
+                          title={opt.title}
                           aria-label={`Lava Direction ${LAVA_DIR_SUMMARY[opt.id]}`}
                           aria-pressed={dir === opt.id}
                           onClick={() => {
@@ -996,7 +1002,7 @@ export function LeftRulesPanel() {
   if (!open) return null;
 
   const activeIds = new Set(simConfig.rules.map((r) => r.id));
-  const missingRules = RULE_CATALOG.filter((r) => !activeIds.has(r.id));
+  const missingRules = RULE_CATALOG.filter((r) => GLOBAL_RULE_SET.has(r.id) && !activeIds.has(r.id));
   const appendagesDirty =
     simConfig.appendages.legged !== applied.appendages.legged ||
     simConfig.appendages.miniWheel !== applied.appendages.miniWheel ||

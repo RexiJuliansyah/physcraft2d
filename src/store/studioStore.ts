@@ -35,6 +35,7 @@ import { EXPORT_PROFILES, defaultProfileForAspect } from '../export/ExportProfil
 import type { ExportProgressSnapshot } from '../export/WebCodecsExporter';
 import type { SeedHuntProgressSnapshot } from '../hunter/BatchSeedHunter';
 import { cloneStageBlueprint, type StageBlueprint } from '../obstacles/StageBlueprint';
+import { stageRulesToRuleStack } from '../obstacles/StageHazards';
 import {
   STUDIO_CONFIG_VERSION,
   createDefaultExportBundle,
@@ -210,7 +211,7 @@ export interface StudioState {
   setElasticity: (elasticity: number) => void;
   setGravity: (gravity: number) => void;
   setPresetId: (presetId: ObstaclePresetId) => void;
-  setCustomStage: (stage: StageBlueprint | null) => void;
+  setCustomStage: (stage: StageBlueprint | null, applyStageRules?: boolean) => void;
   setObstacleSpacingPx: (spacingPx: number) => void;
   setAppendage: (type: AppendageType, enabled: boolean) => void;
   setSeed: (seed: number) => void;
@@ -382,13 +383,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     persistIfEnabled(get());
   },
 
-  setCustomStage: (stage) => {
+  setCustomStage: (stage, applyStageRules = false) => {
     set((s) => {
       const next: SimConfig = {
         ...s.simConfig,
       };
       if (stage) {
         next.customStage = cloneStageBlueprint(stage);
+        if (applyStageRules || stage.stageRules !== undefined) {
+          next.rules = stageRulesToRuleStack(stage.stageRules);
+        }
       } else {
         delete next.customStage;
       }

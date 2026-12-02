@@ -430,7 +430,11 @@ export type ObstacleKind =
   | 'conveyorBelt'
   | 'sawblade'
   | 'windZone'
-  | 'closingWall';
+  | 'closingWall'
+  | 'lavaZone'
+  | 'blackHole'
+  | 'laserBeam'
+  | 'suddenDeathGate';
 
 export interface Bounds {
   minX: number;
@@ -444,7 +448,17 @@ export interface StaticObstacleShape {
   readonly id: number;
   readonly kind: Exclude<
     ObstacleKind,
-    'spinner' | 'piston' | 'boostPad' | 'conveyorBelt' | 'sawblade' | 'windZone' | 'closingWall'
+    | 'spinner'
+    | 'piston'
+    | 'boostPad'
+    | 'conveyorBelt'
+    | 'sawblade'
+    | 'windZone'
+    | 'closingWall'
+    | 'lavaZone'
+    | 'blackHole'
+    | 'laserBeam'
+    | 'suddenDeathGate'
   >;
   readonly points: readonly Vec2[];
 }
@@ -661,6 +675,82 @@ export interface ClosingWallObstacle {
   state: ClosingWallState;
 }
 
+export type LavaZoneMode = 'static' | 'rising';
+export type LavaZoneDirection = 'up' | 'right';
+
+/** Stage-placed Lava Zone hazard (`static` pool or `rising` expanding magma front, world meters). */
+export interface LavaZoneObstacle {
+  readonly id: number;
+  readonly kind: 'lavaZone';
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly mode: LavaZoneMode;
+  readonly direction: LavaZoneDirection;
+  readonly riseSpeed: number;
+  readonly maxRise: number;
+  readonly onsetTime: number;
+  // Runtime state (world meters)
+  active: boolean;
+  currentRise: number;
+  curMinX: number;
+  curMaxX: number;
+  curMinY: number;
+  curMaxY: number;
+}
+
+/** Stage-placed Black Hole singularity hazard (world meters). */
+export interface BlackHoleObstacle {
+  readonly id: number;
+  readonly kind: 'blackHole';
+  readonly centerX: number;
+  readonly centerY: number;
+  readonly pullRadius: number;
+  readonly killRadius: number;
+  readonly strength: number;
+  readonly onsetTime: number;
+  // Runtime state
+  active: boolean;
+  intensity: number;
+}
+
+/** Stage-placed static or sweeping Laser Beam hazard (world meters). */
+export interface LaserBeamObstacle {
+  readonly id: number;
+  readonly kind: 'laserBeam';
+  readonly originX: number;
+  readonly originY: number;
+  readonly angle: number;
+  readonly length: number;
+  readonly sweepAngle: number;
+  readonly sweepSpeed: number;
+  readonly onsetTime: number;
+  readonly pulseIntervalSec: number;
+  readonly dutyCycle: number;
+  // Runtime state (world meters / radians)
+  phase: LaserSweeperPhase;
+  currentAngle: number;
+  endX: number;
+  endY: number;
+}
+
+/** Stage-placed oriented Sudden Death Gate barrier (world meters). */
+export interface SuddenDeathGateObstacle {
+  readonly id: number;
+  readonly kind: 'suddenDeathGate';
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly angle: number;
+  readonly onsetTime: number;
+  readonly closeDuration: number;
+  // Runtime state
+  active: boolean;
+  progress: number;
+}
+
 export interface Arena {
   readonly presetId: ObstaclePresetId;
   readonly label: string;
@@ -688,6 +778,10 @@ export interface Arena {
   readonly sawblades: readonly SawbladeObstacle[];
   readonly windZones: readonly WindZoneObstacle[];
   readonly closingWalls: readonly ClosingWallObstacle[];
+  readonly lavaZones?: readonly LavaZoneObstacle[];
+  readonly blackHoles?: readonly BlackHoleObstacle[];
+  readonly laserBeams?: readonly LaserBeamObstacle[];
+  readonly suddenDeathGates?: readonly SuddenDeathGateObstacle[];
   /** Drive kinematic bodies toward their pose at `nextSimTime` (called before world.step). */
   preStep(nextSimTime: number, onPistonSlam?: (piston: PistonObstacle) => void): void;
 }
@@ -714,6 +808,10 @@ export interface SimulationView {
   readonly sawblades: readonly SawbladeObstacle[];
   readonly windZones: readonly WindZoneObstacle[];
   readonly closingWalls: readonly ClosingWallObstacle[];
+  readonly lavaZones?: readonly LavaZoneObstacle[];
+  readonly blackHoles?: readonly BlackHoleObstacle[];
+  readonly laserBeams?: readonly LaserBeamObstacle[];
+  readonly suddenDeathGates?: readonly SuddenDeathGateObstacle[];
   readonly tick: number;
   readonly simTime: number;
   readonly seed: number;

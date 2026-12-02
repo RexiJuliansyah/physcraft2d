@@ -17,8 +17,15 @@ import {
   encodeBlackHoleMode,
 } from '../engine/constants';
 import { computePistonPhase01, isCrusherInCrushWindow } from '../obstacles/ProceduralTrackGen';
+import {
+  stepBlackHoleObstacle,
+  stepLaserBeamObstacle,
+  stepLavaZonePose,
+  stepSuddenDeathGateObstacle,
+} from '../obstacles/StageHazards';
 import type {
   Arena,
+  BlackHoleObstacle,
   BlackHoleViewState,
   ClosingWallObstacle,
   ClosingWallState,
@@ -27,15 +34,18 @@ import type {
   GravityFlipViewState,
   HazardRenderState,
   KinematicObstacle,
+  LaserBeamObstacle,
   LaserBeamState,
   LaserSweeperMode,
   LaserSweeperPhase,
   LaserSweeperViewState,
   LavaDirection,
+  LavaZoneObstacle,
   PistonObstacle,
   SawbladeObstacle,
   SawbladeState,
   SimulationView,
+  SuddenDeathGateObstacle,
   SuddenDeathGateRenderState,
   TimelineEvent,
   WindZoneObstacle,
@@ -279,6 +289,10 @@ export interface ScrubViewScratch {
   readonly sawblades: SawbladeObstacle[];
   readonly windZones: WindZoneObstacle[];
   readonly closingWalls: ClosingWallObstacle[];
+  readonly lavaZones: LavaZoneObstacle[];
+  readonly blackHoles: BlackHoleObstacle[];
+  readonly laserBeams: LaserBeamObstacle[];
+  readonly suddenDeathGates: SuddenDeathGateObstacle[];
   readonly arena: Arena;
   readonly ranking: number[];
   readonly seenTop: Uint8Array;
@@ -1125,6 +1139,13 @@ export class ScrubCache {
       state: 'inactive',
     }));
 
+    const lavaZones: LavaZoneObstacle[] = (arena.lavaZones ?? []).map((lz) => ({ ...lz }));
+    const blackHoles: BlackHoleObstacle[] = (arena.blackHoles ?? []).map((bh) => ({ ...bh }));
+    const laserBeams: LaserBeamObstacle[] = (arena.laserBeams ?? []).map((lb) => ({ ...lb }));
+    const suddenDeathGates: SuddenDeathGateObstacle[] = (arena.suddenDeathGates ?? []).map((g) => ({
+      ...g,
+    }));
+
     const clonedArena: Arena = {
       presetId: arena.presetId,
       label: arena.label,
@@ -1144,6 +1165,10 @@ export class ScrubCache {
       sawblades: arena.sawblades,
       windZones: arena.windZones,
       closingWalls: arena.closingWalls,
+      lavaZones,
+      blackHoles,
+      laserBeams,
+      suddenDeathGates,
       preStep: () => {
         // Read-only visual preview arena
       },
@@ -1162,6 +1187,10 @@ export class ScrubCache {
       sawblades,
       windZones,
       closingWalls,
+      lavaZones,
+      blackHoles,
+      laserBeams,
+      suddenDeathGates,
       tick: 0,
       simTime: 0,
       seed: this.seed,
@@ -1194,6 +1223,10 @@ export class ScrubCache {
       sawblades,
       windZones,
       closingWalls,
+      lavaZones,
+      blackHoles,
+      laserBeams,
+      suddenDeathGates,
       arena: clonedArena,
       ranking,
       seenTop,
@@ -1882,7 +1915,26 @@ export class ScrubCache {
       }
     }
 
-    // 5. Timeline events triggered flags
+    // 5. Timeline events triggered flags & stage-placed closed-form spatial hazards
+    for (let i = 0; i < scratch.lavaZones.length; i++) {
+      stepLavaZonePose(scratch.lavaZones[i] as LavaZoneObstacle, interpTime);
+    }
+    for (let i = 0; i < scratch.blackHoles.length; i++) {
+      stepBlackHoleObstacle(scratch.blackHoles[i] as BlackHoleObstacle, interpTime);
+    }
+    for (let i = 0; i < scratch.laserBeams.length; i++) {
+      stepLaserBeamObstacle(
+        scratch.laserBeams[i] as LaserBeamObstacle,
+        interpTime,
+        scratch.arena.bounds,
+      );
+    }
+    for (let i = 0; i < scratch.suddenDeathGates.length; i++) {
+      stepSuddenDeathGateObstacle(
+        scratch.suddenDeathGates[i] as SuddenDeathGateObstacle,
+        interpTime,
+      );
+    }
     for (let i = 0; i < scratch.timelineEvents.length; i++) {
       const ev = scratch.timelineEvents[i] as TimelineEvent;
       ev.triggered = ev.timeSec <= interpTime + 1e-6;

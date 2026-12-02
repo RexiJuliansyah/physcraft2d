@@ -17,9 +17,11 @@ import {
   sanitizeConfig,
 } from './constants';
 import { buildArenaFromBlueprint } from '../obstacles/StageBuilder';
+import { pointToSegmentDistance } from '../rules/LaserSweeperRule';
 import type {
   Arena,
   ArenaFactory,
+  BlackHoleObstacle,
   BlackHoleViewState,
   BoostPadObstacle,
   ClosingWallObstacle,
@@ -27,7 +29,9 @@ import type {
   EntityRecord,
   GravityFlipViewState,
   HazardRenderState,
+  LaserBeamObstacle,
   LaserSweeperViewState,
+  LavaZoneObstacle,
   PistonObstacle,
   RapierWorld,
   RuleConfigEntry,
@@ -37,6 +41,7 @@ import type {
   SawbladeObstacle,
   SimConfig,
   SimulationView,
+  SuddenDeathGateObstacle,
   TimelineEvent,
   WindZoneObstacle,
   WinnerRecord,
@@ -79,6 +84,11 @@ const EMPTY_HAZARDS: HazardRenderState = {
   gravityFlip: null,
   laserSweeper: null,
 };
+
+const EMPTY_LAVA_ZONES: readonly LavaZoneObstacle[] = [];
+const EMPTY_BLACK_HOLES: readonly BlackHoleObstacle[] = [];
+const EMPTY_LASER_BEAMS: readonly LaserBeamObstacle[] = [];
+const EMPTY_SUDDEN_DEATH_GATES: readonly SuddenDeathGateObstacle[] = [];
 
 /**
  * Canonical fixed-timestep orchestrator (headless — no DOM, no renderer, no store).
@@ -163,6 +173,18 @@ export class SimulationEngine implements SimulationView {
   }
   get closingWalls(): readonly ClosingWallObstacle[] {
     return this.mergedClosingWalls;
+  }
+  get lavaZones(): readonly LavaZoneObstacle[] {
+    return this.currentArena?.lavaZones ?? EMPTY_LAVA_ZONES;
+  }
+  get blackHoles(): readonly BlackHoleObstacle[] {
+    return this.currentArena?.blackHoles ?? EMPTY_BLACK_HOLES;
+  }
+  get laserBeams(): readonly LaserBeamObstacle[] {
+    return this.currentArena?.laserBeams ?? EMPTY_LASER_BEAMS;
+  }
+  get suddenDeathGates(): readonly SuddenDeathGateObstacle[] {
+    return this.currentArena?.suddenDeathGates ?? EMPTY_SUDDEN_DEATH_GATES;
   }
   get tick(): number {
     return this.tickCount;
@@ -357,12 +379,14 @@ export class SimulationEngine implements SimulationView {
     this.applyConveyorDrive(world, arena);
     this.applyAntiStallNudges(world, arena);
     arena.preStep((this.tickCount + 1) * FIXED_DT, this.handlePistonSlam);
+    this.applyStageBlackHolePull(world, arena);
     this.refreshMergedClosingWalls();
 
     // Guardrail #2 / #3: pre-step geometric pinch crush & spiked wall detection flushes trapped orbs BEFORE
     // Rapier steps kinematic slabs against opposing walls/floors (prevents violent squeezing/tunneling).
     this.detectCrushedOrbs(arena);
     this.detectClosingWallEliminations(arena);
+    this.detectStageSuddenDeathGatePinch(arena);
     if (this.pendingRemovals.size > 0) {
       this.flushDeferredWorldMutations(world);
     }
@@ -394,9 +418,13 @@ export class SimulationEngine implements SimulationView {
     // Post-step geometric pinch crush & closing wall safety passes
     this.detectCrushedOrbs(arena);
     this.detectClosingWallEliminations(arena);
+    this.detectStageSuddenDeathGatePinch(arena);
     this.applyBoostPads(world, arena);
     this.applyWindZones(world);
     this.detectSawbladeSlices();
+    this.detectStageLavaZoneEliminations(arena);
+    this.detectStageBlackHoleEliminations(arena);
+    this.detectStageLaserBeamEliminations(arena);
     this.rules?.onPostStep(ctx);
     this.flushDeferredWorldMutations(world);
 
@@ -877,6 +905,186 @@ export class SimulationEngine implements SimulationView {
     }
   }
 
+  /** Softened inverse-square gravitational pull + clockwise swirl for stage-placed Black Holes. */
+  private applyStageBlackHolePull(world: RapierWorld, arena: Arena): void {
+    const holes = arena.blackHoles;
+    if (!holes || holes.length === 0) return;
+
+    const entities = this.entityManager.all;
+    for (let hi = 0; hi < holes.length; hi++) {
+      const bh = holes[hi] as BlackHoleObstacle;
+      if (!bh.active || bh.intensity <= 1e-6) continue;
+
+      const pullR = bh.pullRadius;
+      const pullSq = pullR * pullR;
+      const softMin = Math.max(0.12, bh.killRadius * 0.85);
+
+      for (let ei = 0; ei < entities.length; ei++) {
+        const e = entities[ei] as EntityRecord;
+        if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+
+        const dx = bh.centerX - e.x;
+        const dy = bh.centerY - e.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq > pullSq) continue;
+
+        const body = world.getRigidBody(e.bodyHandle);
+        if (!body) continue;
+
+        const d = Math.sqrt(distSq);
+        let nx: number;
+        let ny: number;
+        if (d < 1e-4) {
+          const hash = Math.imul((e.id + 1) >>> 0, 2654435761) >>> 0;
+          const a = (hash / 4294967296) * Math.PI * 2;
+          nx = Math.cos(a);
+          ny = Math.sin(a);
+        } else {
+          nx = dx / d;
+          ny = dy / d;
+        }
+        const tx = ny;
+        const ty = -nx;
+
+        const vel = body.linvel();
+        let vx = Number.isFinite(vel.x) ? vel.x : 0;
+        let vy = Number.isFinite(vel.y) ? vel.y : 0;
+
+        const softDist = Math.max(d, softMin);
+        const invSq = Math.min(pullSq / (softDist * softDist), 16.0);
+        const normDist = clamp(d / pullR, 0, 1);
+        const edgeFade = 1 - normDist * normDist;
+        const radialAccel = bh.strength * 14.0 * bh.intensity * invSq * (0.25 + 0.75 * edgeFade);
+        const dvRadial = clamp(radialAccel * FIXED_DT, 0, 1.65);
+        const dvTangent = dvRadial * 0.18;
+
+        vx += nx * dvRadial + tx * dvTangent;
+        vy += ny * dvRadial + ty * dvTangent;
+
+        const spd = Math.hypot(vx, vy);
+        if (spd > 32.0 && spd > 1e-6) {
+          const s = 32.0 / spd;
+          vx *= s;
+          vy *= s;
+        }
+        if (Number.isFinite(vx) && Number.isFinite(vy)) {
+          body.setLinvel({ x: vx, y: vy }, true);
+        }
+      }
+    }
+  }
+
+  /** Event-horizon core elimination for active stage-placed Black Holes. */
+  private detectStageBlackHoleEliminations(arena: Arena): void {
+    const holes = arena.blackHoles;
+    if (!holes || holes.length === 0) return;
+
+    const entities = this.entityManager.all;
+    for (let ei = 0; ei < entities.length; ei++) {
+      const e = entities[ei] as EntityRecord;
+      if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+      for (let hi = 0; hi < holes.length; hi++) {
+        const bh = holes[hi] as BlackHoleObstacle;
+        if (!bh.active) continue;
+        const dx = bh.centerX - e.x;
+        const dy = bh.centerY - e.y;
+        const hitR = bh.killRadius + e.radius * 0.45;
+        if (dx * dx + dy * dy <= hitR * hitR) {
+          this.queueEntityRemoval(e.id, 'blackHole');
+          break;
+        }
+      }
+    }
+  }
+
+  /** Circle-vs-AABB contact elimination for active stage-placed Lava Zones (`static` or `rising`). */
+  private detectStageLavaZoneEliminations(arena: Arena): void {
+    const zones = arena.lavaZones;
+    if (!zones || zones.length === 0) return;
+
+    const entities = this.entityManager.all;
+    for (let ei = 0; ei < entities.length; ei++) {
+      const e = entities[ei] as EntityRecord;
+      if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+      const hitR = e.radius * 0.55;
+      const hitRSq = hitR * hitR;
+      for (let zi = 0; zi < zones.length; zi++) {
+        const z = zones[zi] as LavaZoneObstacle;
+        if (!z.active) continue;
+        const cx = clamp(e.x, z.curMinX, z.curMaxX);
+        const cy = clamp(e.y, z.curMinY, z.curMaxY);
+        const dx = e.x - cx;
+        const dy = e.y - cy;
+        if (dx * dx + dy * dy <= hitRSq) {
+          this.queueEntityRemoval(e.id, 'Lava');
+          break;
+        }
+      }
+    }
+  }
+
+  /** Segment-vs-circle elimination for firing stage-placed Laser Sweeper beams. */
+  private detectStageLaserBeamEliminations(arena: Arena): void {
+    const beams = arena.laserBeams;
+    if (!beams || beams.length === 0) return;
+
+    const entities = this.entityManager.all;
+    for (let ei = 0; ei < entities.length; ei++) {
+      const e = entities[ei] as EntityRecord;
+      if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+      const hitR = 0.16 + e.radius * 0.75;
+      for (let bi = 0; bi < beams.length; bi++) {
+        const b = beams[bi] as LaserBeamObstacle;
+        if (b.phase !== 'firing') continue;
+        const { dist } = pointToSegmentDistance(e.x, e.y, b.originX, b.originY, b.endX, b.endY);
+        if (dist <= hitR) {
+          this.queueEntityRemoval(e.id, 'laser');
+          break;
+        }
+      }
+    }
+  }
+
+  /** Oriented jaw pinch/embed safety elimination for stage-placed Sudden Death Gates. */
+  private detectStageSuddenDeathGatePinch(arena: Arena): void {
+    const gates = arena.suddenDeathGates;
+    if (!gates || gates.length === 0) return;
+
+    const entities = this.entityManager.all;
+    for (let gi = 0; gi < gates.length; gi++) {
+      const g = gates[gi] as SuddenDeathGateObstacle;
+      if (!g.active || g.progress < 0.05) continue;
+
+      const cosNeg = Math.cos(-g.angle);
+      const sinNeg = Math.sin(-g.angle);
+      const halfW = g.width * 0.5;
+      const halfH = g.height * 0.5;
+      const innerHalfGap = halfW * (1 - g.progress);
+
+      for (let ei = 0; ei < entities.length; ei++) {
+        const e = entities[ei] as EntityRecord;
+        if (!e.alive || this.pendingRemovals.has(e.id)) continue;
+
+        const dx = e.x - g.x;
+        const dy = e.y - g.y;
+        const lx = dx * cosNeg - dy * sinNeg;
+        const ly = dx * sinNeg + dy * cosNeg;
+        if (Math.abs(ly) > halfH + e.radius * 0.3 || Math.abs(lx) > halfW + e.radius * 0.3) {
+          continue;
+        }
+
+        const embedded = Math.abs(lx) >= innerHalfGap + e.radius * 0.3 && Math.abs(ly) <= halfH * 0.85;
+        const pinched =
+          g.progress >= 0.85 &&
+          innerHalfGap * 2 <= e.radius * 1.65 &&
+          Math.abs(lx) <= innerHalfGap + e.radius;
+        if (embedded || pinched) {
+          this.queueEntityRemoval(e.id, 'Sudden Death Gate');
+        }
+      }
+    }
+  }
+
   /**
    * Deterministic geometric pinch crush detection for vertical & multi-axis hydraulic presses.
    * - Preserves the legacy `'hydraulic-crusher'` downward `anvilY` branch 100% bit-identically.
@@ -1186,7 +1394,11 @@ export class SimulationEngine implements SimulationView {
         arena.finishGates.length > 0 ||
         arena.pistons.some((p) => p.crushEnabled ?? p.crushesOrbs) ||
         arena.sawblades.length > 0 ||
-        arena.closingWalls.some((w) => w.lethalOnTouch || w.maxTravel > 0));
+        arena.closingWalls.some((w) => w.lethalOnTouch || w.maxTravel > 0) ||
+        (arena.lavaZones?.length ?? 0) > 0 ||
+        (arena.blackHoles?.length ?? 0) > 0 ||
+        (arena.laserBeams?.length ?? 0) > 0 ||
+        (arena.suddenDeathGates?.length ?? 0) > 0);
     if (!this.rules?.hasEliminationRule() && !arenaSelfTerminates) return;
     if (this.entityManager.all.length <= 1) return;
 

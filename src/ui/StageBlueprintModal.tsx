@@ -7,6 +7,7 @@ import {
   type StageBlueprint,
 } from '../obstacles/StageBlueprint';
 import { useStageEditorStore } from '../store/stageEditorStore';
+import { useStudioStore } from '../store/studioStore';
 
 export function StageBlueprintModal() {
   const open = useStageEditorStore((s) => s.jsonModalOpen);
@@ -24,6 +25,9 @@ export function StageBlueprintModal() {
       }}
       onApply={(blueprint) => {
         applyEdit(blueprint, null);
+        if (useStudioStore.getState().simConfig.customStage || blueprint.stageRules !== undefined) {
+          useStudioStore.getState().setCustomStage(blueprint, true);
+        }
         studioController.fitEditorCamera(blueprint);
         setOpen(false);
       }}

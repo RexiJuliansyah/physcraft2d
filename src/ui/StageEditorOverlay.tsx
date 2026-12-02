@@ -67,6 +67,10 @@ const VALID_PALETTE_KINDS = new Set<StageObjectKind>([
   'sawblade',
   'windZone',
   'closingWall',
+  'lavaZone',
+  'blackHole',
+  'laserBeam',
+  'suddenDeathGate',
   'spawnZone',
   'finishGate',
 ]);
@@ -654,9 +658,9 @@ export function StageEditorOverlay() {
               const p0 = worldToCss(selGeom.guideVector.fromX, selGeom.guideVector.fromY);
               const p1 = worldToCss(selGeom.guideVector.toX, selGeom.guideVector.toY);
               const marker =
-                selGeom.guideVector.color === '#f59e0b'
+                selGeom.guideVector.color === '#f59e0b' || selGeom.guideVector.color === '#f97316'
                   ? 'url(#editor-arrow-amber)'
-                  : selGeom.guideVector.color === '#f43f5e'
+                  : selGeom.guideVector.color === '#f43f5e' || selGeom.guideVector.color === '#ef4444'
                     ? 'url(#editor-arrow-rose)'
                     : 'url(#editor-arrow-cyan)';
               return (

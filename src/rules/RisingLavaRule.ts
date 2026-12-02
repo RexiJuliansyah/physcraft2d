@@ -98,6 +98,48 @@ export class RisingLavaRule implements RulePlugin {
     this.sensorHandle = collider.handle;
   }
 
+  onConfigSync(ctx: RuleContext): void {
+    const resolvedDir = this.resolveCurrentDirection(ctx.arena);
+    if (!this.enabled) {
+      this.active = false;
+      this.activeDir = resolvedDir;
+      return;
+    }
+
+    const onsetTime = this.params['onsetTime'] ?? 25;
+    if (ctx.simTime < onsetTime) {
+      this.activeDir = resolvedDir;
+      this.lavaY = ctx.arena.bounds.maxY + 1.5;
+      this.lavaFront = this.getStartFront(resolvedDir, ctx.arena);
+      this.active = false;
+      this.stage = 0;
+      this.bannerText = null;
+      this.body?.setTranslation(
+        {
+          x: this.centerX,
+          y: resolvedDir === 'bottom' ? this.lavaY + SENSOR_HALF_H : this.parkY,
+        },
+        false,
+      );
+      return;
+    }
+
+    if (resolvedDir !== this.activeDir) {
+      this.activeDir = resolvedDir;
+      this.lavaFront = this.getStartFront(resolvedDir, ctx.arena);
+      if (resolvedDir === 'bottom') {
+        this.lavaY = this.lavaFront;
+      }
+      this.body?.setTranslation(
+        {
+          x: this.centerX,
+          y: resolvedDir === 'bottom' ? this.lavaY + SENSOR_HALF_H : this.parkY,
+        },
+        false,
+      );
+    }
+  }
+
   onPreStep(ctx: RuleContext): void {
     if (!this.enabled || !this.body) {
       this.active = false;

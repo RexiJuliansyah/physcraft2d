@@ -5,8 +5,12 @@
 import {
   CONVEYOR_SPEED_MAX,
   CONVEYOR_SPEED_MIN,
+  MAX_BLACK_HOLES,
   MAX_CLOSING_WALLS,
+  MAX_LASER_BEAMS,
+  MAX_LAVA_ZONES,
   MAX_SAWBLADES,
+  MAX_SUDDEN_DEATH_GATES,
   MAX_WIND_ZONES,
   STAGE_BLUEPRINT_VERSION,
   STAGE_LIMITS,
@@ -16,33 +20,46 @@ import {
 import type {
   Arena,
   ArenaOrientation,
+  BlackHoleObstacle,
   BoostPadObstacle,
   Bounds,
   ClosingWallObstacle,
   ConveyorBeltObstacle,
   HazardRenderState,
   KinematicObstacle,
+  LaserBeamObstacle,
+  LavaZoneDirection,
+  LavaZoneMode,
+  LavaZoneObstacle,
   PistonObstacle,
   SawbladeObstacle,
   SimulationView,
   StageFinishGate,
   StaticObstacleShape,
+  SuddenDeathGateObstacle,
   Vec2,
   WindZoneObstacle,
 } from '../engine/types';
 import { TRACK_CONSTANTS as P } from '../obstacles/ObstaclePresets';
 import { computePistonPhase01, evalCrusherProfile } from '../obstacles/ProceduralTrackGen';
+import { pointToSegmentDistance } from '../rules/LaserSweeperRule';
 import {
   canonicalizeConveyorOrientation,
   cloneStageBlueprint,
   sanitizeStageBlueprint,
+  type BlackHoleSpec,
+  type LaserBeamSpec,
+  type LavaZoneSpec,
   type StageBlueprint,
   type StageClosingWallBlueprint,
+  type StageGlobalRulesSpec,
   type StagePistonBlueprint,
   type StageSawbladeBlueprint,
   type StageSpinnerBlueprint,
   type StageWindZoneBlueprint,
+  type SuddenDeathGateSpec,
 } from '../obstacles/StageBlueprint';
+import { clipFiniteLaserRay } from '../obstacles/StageHazards';
 
 export type StageObjectKind =
   | 'wall'
@@ -55,6 +72,10 @@ export type StageObjectKind =
   | 'sawblade'
   | 'windZone'
   | 'closingWall'
+  | 'lavaZone'
+  | 'blackHole'
+  | 'laserBeam'
+  | 'suddenDeathGate'
   | 'spawnZone'
   | 'finishGate';
 
@@ -114,6 +135,10 @@ export const STAGE_OBJECT_LABELS: Readonly<Record<StageObjectKind, string>> = {
   sawblade: 'Sawblade',
   windZone: 'Wind Jet',
   closingWall: 'Closing Wall',
+  lavaZone: 'Lava Zone',
+  blackHole: 'Black Hole',
+  laserBeam: 'Laser Sweeper',
+  suddenDeathGate: 'Sudden Death Gate',
   spawnZone: 'Spawn Zone',
   finishGate: 'Finish Gate',
 };
@@ -279,6 +304,10 @@ export function nextStageObjectId(bp: StageBlueprint): number {
   scan(bp.sawblades);
   scan(bp.windZones);
   scan(bp.closingWalls);
+  if (bp.lavaZones) scan(bp.lavaZones);
+  if (bp.blackHoles) scan(bp.blackHoles);
+  if (bp.laserBeams) scan(bp.laserBeams);
+  if (bp.suddenDeathGates) scan(bp.suddenDeathGates);
   scan(bp.finishGates);
   return maxId + 1;
 }
@@ -716,6 +745,89 @@ export function addStageObject(
         selected: { kind: 'finishGate', id },
       };
     }
+
+    case 'lavaZone': {
+      const cur = next.lavaZones ?? [];
+      if (cur.length >= MAX_LAVA_ZONES) {
+        return { blueprint: next, selected: null };
+      }
+      const lz: LavaZoneSpec = {
+        id,
+        x: cx,
+        y: cy,
+        width: 12,
+        height: 3.5,
+        mode: 'static',
+      };
+      return {
+        blueprint: { ...next, lavaZones: [...cur, lz] },
+        selected: { kind: 'lavaZone', id },
+      };
+    }
+
+    case 'blackHole': {
+      const cur = next.blackHoles ?? [];
+      if (cur.length >= MAX_BLACK_HOLES) {
+        return { blueprint: next, selected: null };
+      }
+      const bh: BlackHoleSpec = {
+        id,
+        centerX: cx,
+        centerY: cy,
+        pullRadius: 6.0,
+        killRadius: 0.9,
+        strength: 1.8,
+        onsetTime: 0,
+      };
+      return {
+        blueprint: { ...next, blackHoles: [...cur, bh] },
+        selected: { kind: 'blackHole', id },
+      };
+    }
+
+    case 'laserBeam': {
+      const cur = next.laserBeams ?? [];
+      if (cur.length >= MAX_LASER_BEAMS) {
+        return { blueprint: next, selected: null };
+      }
+      const isHoriz = next.orientation === 'horizontal';
+      const lb: LaserBeamSpec = {
+        id,
+        originX: cx,
+        originY: cy,
+        angle: isHoriz ? round2(Math.PI * 0.5) : 0,
+        length: isHoriz ? Math.min(22, next.height) : Math.min(24, next.width),
+        sweepAngle: 0.55,
+        sweepSpeed: 1.4,
+        onsetTime: 0,
+      };
+      return {
+        blueprint: { ...next, laserBeams: [...cur, lb] },
+        selected: { kind: 'laserBeam', id },
+      };
+    }
+
+    case 'suddenDeathGate': {
+      const cur = next.suddenDeathGates ?? [];
+      if (cur.length >= MAX_SUDDEN_DEATH_GATES) {
+        return { blueprint: next, selected: null };
+      }
+      const isHoriz = next.orientation === 'horizontal';
+      const sdg: SuddenDeathGateSpec = {
+        id,
+        x: cx,
+        y: cy,
+        width: isHoriz ? Math.min(18, next.height - 2) : Math.min(18, next.width - 2),
+        height: 1.8,
+        angle: isHoriz ? round2(Math.PI * 0.5) : 0,
+        onsetTime: 15,
+        closeDuration: 10,
+      };
+      return {
+        blueprint: { ...next, suddenDeathGates: [...cur, sdg] },
+        selected: { kind: 'suddenDeathGate', id },
+      };
+    }
   }
 }
 
@@ -955,6 +1067,97 @@ export function getStageObjectGeometry(
         isCircular: false,
       };
     }
+
+    case 'lavaZone': {
+      const lz = (bp.lavaZones ?? []).find((o) => o.id === ref.id);
+      if (!lz) return null;
+      const isRising = lz.mode === 'rising';
+      const dir = lz.direction ?? 'up';
+      const rise = Math.max(2, lz.maxRise ?? 12);
+      return {
+        kind: 'lavaZone',
+        id: lz.id,
+        x: lz.x,
+        y: lz.y,
+        width: lz.width,
+        height: lz.height,
+        radius: null,
+        angle: 0,
+        rotatable: false,
+        isCircular: false,
+        ...(isRising
+          ? {
+              guideVector: {
+                fromX: lz.x,
+                fromY: lz.y,
+                toX: dir === 'right' ? lz.x + lz.width * 0.5 + rise : lz.x,
+                toY: dir === 'up' ? lz.y - lz.height * 0.5 - rise : lz.y,
+                color: '#f97316',
+              },
+            }
+          : {}),
+      };
+    }
+
+    case 'blackHole': {
+      const bh = (bp.blackHoles ?? []).find((o) => o.id === ref.id);
+      if (!bh) return null;
+      return {
+        kind: 'blackHole',
+        id: bh.id,
+        x: bh.centerX,
+        y: bh.centerY,
+        width: bh.pullRadius * 2,
+        height: bh.pullRadius * 2,
+        radius: bh.pullRadius,
+        angle: 0,
+        rotatable: false,
+        isCircular: true,
+      };
+    }
+
+    case 'laserBeam': {
+      const lb = (bp.laserBeams ?? []).find((o) => o.id === ref.id);
+      if (!lb) return null;
+      const dx = Math.cos(lb.angle);
+      const dy = Math.sin(lb.angle);
+      return {
+        kind: 'laserBeam',
+        id: lb.id,
+        x: lb.originX,
+        y: lb.originY,
+        width: 1.8,
+        height: 1.8,
+        radius: null,
+        angle: lb.angle,
+        rotatable: true,
+        isCircular: false,
+        guideVector: {
+          fromX: lb.originX,
+          fromY: lb.originY,
+          toX: lb.originX + dx * lb.length,
+          toY: lb.originY + dy * lb.length,
+          color: '#ef4444',
+        },
+      };
+    }
+
+    case 'suddenDeathGate': {
+      const g = (bp.suddenDeathGates ?? []).find((o) => o.id === ref.id);
+      if (!g) return null;
+      return {
+        kind: 'suddenDeathGate',
+        id: g.id,
+        x: g.x,
+        y: g.y,
+        width: g.width,
+        height: g.height,
+        radius: null,
+        angle: g.angle,
+        rotatable: true,
+        isCircular: false,
+      };
+    }
   }
 }
 
@@ -988,6 +1191,22 @@ export interface StageObjectPatch {
   readonly closeSpeed?: number;
   readonly onsetTime?: number;
   readonly lethalOnTouch?: boolean;
+  // Lava Zone
+  readonly lavaMode?: LavaZoneMode;
+  readonly lavaDirection?: LavaZoneDirection;
+  readonly riseSpeed?: number;
+  readonly maxRise?: number;
+  // Black Hole
+  readonly pullRadius?: number;
+  readonly killRadius?: number;
+  readonly strength?: number;
+  // Laser Sweeper
+  readonly length?: number;
+  readonly sweepAngle?: number;
+  readonly sweepSpeed?: number;
+  readonly dutyCycle?: number;
+  // Sudden Death Gate
+  readonly closeDuration?: number;
   // Finish Gate
   readonly label?: string;
 }
@@ -1279,6 +1498,93 @@ export function updateStageObject(
       };
       return { ...next, finishGates: list };
     }
+
+    case 'lavaZone': {
+      const list = [...(next.lavaZones ?? [])];
+      const idx = list.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return next;
+      const cur = list[idx] as LavaZoneSpec;
+      const mode: LavaZoneMode = patch.lavaMode ?? cur.mode;
+      const direction: LavaZoneDirection = patch.lavaDirection ?? cur.direction ?? 'up';
+      const riseSpeed = round2(clamp(patch.riseSpeed ?? cur.riseSpeed ?? 1.8, 0.2, 15));
+      const maxRise = round2(clamp(patch.maxRise ?? cur.maxRise ?? 12, 0.5, Math.max(W, H)));
+      const onsetTime = round2(clamp(patch.onsetTime ?? cur.onsetTime ?? 0, 0, 180));
+      list[idx] = {
+        id: cur.id,
+        x: round2(clamp(patch.x ?? cur.x, 0, W)),
+        y: round2(clamp(patch.y ?? cur.y, 0, H)),
+        width: round2(clamp(patch.width ?? cur.width, 1.0, W + 4)),
+        height: round2(clamp(patch.height ?? cur.height, 0.6, H + 4)),
+        mode,
+        ...(mode === 'rising' ? { direction, riseSpeed, maxRise } : {}),
+        ...(onsetTime > 0 ? { onsetTime } : {}),
+      };
+      return { ...next, lavaZones: list };
+    }
+
+    case 'blackHole': {
+      const list = [...(next.blackHoles ?? [])];
+      const idx = list.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return next;
+      const cur = list[idx] as BlackHoleSpec;
+      const pullRadius = round2(clamp(patch.pullRadius ?? patch.radius ?? cur.pullRadius, 1.5, 32));
+      const killRadius = round2(
+        clamp(patch.killRadius ?? cur.killRadius, 0.3, Math.max(0.3, pullRadius - 0.4)),
+      );
+      const onsetTime = round2(clamp(patch.onsetTime ?? cur.onsetTime ?? 0, 0, 180));
+      list[idx] = {
+        id: cur.id,
+        centerX: round2(clamp(patch.x ?? cur.centerX, 0.5, W - 0.5)),
+        centerY: round2(clamp(patch.y ?? cur.centerY, 0.5, H - 0.5)),
+        pullRadius,
+        killRadius,
+        strength: round2(clamp(patch.strength ?? cur.strength, 0.4, 5.0)),
+        ...(onsetTime > 0 ? { onsetTime } : {}),
+      };
+      return { ...next, blackHoles: list };
+    }
+
+    case 'laserBeam': {
+      const list = [...(next.laserBeams ?? [])];
+      const idx = list.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return next;
+      const cur = list[idx] as LaserBeamSpec;
+      const maxDim = Math.hypot(W, H);
+      const sweepAngle = round2(clamp(patch.sweepAngle ?? cur.sweepAngle ?? 0, 0, Math.PI));
+      const sweepSpeed = round2(clamp(patch.sweepSpeed ?? cur.sweepSpeed ?? 1.4, 0, 8));
+      const onsetTime = round2(clamp(patch.onsetTime ?? cur.onsetTime ?? 0, 0, 180));
+      const pulse = round2(clamp(patch.pulseIntervalSec ?? cur.pulseIntervalSec ?? 0, 0, 20));
+      const duty = round2(clamp(patch.dutyCycle ?? cur.dutyCycle ?? (pulse > 0 ? 0.65 : 1), 0.2, 1));
+      list[idx] = {
+        id: cur.id,
+        originX: round2(clamp(patch.x ?? cur.originX, 0, W)),
+        originY: round2(clamp(patch.y ?? cur.originY, 0, H)),
+        angle: cleanZero(round2(patch.angle ?? cur.angle)),
+        length: round2(clamp(patch.length ?? cur.length, 2.0, maxDim)),
+        ...(sweepAngle > 0 ? { sweepAngle, sweepSpeed } : {}),
+        ...(onsetTime > 0 ? { onsetTime } : {}),
+        ...(pulse > 0 ? { pulseIntervalSec: pulse, dutyCycle: duty } : {}),
+      };
+      return { ...next, laserBeams: list };
+    }
+
+    case 'suddenDeathGate': {
+      const list = [...(next.suddenDeathGates ?? [])];
+      const idx = list.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return next;
+      const cur = list[idx] as SuddenDeathGateSpec;
+      list[idx] = {
+        id: cur.id,
+        x: round2(clamp(patch.x ?? cur.x, 0.5, W - 0.5)),
+        y: round2(clamp(patch.y ?? cur.y, 0.5, H - 0.5)),
+        width: round2(clamp(patch.width ?? cur.width, 2.0, Math.max(W, H))),
+        height: round2(clamp(patch.height ?? cur.height, 0.8, 8.0)),
+        angle: cleanZero(round2(patch.angle ?? cur.angle)),
+        onsetTime: round2(clamp(patch.onsetTime ?? cur.onsetTime, 0, 180)),
+        closeDuration: round2(clamp(patch.closeDuration ?? cur.closeDuration, 1, 60)),
+      };
+      return { ...next, suddenDeathGates: list };
+    }
   }
 }
 
@@ -1307,6 +1613,10 @@ export function resizeStageObject(
   if (geom.isCircular) {
     const r = Math.max(0.4, snapValue(Math.max(nextWidth, nextHeight) * 0.5, snapStepM));
     return updateStageObject(bp, ref, { radius: r });
+  }
+  if (ref.kind === 'laserBeam') {
+    const len = Math.max(2.0, snapValue(Math.max(nextWidth, nextHeight) * 0.5, snapStepM));
+    return updateStageObject(bp, ref, { length: len });
   }
   const w = Math.max(0.6, snapValue(nextWidth, snapStepM));
   const h = Math.max(0.4, snapValue(nextHeight, snapStepM));
@@ -1513,6 +1823,74 @@ export function duplicateStageObject(
         selected: { kind: 'finishGate', id },
       };
     }
+
+    case 'lavaZone': {
+      const cur = next.lavaZones ?? [];
+      if (cur.length >= MAX_LAVA_ZONES) return { blueprint: next, selected: ref };
+      const src = cur.find((o) => o.id === ref.id);
+      if (!src) return { blueprint: next, selected: null };
+      const copy: LavaZoneSpec = {
+        ...src,
+        id,
+        x: round2(clamp(src.x + offsetM, 1, W - 1)),
+        y: round2(clamp(src.y + offsetM, 1, H - 1)),
+      };
+      return {
+        blueprint: { ...next, lavaZones: [...cur, copy] },
+        selected: { kind: 'lavaZone', id },
+      };
+    }
+
+    case 'blackHole': {
+      const cur = next.blackHoles ?? [];
+      if (cur.length >= MAX_BLACK_HOLES) return { blueprint: next, selected: ref };
+      const src = cur.find((o) => o.id === ref.id);
+      if (!src) return { blueprint: next, selected: null };
+      const copy: BlackHoleSpec = {
+        ...src,
+        id,
+        centerX: round2(clamp(src.centerX + offsetM, 1, W - 1)),
+        centerY: round2(clamp(src.centerY + offsetM, 1, H - 1)),
+      };
+      return {
+        blueprint: { ...next, blackHoles: [...cur, copy] },
+        selected: { kind: 'blackHole', id },
+      };
+    }
+
+    case 'laserBeam': {
+      const cur = next.laserBeams ?? [];
+      if (cur.length >= MAX_LASER_BEAMS) return { blueprint: next, selected: ref };
+      const src = cur.find((o) => o.id === ref.id);
+      if (!src) return { blueprint: next, selected: null };
+      const copy: LaserBeamSpec = {
+        ...src,
+        id,
+        originX: round2(clamp(src.originX + offsetM, 0.5, W - 0.5)),
+        originY: round2(clamp(src.originY + offsetM, 0.5, H - 0.5)),
+      };
+      return {
+        blueprint: { ...next, laserBeams: [...cur, copy] },
+        selected: { kind: 'laserBeam', id },
+      };
+    }
+
+    case 'suddenDeathGate': {
+      const cur = next.suddenDeathGates ?? [];
+      if (cur.length >= MAX_SUDDEN_DEATH_GATES) return { blueprint: next, selected: ref };
+      const src = cur.find((o) => o.id === ref.id);
+      if (!src) return { blueprint: next, selected: null };
+      const copy: SuddenDeathGateSpec = {
+        ...src,
+        id,
+        x: round2(clamp(src.x + offsetM, 1, W - 1)),
+        y: round2(clamp(src.y + offsetM, 1, H - 1)),
+      };
+      return {
+        blueprint: { ...next, suddenDeathGates: [...cur, copy] },
+        selected: { kind: 'suddenDeathGate', id },
+      };
+    }
   }
 }
 
@@ -1568,6 +1946,34 @@ export function deleteStageObject(
         blueprint: { ...next, closingWalls: next.closingWalls.filter((o) => o.id !== ref.id) },
         selected: null,
       };
+    case 'lavaZone': {
+      const rem = (next.lavaZones ?? []).filter((o) => o.id !== ref.id);
+      return {
+        blueprint: cloneStageBlueprint({ ...next, lavaZones: rem }),
+        selected: null,
+      };
+    }
+    case 'blackHole': {
+      const rem = (next.blackHoles ?? []).filter((o) => o.id !== ref.id);
+      return {
+        blueprint: cloneStageBlueprint({ ...next, blackHoles: rem }),
+        selected: null,
+      };
+    }
+    case 'laserBeam': {
+      const rem = (next.laserBeams ?? []).filter((o) => o.id !== ref.id);
+      return {
+        blueprint: cloneStageBlueprint({ ...next, laserBeams: rem }),
+        selected: null,
+      };
+    }
+    case 'suddenDeathGate': {
+      const rem = (next.suddenDeathGates ?? []).filter((o) => o.id !== ref.id);
+      return {
+        blueprint: cloneStageBlueprint({ ...next, suddenDeathGates: rem }),
+        selected: null,
+      };
+    }
     case 'spawnZone': {
       // Strictly preserve >= 1 spawn zone
       if (next.spawnZones.length <= 1) {
@@ -1595,8 +2001,8 @@ export function clearStageObjects(bp: StageBlueprint): StageBlueprint {
     maxX: Math.min(bp.width - 2, 12),
     maxY: Math.min(bp.height - 2, 10),
   };
-  return {
-    ...cloneStageBlueprint(bp),
+  return cloneStageBlueprint({
+    ...bp,
     spawnZones: [{ ...firstSpawn }],
     finishGates: [],
     finishLineX: null,
@@ -1609,7 +2015,28 @@ export function clearStageObjects(bp: StageBlueprint): StageBlueprint {
     sawblades: [],
     windZones: [],
     closingWalls: [],
+    lavaZones: [],
+    blackHoles: [],
+    laserBeams: [],
+    suddenDeathGates: [],
+  });
+}
+
+/** Updates optional persisted global-only `stageRules` on `StageBlueprint` cleanly. */
+export function updateStageGlobalRules(
+  bp: StageBlueprint,
+  nextRules: StageGlobalRulesSpec | undefined,
+): StageBlueprint {
+  const raw: StageBlueprint = {
+    ...cloneStageBlueprint(bp),
+    ...(nextRules !== undefined ? { stageRules: nextRules } : {}),
   };
+  if (nextRules === undefined) {
+    const mutable = { ...raw } as { stageRules?: StageGlobalRulesSpec };
+    delete mutable.stageRules;
+    return sanitizeStageBlueprint(mutable) ?? cloneStageBlueprint(bp);
+  }
+  return sanitizeStageBlueprint(raw) ?? cloneStageBlueprint(bp);
 }
 
 /** Updates arena dimensions (`width` 20–160m, `height` 15–120m editor UI) & clamps objects inside. */
@@ -1687,6 +2114,42 @@ export function listStageObjects(bp: StageBlueprint): StageObjectSummary[] {
       y: cw.originY,
     });
   }
+  for (const lz of bp.lavaZones ?? []) {
+    out.push({
+      kind: 'lavaZone',
+      id: lz.id,
+      label: `Lava Zone #${lz.id}`,
+      x: lz.x,
+      y: lz.y,
+    });
+  }
+  for (const bh of bp.blackHoles ?? []) {
+    out.push({
+      kind: 'blackHole',
+      id: bh.id,
+      label: `Black Hole #${bh.id}`,
+      x: bh.centerX,
+      y: bh.centerY,
+    });
+  }
+  for (const lb of bp.laserBeams ?? []) {
+    out.push({
+      kind: 'laserBeam',
+      id: lb.id,
+      label: `Laser Sweeper #${lb.id}`,
+      x: lb.originX,
+      y: lb.originY,
+    });
+  }
+  for (const sdg of bp.suddenDeathGates ?? []) {
+    out.push({
+      kind: 'suddenDeathGate',
+      id: sdg.id,
+      label: `Sudden Death Gate #${sdg.id}`,
+      x: sdg.x,
+      y: sdg.y,
+    });
+  }
   for (const bpPad of bp.boostPads) {
     out.push({
       kind: 'boostPad',
@@ -1759,6 +2222,20 @@ export function hitTestStageObjects(
         Math.abs(lx) <= g.width * 0.5 + toleranceM &&
         Math.abs(ly) <= g.height * 0.5 + toleranceM;
       area = g.width * g.height;
+      if (!hit && ref.kind === 'laserBeam' && g.guideVector) {
+        const { dist } = pointToSegmentDistance(
+          worldX,
+          worldY,
+          g.guideVector.fromX,
+          g.guideVector.fromY,
+          g.guideVector.toX,
+          g.guideVector.toY,
+        );
+        if (dist <= 0.65 + toleranceM) {
+          hit = true;
+          area = 6.0;
+        }
+      }
     }
 
     if (hit && area <= bestArea) {
@@ -1935,6 +2412,81 @@ export function buildEditorPreviewView(rawBlueprint: StageBlueprint): Simulation
     state: 'warning',
   }));
 
+  const lavaZones: LavaZoneObstacle[] = (bp.lavaZones ?? []).map((lz) => ({
+    id: lz.id,
+    kind: 'lavaZone',
+    x: lz.x,
+    y: lz.y,
+    width: lz.width,
+    height: lz.height,
+    mode: lz.mode,
+    direction: lz.direction ?? 'up',
+    riseSpeed: lz.riseSpeed ?? 1.8,
+    maxRise: lz.maxRise ?? 12,
+    onsetTime: lz.onsetTime ?? 0,
+    active: true,
+    currentRise: 0,
+    curMinX: lz.x - lz.width * 0.5,
+    curMaxX: lz.x + lz.width * 0.5,
+    curMinY: lz.y - lz.height * 0.5,
+    curMaxY: lz.y + lz.height * 0.5,
+  }));
+
+  const blackHoles: BlackHoleObstacle[] = (bp.blackHoles ?? []).map((bh) => ({
+    id: bh.id,
+    kind: 'blackHole',
+    centerX: bh.centerX,
+    centerY: bh.centerY,
+    pullRadius: bh.pullRadius,
+    killRadius: bh.killRadius,
+    strength: bh.strength,
+    onsetTime: bh.onsetTime ?? 0,
+    active: true,
+    intensity: 0.9,
+  }));
+
+  const laserBeams: LaserBeamObstacle[] = (bp.laserBeams ?? []).map((lb) => {
+    const end = clipFiniteLaserRay(
+      lb.originX,
+      lb.originY,
+      Math.cos(lb.angle),
+      Math.sin(lb.angle),
+      lb.length,
+      bounds,
+    );
+    return {
+      id: lb.id,
+      kind: 'laserBeam',
+      originX: lb.originX,
+      originY: lb.originY,
+      angle: lb.angle,
+      length: lb.length,
+      sweepAngle: lb.sweepAngle ?? 0,
+      sweepSpeed: lb.sweepSpeed ?? 0,
+      onsetTime: lb.onsetTime ?? 0,
+      pulseIntervalSec: lb.pulseIntervalSec ?? 0,
+      dutyCycle: lb.dutyCycle ?? 1.0,
+      phase: 'firing',
+      currentAngle: lb.angle,
+      endX: end.endX,
+      endY: end.endY,
+    };
+  });
+
+  const suddenDeathGates: SuddenDeathGateObstacle[] = (bp.suddenDeathGates ?? []).map((sdg) => ({
+    id: sdg.id,
+    kind: 'suddenDeathGate',
+    x: sdg.x,
+    y: sdg.y,
+    width: sdg.width,
+    height: sdg.height,
+    angle: sdg.angle,
+    onsetTime: sdg.onsetTime,
+    closeDuration: sdg.closeDuration,
+    active: true,
+    progress: 0.32,
+  }));
+
   const spawnZones = bp.spawnZones.map((z) => ({ ...z }));
   const finishGates = bp.finishGates.map((fg) => ({ ...fg }));
 
@@ -1957,6 +2509,10 @@ export function buildEditorPreviewView(rawBlueprint: StageBlueprint): Simulation
     sawblades,
     windZones,
     closingWalls,
+    lavaZones,
+    blackHoles,
+    laserBeams,
+    suddenDeathGates,
     preStep() {
       // Read-only editor preview at t = 0
     },
@@ -1973,6 +2529,10 @@ export function buildEditorPreviewView(rawBlueprint: StageBlueprint): Simulation
     sawblades,
     windZones,
     closingWalls,
+    lavaZones,
+    blackHoles,
+    laserBeams,
+    suddenDeathGates,
     tick: 0,
     simTime: 0,
     seed: 0,

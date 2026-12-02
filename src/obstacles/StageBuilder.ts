@@ -9,11 +9,14 @@ import {
 } from '../engine/constants';
 import type {
   Arena,
+  BlackHoleObstacle,
   BoostPadObstacle,
   Bounds,
   ClosingWallObstacle,
   ConveyorBeltObstacle,
   KinematicObstacle,
+  LaserBeamObstacle,
+  LavaZoneObstacle,
   ObstaclePresetId,
   PistonMotionProfile,
   PistonObstacle,
@@ -22,6 +25,7 @@ import type {
   SawbladeObstacle,
   StageFinishGate,
   StaticObstacleShape,
+  SuddenDeathGateObstacle,
   Vec2,
   WindZoneObstacle,
 } from '../engine/types';
@@ -38,15 +42,26 @@ import {
 import {
   canonicalizeConveyorOrientation,
   sanitizeStageBlueprint,
+  type BlackHoleSpec,
+  type LaserBeamSpec,
+  type LavaZoneSpec,
   type StageBlueprint,
   type StageClosingWallBlueprint,
   type StagePistonBlueprint,
   type StageSawbladeBlueprint,
   type StageSpinnerBlueprint,
   type StageWindZoneBlueprint,
+  type SuddenDeathGateSpec,
 } from './StageBlueprint';
+import {
+  stepBlackHoleObstacle,
+  stepLaserBeamObstacle,
+  stepLavaZonePose,
+  stepSuddenDeathGateObstacle,
+} from './StageHazards';
 
 type RigidBody = ReturnType<RapierWorld['createRigidBody']>;
+type Collider = ReturnType<RapierWorld['createCollider']>;
 
 const MAX_SINE_PISTON_PEAK_SPEED_MPS = 6.5;
 
@@ -66,6 +81,15 @@ interface ClosingWallRuntime {
   readonly obstacle: ClosingWallObstacle;
   readonly body: RigidBody;
   readonly onsetTime: number;
+}
+
+interface SuddenDeathGateRuntime {
+  readonly obstacle: SuddenDeathGateObstacle;
+  readonly leftBody: RigidBody;
+  readonly leftCollider: Collider;
+  readonly rightBody: RigidBody;
+  readonly rightCollider: Collider;
+  wasActive: boolean;
 }
 
 function rotateVec(x: number, y: number, a: number): Vec2 {
@@ -174,6 +198,10 @@ export function buildArenaFromBlueprint(
   const sawblades: SawbladeObstacle[] = [];
   const windZones: WindZoneObstacle[] = [];
   const closingWalls: ClosingWallRuntime[] = [];
+  const lavaZones: LavaZoneObstacle[] = [];
+  const blackHoles: BlackHoleObstacle[] = [];
+  const laserBeams: LaserBeamObstacle[] = [];
+  const suddenDeathGates: SuddenDeathGateRuntime[] = [];
 
   let nextId = 1;
 
@@ -481,6 +509,136 @@ export function buildArenaFromBlueprint(
     closingWalls.push({ obstacle: wall, body, onsetTime });
   }
 
+  // 8b. Stage-Placed Lava Zones (`static` or `rising`)
+  for (const lz of bp.lavaZones ?? []) {
+    const zone: LavaZoneObstacle = {
+      id: nextId++,
+      kind: 'lavaZone',
+      x: lz.x,
+      y: lz.y,
+      width: lz.width,
+      height: lz.height,
+      mode: lz.mode,
+      direction: lz.direction ?? 'up',
+      riseSpeed: lz.riseSpeed ?? 1.8,
+      maxRise: lz.maxRise ?? Math.min(24, H * 0.5),
+      onsetTime: lz.onsetTime ?? 0,
+      active: lz.mode === 'static',
+      currentRise: 0,
+      curMinX: lz.x - lz.width * 0.5,
+      curMaxX: lz.x + lz.width * 0.5,
+      curMinY: lz.y - lz.height * 0.5,
+      curMaxY: lz.y + lz.height * 0.5,
+    };
+    stepLavaZonePose(zone, 0);
+    lavaZones.push(zone);
+  }
+
+  // 8c. Stage-Placed Black Hole Singularities
+  for (const bh of bp.blackHoles ?? []) {
+    const hole: BlackHoleObstacle = {
+      id: nextId++,
+      kind: 'blackHole',
+      centerX: bh.centerX,
+      centerY: bh.centerY,
+      pullRadius: bh.pullRadius,
+      killRadius: bh.killRadius,
+      strength: bh.strength,
+      onsetTime: bh.onsetTime ?? 0,
+      active: false,
+      intensity: 0,
+    };
+    stepBlackHoleObstacle(hole, 0);
+    blackHoles.push(hole);
+  }
+
+  // 8d. Stage-Placed Static / Sweeping Laser Beams
+  for (const lb of bp.laserBeams ?? []) {
+    const beam: LaserBeamObstacle = {
+      id: nextId++,
+      kind: 'laserBeam',
+      originX: lb.originX,
+      originY: lb.originY,
+      angle: lb.angle,
+      length: lb.length,
+      sweepAngle: lb.sweepAngle ?? 0,
+      sweepSpeed: lb.sweepSpeed ?? 0,
+      onsetTime: lb.onsetTime ?? 0,
+      pulseIntervalSec: lb.pulseIntervalSec ?? 0,
+      dutyCycle: lb.dutyCycle ?? 1.0,
+      phase: 'idle',
+      currentAngle: lb.angle,
+      endX: lb.originX + Math.cos(lb.angle) * lb.length,
+      endY: lb.originY + Math.sin(lb.angle) * lb.length,
+    };
+    stepLaserBeamObstacle(beam, 0, bounds);
+    laserBeams.push(beam);
+  }
+
+  // 8e. Stage-Placed Oriented Sudden Death Gates (opposing Rapier kinematic jaws)
+  for (const sdg of bp.suddenDeathGates ?? []) {
+    const gate: SuddenDeathGateObstacle = {
+      id: nextId++,
+      kind: 'suddenDeathGate',
+      x: sdg.x,
+      y: sdg.y,
+      width: sdg.width,
+      height: sdg.height,
+      angle: sdg.angle,
+      onsetTime: sdg.onsetTime,
+      closeDuration: sdg.closeDuration,
+      active: false,
+      progress: 0,
+    };
+    stepSuddenDeathGateObstacle(gate, 0);
+
+    const maxJawLen = gate.width * 0.5;
+    const jawHalfH = gate.height * 0.5;
+    const initActive = gate.progress > 1e-4;
+    const initHalfW = initActive ? Math.max(0.06, maxJawLen * gate.progress * 0.5) : 0.1;
+    const ux = Math.cos(gate.angle);
+    const uy = Math.sin(gate.angle);
+    const leftOff = -maxJawLen + initHalfW;
+    const rightOff = maxJawLen - initHalfW;
+
+    const leftBody = world.createRigidBody(
+      rapier.RigidBodyDesc.kinematicPositionBased()
+        .setTranslation(gate.x + ux * leftOff, gate.y + uy * leftOff)
+        .setRotation(gate.angle),
+    );
+    const leftCollider = world.createCollider(
+      rapier.ColliderDesc.cuboid(initHalfW, jawHalfH)
+        .setEnabled(initActive)
+        .setFriction(0.25)
+        .setRestitution(0.25)
+        .setCollisionGroups(COLLISION_MASK.WORLD_STATIC),
+      leftBody,
+    );
+
+    const rightBody = world.createRigidBody(
+      rapier.RigidBodyDesc.kinematicPositionBased()
+        .setTranslation(gate.x + ux * rightOff, gate.y + uy * rightOff)
+        .setRotation(gate.angle),
+    );
+    const rightCollider = world.createCollider(
+      rapier.ColliderDesc.cuboid(initHalfW, jawHalfH)
+        .setEnabled(initActive)
+        .setFriction(0.25)
+        .setRestitution(0.25)
+        .setCollisionGroups(COLLISION_MASK.WORLD_STATIC),
+      rightBody,
+    );
+
+    suddenDeathGates.push({
+      obstacle: gate,
+      leftBody,
+      leftCollider,
+      rightBody,
+      rightCollider,
+      wasActive: initActive,
+    });
+  }
+
   // 9. Outer Boundary Enclosure Walls (created exactly once around [0..W] × [0..H] — Guardrail #3)
   const floorHalfH = bp.orientation === 'horizontal' ? 1.0 : 1.5;
   const ceilingHalfH = bp.orientation === 'horizontal' ? 0.5 : 0.75;
@@ -556,6 +714,60 @@ export function buildArenaFromBlueprint(
       stepClosingWallPose(cw.obstacle, nextSimTime, cw.onsetTime, false);
       cw.body.setNextKinematicTranslation({ x: cw.obstacle.x, y: cw.obstacle.y });
     }
+
+    for (let li = 0; li < lavaZones.length; li++) {
+      stepLavaZonePose(lavaZones[li] as LavaZoneObstacle, nextSimTime);
+    }
+
+    for (let bi = 0; bi < blackHoles.length; bi++) {
+      stepBlackHoleObstacle(blackHoles[bi] as BlackHoleObstacle, nextSimTime);
+    }
+
+    for (let rbi = 0; rbi < laserBeams.length; rbi++) {
+      stepLaserBeamObstacle(laserBeams[rbi] as LaserBeamObstacle, nextSimTime, bounds);
+    }
+
+    for (let gi = 0; gi < suddenDeathGates.length; gi++) {
+      const g = suddenDeathGates[gi] as SuddenDeathGateRuntime;
+      const obs = g.obstacle;
+      stepSuddenDeathGateObstacle(obs, nextSimTime);
+      if (obs.progress <= 1e-4) {
+        if (g.wasActive) {
+          g.leftCollider.setEnabled(false);
+          g.rightCollider.setEnabled(false);
+          g.wasActive = false;
+        }
+        continue;
+      }
+
+      const maxJawLen = obs.width * 0.5;
+      const curHalfW = Math.max(0.06, maxJawLen * obs.progress * 0.5);
+      const jawHalfH = obs.height * 0.5;
+      const ux = Math.cos(obs.angle);
+      const uy = Math.sin(obs.angle);
+      const leftOff = -maxJawLen + curHalfW;
+      const rightOff = maxJawLen - curHalfW;
+      const lx = obs.x + ux * leftOff;
+      const ly = obs.y + uy * leftOff;
+      const rx = obs.x + ux * rightOff;
+      const ry = obs.y + uy * rightOff;
+
+      g.leftCollider.setHalfExtents({ x: curHalfW, y: jawHalfH });
+      g.rightCollider.setHalfExtents({ x: curHalfW, y: jawHalfH });
+
+      if (!g.wasActive) {
+        g.leftCollider.setEnabled(true);
+        g.rightCollider.setEnabled(true);
+        g.leftBody.setTranslation({ x: lx, y: ly }, false);
+        g.leftBody.setRotation(obs.angle, false);
+        g.rightBody.setTranslation({ x: rx, y: ry }, false);
+        g.rightBody.setRotation(obs.angle, false);
+        g.wasActive = true;
+      } else {
+        g.leftBody.setNextKinematicTranslation({ x: lx, y: ly });
+        g.rightBody.setNextKinematicTranslation({ x: rx, y: ry });
+      }
+    }
   };
 
   return {
@@ -577,6 +789,10 @@ export function buildArenaFromBlueprint(
     sawblades,
     windZones,
     closingWalls: closingWalls.map((c) => c.obstacle),
+    lavaZones,
+    blackHoles,
+    laserBeams,
+    suddenDeathGates: suddenDeathGates.map((g) => g.obstacle),
     preStep,
   };
 }
@@ -695,6 +911,57 @@ export function exportArenaToStageBlueprint(
     ...(cw.onsetTime !== undefined ? { onsetTime: cw.onsetTime } : {}),
   }));
 
+  const lavaZones: LavaZoneSpec[] = (arena.lavaZones ?? []).map((lz) => ({
+    id: lz.id,
+    x: lz.x + dx,
+    y: lz.y + dy,
+    width: lz.width,
+    height: lz.height,
+    mode: lz.mode,
+    ...(lz.mode === 'rising'
+      ? {
+          direction: lz.direction,
+          riseSpeed: lz.riseSpeed,
+          maxRise: lz.maxRise,
+        }
+      : {}),
+    ...(lz.onsetTime > 0 ? { onsetTime: lz.onsetTime } : {}),
+  }));
+
+  const blackHoles: BlackHoleSpec[] = (arena.blackHoles ?? []).map((bh) => ({
+    id: bh.id,
+    centerX: bh.centerX + dx,
+    centerY: bh.centerY + dy,
+    pullRadius: bh.pullRadius,
+    killRadius: bh.killRadius,
+    strength: bh.strength,
+    ...(bh.onsetTime > 0 ? { onsetTime: bh.onsetTime } : {}),
+  }));
+
+  const laserBeams: LaserBeamSpec[] = (arena.laserBeams ?? []).map((lb) => ({
+    id: lb.id,
+    originX: lb.originX + dx,
+    originY: lb.originY + dy,
+    angle: lb.angle,
+    length: lb.length,
+    ...(lb.sweepAngle > 0 ? { sweepAngle: lb.sweepAngle } : {}),
+    ...(lb.sweepSpeed !== 0 ? { sweepSpeed: lb.sweepSpeed } : {}),
+    ...(lb.onsetTime > 0 ? { onsetTime: lb.onsetTime } : {}),
+    ...(lb.pulseIntervalSec > 0 ? { pulseIntervalSec: lb.pulseIntervalSec } : {}),
+    ...(lb.dutyCycle < 1.0 ? { dutyCycle: lb.dutyCycle } : {}),
+  }));
+
+  const suddenDeathGates: SuddenDeathGateSpec[] = (arena.suddenDeathGates ?? []).map((sdg) => ({
+    id: sdg.id,
+    x: sdg.x + dx,
+    y: sdg.y + dy,
+    width: sdg.width,
+    height: sdg.height,
+    angle: sdg.angle,
+    onsetTime: sdg.onsetTime,
+    closeDuration: sdg.closeDuration,
+  }));
+
   const spawnZones: Bounds[] = (arena.spawnZones.length > 0 ? arena.spawnZones : [arena.spawn]).map(
     (z) => ({
       minX: z.minX + dx,
@@ -730,6 +997,10 @@ export function exportArenaToStageBlueprint(
     sawblades,
     windZones,
     closingWalls,
+    ...(lavaZones.length > 0 ? { lavaZones } : {}),
+    ...(blackHoles.length > 0 ? { blackHoles } : {}),
+    ...(laserBeams.length > 0 ? { laserBeams } : {}),
+    ...(suddenDeathGates.length > 0 ? { suddenDeathGates } : {}),
   };
 
   return sanitizeStageBlueprint(raw) as StageBlueprint;

@@ -16,6 +16,7 @@ import {
   encodeWindDirection,
 } from '../src/engine/constants';
 import { buildProceduralTrack } from '../src/obstacles/ProceduralTrackGen';
+import type { StageBlueprint } from '../src/obstacles/StageBlueprint';
 import {
   clipRayToBounds,
   evaluateLaserSweeperCycle,
@@ -870,6 +871,111 @@ describe('Modular Rule Stack (AC-2)', () => {
       expect(countElim).toBeGreaterThan(0);
       eng.dispose();
     }
+  });
+
+  it('Horizontal multi-tier custom stage with Rising Lava set to bottom-up (Up) rises cleanly from bottom without sweeping left-side finish gate, and syncRules updates immediately while paused', async () => {
+    const horizontalSerpentineStage: StageBlueprint = {
+      version: 1,
+      id: 'test-horiz-serpentine',
+      name: 'Horizontal Serpentine Test',
+      orientation: 'horizontal',
+      width: 100,
+      height: 60,
+      spawnZones: [
+        // Upper-left shelf orbs near left wall (x = 4..14, y = 4..10)
+        { minX: 4, minY: 4, maxX: 14, maxY: 10 },
+        // Bottom-floor orbs (x = 45..65, y = 50..57)
+        { minX: 45, minY: 50, maxX: 65, maxY: 57 },
+      ],
+      finishGates: [{ id: 1, x: 8, y: 30, width: 8, height: 8, angle: 0 }],
+      conveyorSpeed: 0,
+      finishLineX: null,
+      gateZoneY: 30,
+      staticObstacles: [
+        // Shelf holding upper-left orbs safely above the lower half
+        {
+          id: 1,
+          kind: 'wall',
+          points: [
+            { x: 0, y: 16 },
+            { x: 26, y: 16 },
+            { x: 26, y: 18 },
+            { x: 0, y: 18 },
+          ],
+        },
+        // Right lip on shelf so upper-left orbs stay trapped near left edge
+        {
+          id: 2,
+          kind: 'wall',
+          points: [
+            { x: 24, y: 2 },
+            { x: 26, y: 2 },
+            { x: 26, y: 18 },
+            { x: 24, y: 18 },
+          ],
+        },
+      ],
+      spinners: [],
+      pistons: [],
+      boostPads: [],
+      conveyorBelts: [],
+      sawblades: [],
+      windZones: [],
+      closingWalls: [],
+    };
+
+    // Start in 'auto' (resolves to 'left' on horizontal stages), then live-switch to 'bottom' while paused
+    const cfg = makeConfig(
+      ['rising-lava'],
+      {
+        count: 20,
+        seed: 777,
+        appendages: { legged: false, miniWheel: false, wings: false },
+        customStage: horizontalSerpentineStage,
+      },
+      {
+        'rising-lava': {
+          baseSpeed: 6.0,
+          onsetTime: 0,
+          direction: encodeLavaDirectionSetting('auto'),
+        },
+      },
+    );
+
+    const eng = await SimulationEngine.create(buildProceduralTrack, cfg, new RuleRegistry());
+    expect(eng.arena.orientation).toBe('horizontal');
+    expect(eng.hazards.lavaDirection).toBe('left');
+
+    // Live switch to bottom-up ('bottom') BEFORE stepping -> updates immediately via onConfigSync
+    const bottomUpRules = cfg.rules.map((r) =>
+      r.id === 'rising-lava'
+        ? { ...r, params: { ...r.params, direction: encodeLavaDirectionSetting('bottom') } }
+        : r,
+    );
+    eng.syncRules(bottomUpRules);
+    expect(eng.hazards.lavaDirection).toBe('bottom');
+
+    const eliminatedByLava: number[] = [];
+    eng.events.on('eliminated', (ev) => {
+      if (ev.reason === 'Lava') eliminatedByLava.push(ev.entityId);
+    });
+
+    // Advance 4s: lava rises from 61.5m upward (~13m rise to ~48m), eliminating floor orbs
+    // while leaving upper-left orbs (y < 16, x < 24) completely untouched!
+    eng.fastForwardTo(4.0);
+    expect(eng.hazards.lavaActive).toBe(true);
+    expect(eng.hazards.lavaDirection).toBe('bottom');
+    expect(eng.hazards.lavaY).not.toBeNull();
+    expect(eng.hazards.lavaFront).toBe(eng.hazards.lavaY);
+    const lavaYAt4s = eng.hazards.lavaY as number;
+    expect(lavaYAt4s).toBeLessThan(eng.arena.bounds.maxY);
+    expect(lavaYAt4s).toBeGreaterThan(35); // Has not yet reached the left-side finish gate at y = 30
+
+    // Floor orbs were eliminated by rising lava, while upper-left orbs survived
+    expect(eliminatedByLava.length).toBeGreaterThan(0);
+    const upperLeftAlive = eng.entities.filter((e) => e.alive && e.x < 24 && e.y < 16);
+    expect(upperLeftAlive.length).toBeGreaterThan(0);
+    eng.dispose();
   });
 
   it('Black Hole (drift & custom anchorX/anchorY) and Gravity Flip operate cleanly on horizontal Hydraulic Crusher', async () => {

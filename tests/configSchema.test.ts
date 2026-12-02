@@ -629,6 +629,38 @@ describe('Config JSON Portability & Schema Validation', () => {
       const lava = legacyLava.bundle.simConfig.rules.find((r) => r.id === 'rising-lava');
       expect(lava?.params['direction']).toBe(0);
     }
+
+    // String aliases ('bottom-up', 'left-right', 'right-left', 'top-down') coerce cleanly
+    const aliasCases: readonly (readonly [string, number])[] = [
+      ['bottom-up', 1],
+      ['up', 1],
+      ['left-right', 2],
+      ['right-left', 3],
+      ['top-down', 4],
+      ['down', 4],
+    ];
+    for (const [alias, expectedCode] of aliasCases) {
+      const res = parseStudioConfigJson(
+        JSON.stringify({
+          version: STUDIO_CONFIG_VERSION,
+          simConfig: {
+            seed: 9421,
+            rules: [
+              {
+                id: 'rising-lava',
+                enabled: true,
+                params: { baseSpeed: 2.8, onsetTime: 25, direction: alias },
+              },
+            ],
+          },
+        }),
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        const lava = res.bundle.simConfig.rules.find((r) => r.id === 'rising-lava');
+        expect(lava?.params['direction']).toBe(expectedCode);
+      }
+    }
   });
 
   it('supports laserSweeper mountWall/anchorPos and gravityFlip shiftDir string/numeric round-trip with legacy fallback', () => {
