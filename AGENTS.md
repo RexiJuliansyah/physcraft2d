@@ -59,7 +59,8 @@ Read only the document relevant to your current task:
 
 ## Skills & MCP Protocol
 
-- **On-Demand Skills:** Check `.agents/skills/` before editing domain-heavy modules (`rapier2d-physics-engine`, `pixijs-v8-renderer`, and later `webcodecs-video-pipeline`).
+- **On-Demand Skills:** Check `.agents/skills/` before editing domain-heavy modules (`rapier2d-physics-engine`, `pixijs-v8-renderer`, `webcodecs-video-pipeline`).
+- **Git Sync (Tunnel Required):** This machine reaches GitHub only through the local proxy at `127.0.0.1:8788`. Never run bare `git pull`/`git push`. Use the `git-tunnel-sync` skill (`-Action Status|Pull|Push|Sync`) instead — push must go over SSH port 443 via `connect.exe`; HTTPS push cannot authenticate.
 - **Context7 MCP (Required for API Verification):** Query Context7 before writing non-trivial code against `pixi.js` v8, `@dimforge/rapier2d-compat`, or `mp4-muxer` to avoid stale API hallucinations.
 - **Playwright MCP (Required for Visual Verification):** After UI or renderer changes, open `http://localhost:5173`, confirm `0` console/WebGL/WASM errors, test key controls, and inspect a viewport screenshot against `docs/UI_DESIGN.md`.
 
