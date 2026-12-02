@@ -13,6 +13,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Sparkles,
   StepForward,
   Trash2,
   X,
@@ -121,6 +122,9 @@ export function TimelineBar() {
 
   const cameraKeyframes = useStudioStore((s) => s.cameraKeyframes);
   const isDrawingZoomBox = useStudioStore((s) => s.isDrawingZoomBox);
+  const isSuggestingZoomBoxes = useStudioStore((s) => s.isSuggestingZoomBoxes);
+  const isExporting = useStudioStore((s) => s.isExporting);
+  const isHuntingSeeds = useStudioStore((s) => s.isHuntingSeeds);
   const selectedKeyframeId = useStudioStore((s) => s.selectedKeyframeId);
   const setSelectedKeyframeId = useStudioStore((s) => s.setSelectedKeyframeId);
   const updateCameraKeyframe = useStudioStore((s) => s.updateCameraKeyframe);
@@ -157,15 +161,17 @@ export function TimelineBar() {
           1,
           timelineActualDurationSec,
           displayTime,
-          ...cameraKeyframes.map((k) => k.timeSec),
+          ...cameraKeyframes.map((k) => k.timeSec + (k.holdSec ?? 0)),
         )
       : Math.max(
           140,
           timelineBufferedSec,
           displayTime,
           ...timelineEvents.map((e) => e.timeSec),
-          ...cameraKeyframes.map((k) => k.timeSec),
+          ...cameraKeyframes.map((k) => k.timeSec + (k.holdSec ?? 0)),
         );
+
+  const suggestedBoxCount = cameraKeyframes.filter((k) => k.source === 'autoSuggest').length;
 
   const progressPct = clamp((displayTime / maxTime) * 100, 0, 100);
   const bufferedPct = clamp((timelineBufferedSec / maxTime) * 100, 0, 100);
@@ -487,19 +493,27 @@ export function TimelineBar() {
           className="absolute bottom-full left-3 z-30 mb-2 w-[480px] max-w-[calc(100vw-24px)] rounded-lg border border-border-active bg-bg-card/96 p-2.5 shadow-2xl backdrop-blur-md"
         >
           <div className="mb-2 flex items-center justify-between gap-2 border-b border-border-subtle pb-1.5">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <span
-                className={`inline-block h-2.5 w-2.5 rotate-45 border ${
-                  selectedKf.type === 'manual'
-                    ? 'border-emerald-200 bg-emerald-400'
-                    : 'border-amber-200 bg-accent-amber'
+                className={`inline-block h-2.5 w-2.5 shrink-0 rotate-45 border ${
+                  selectedKf.source === 'autoSuggest'
+                    ? 'border-violet-200 bg-violet-400'
+                    : selectedKf.type === 'manual'
+                      ? 'border-emerald-200 bg-emerald-400'
+                      : 'border-amber-200 bg-accent-amber'
                 }`}
               />
-              <span className="font-display text-[11px] font-semibold tracking-wider text-slate-200 uppercase">
-                Camera Keyframe
+              <span className="truncate font-display text-[11px] font-semibold tracking-wider text-slate-200 uppercase">
+                {selectedKf.label ?? 'Camera Keyframe'}
               </span>
-              <span className="rounded bg-bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 tabular-nums">
+              {selectedKf.source === 'autoSuggest' ? (
+                <span className="shrink-0 rounded border border-violet-400/45 bg-violet-500/20 px-1.5 py-px font-mono text-[9px] font-semibold text-violet-200 uppercase">
+                  Suggested
+                </span>
+              ) : null}
+              <span className="shrink-0 rounded bg-bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 tabular-nums">
                 {formatPreciseTime(selectedKf.timeSec)} • {selectedKf.zoomMultiplier.toFixed(2)}x
+                {selectedKf.holdSec ? ` • ${selectedKf.holdSec.toFixed(1)}s` : ''}
               </span>
             </div>
             <button
@@ -631,6 +645,34 @@ export function TimelineBar() {
               </div>
             </div>
 
+            {/* Hold Duration (only shown for Manual Zoom Box keyframes) */}
+            {selectedKf.type === 'manual' ? (
+              <div className="col-span-2 flex items-center justify-between gap-2">
+                <label htmlFor="kf-hold-input" className="text-[11px] text-slate-300">
+                  Hold Duration (s) <span className="text-[10px] text-text-muted">(0 = point key)</span>
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="kf-hold-input"
+                    data-testid="kf-hold-input"
+                    type="number"
+                    min={CAMERA_LIMITS.keyframeHoldSec.min}
+                    max={CAMERA_LIMITS.keyframeHoldSec.max}
+                    step={CAMERA_LIMITS.keyframeHoldSec.step}
+                    value={selectedKf.holdSec ?? 0}
+                    onChange={(e) => {
+                      const parsed = Number(e.target.value);
+                      if (Number.isFinite(parsed) && parsed >= 0) {
+                        updateCameraKeyframe(selectedKf.id, { holdSec: parsed });
+                      }
+                    }}
+                    className="w-20 rounded border border-border-subtle bg-bg-elevated px-2 py-1 text-right font-mono text-[11px] text-cyan-300 tabular-nums focus:border-border-active focus:outline-none"
+                  />
+                  <span className="font-mono text-[10px] text-text-muted">sec</span>
+                </div>
+              </div>
+            ) : null}
+
             {/* Auto-Director Mode Selector (only shown for Auto keyframes) */}
             {selectedKf.type === 'auto' ? (
               <div className="col-span-2 flex items-center justify-between gap-2">
@@ -743,16 +785,53 @@ export function TimelineBar() {
                   <span>Keyframe</span>
                 </button>
 
+                <button
+                  type="button"
+                  data-testid="auto-suggest-zoom-btn"
+                  disabled={isSuggestingZoomBoxes || isExporting || isHuntingSeeds}
+                  onClick={() => {
+                    void studioController.autoSuggestZoomBoxes();
+                  }}
+                  title="Headlessly scan this seed and auto-place 3–6 high-drama Draw Zoom Boxes"
+                  className={`flex h-5 items-center gap-1 rounded border px-1.5 font-mono text-[10px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    isSuggestingZoomBoxes
+                      ? 'border-violet-400/70 bg-violet-500/25 text-violet-200'
+                      : suggestedBoxCount > 0
+                        ? 'border-violet-400/50 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25'
+                        : 'border-border-subtle bg-bg-elevated text-slate-200 hover:border-violet-400/60 hover:text-violet-200'
+                  }`}
+                >
+                  {isSuggestingZoomBoxes ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>Scanning…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3 w-3 text-violet-300" />
+                      <span>Auto-Suggest</span>
+                      {suggestedBoxCount > 0 ? (
+                        <span
+                          data-testid="suggested-box-count-badge"
+                          className="rounded bg-violet-400/25 px-1 py-px text-[9px] text-violet-100 tabular-nums"
+                        >
+                          {suggestedBoxCount} {suggestedBoxCount === 1 ? 'box' : 'boxes'}
+                        </span>
+                      ) : null}
+                    </>
+                  )}
+                </button>
+
                 {cameraKeyframes.length > 0 ? (
                   <button
                     type="button"
                     data-testid="clear-keyframes-btn"
                     onClick={clearCameraKeyframes}
-                    title={`Clear all ${cameraKeyframes.length} camera keyframe(s)`}
+                    title={`Clear all ${cameraKeyframes.length} Zoom Box / Camera Keyframe(s)`}
                     className="flex h-5 items-center gap-1 rounded border border-border-subtle bg-bg-header px-1.5 font-mono text-[10px] text-text-secondary transition-colors hover:border-accent-crimson/50 hover:text-rose-300"
                   >
                     <span className="tabular-nums">◆ {cameraKeyframes.length}</span>
-                    <span>Clear Keys</span>
+                    <span>Clear Zoom Boxes</span>
                   </button>
                 ) : null}
               </div>
@@ -927,10 +1006,47 @@ export function TimelineBar() {
                 </span>
               ) : null}
 
+              {/* Zoom Box Hold Segment Bars (clickable to jump & inspect) */}
+              {cameraKeyframes.map((kf) => {
+                if (kf.type !== 'manual' || !kf.holdSec || kf.holdSec <= 0) return null;
+                const startPct = clamp((kf.timeSec / maxTime) * 100, 0, 100);
+                const endPct = clamp(((kf.timeSec + kf.holdSec) / maxTime) * 100, startPct, 100);
+                const widthPct = Math.max(0.9, endPct - startPct);
+                const isSelected = kf.id === selectedKeyframeId;
+                const isSuggested = kf.source === 'autoSuggest';
+                return (
+                  <button
+                    key={`seg-${kf.id}`}
+                    type="button"
+                    data-testid="camera-zoom-segment"
+                    data-kf-id={kf.id}
+                    data-kf-source={kf.source ?? 'manual'}
+                    style={{ left: `${startPct}%`, width: `${widthPct}%` }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedKeyframeId(kf.id);
+                      studioController.jumpToKeyframeTime(kf.timeSec);
+                    }}
+                    title={`${kf.label ?? 'Zoom Box'} @ ${formatPreciseTime(kf.timeSec)} (${kf.holdSec.toFixed(1)}s hold, ${kf.zoomMultiplier.toFixed(2)}x) — click to jump & inspect`}
+                    aria-label={`${kf.label ?? 'Zoom Box'} from ${formatPreciseTime(kf.timeSec)} for ${kf.holdSec.toFixed(1)} seconds`}
+                    className={`absolute top-1/2 z-[5] h-2 -translate-y-1/2 rounded-full border transition-all focus:outline-none ${
+                      isSuggested
+                        ? isSelected
+                          ? 'border-violet-200 bg-violet-400/75 shadow-[0_0_8px_rgba(167,139,250,0.85)]'
+                          : 'border-violet-300/60 bg-violet-500/45 hover:bg-violet-400/70'
+                        : isSelected
+                          ? 'border-emerald-200 bg-emerald-400/75 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
+                          : 'border-emerald-300/60 bg-emerald-500/40 hover:bg-emerald-400/65'
+                    }`}
+                  />
+                );
+              })}
+
               {cameraKeyframes.map((kf) => {
                 const pct = clamp((kf.timeSec / maxTime) * 100, 0, 100);
                 const isSelected = kf.id === selectedKeyframeId;
                 const isManual = kf.type === 'manual';
+                const isSuggested = kf.source === 'autoSuggest';
                 return (
                   <button
                     key={kf.id}
@@ -938,6 +1054,7 @@ export function TimelineBar() {
                     data-testid="camera-keyframe-marker"
                     data-kf-id={kf.id}
                     data-kf-type={kf.type}
+                    data-kf-source={kf.source ?? 'manual'}
                     style={{ left: `${pct}%` }}
                     onPointerDown={(e) => {
                       handleKeyframePointerDown(e, kf);
@@ -947,14 +1064,16 @@ export function TimelineBar() {
                       handleKeyframePointerUp(e, kf);
                     }}
                     aria-label={`Camera keyframe at ${formatPreciseTime(kf.timeSec)} (${isManual ? 'Pinned Area' : 'Auto'}, ${kf.zoomMultiplier.toFixed(2)}x)`}
-                    title={`Camera Keyframe @ ${formatPreciseTime(kf.timeSec)} • ${isManual ? 'Pinned Area' : 'Auto-Director'} • ${kf.zoomMultiplier.toFixed(2)}x (${kf.transition}) — click to edit or drag to retime`}
+                    title={`${kf.label ? `${kf.label} • ` : ''}Camera Keyframe @ ${formatPreciseTime(kf.timeSec)} • ${isManual ? 'Pinned Area' : 'Auto-Director'} • ${kf.zoomMultiplier.toFixed(2)}x${kf.holdSec ? ` • ${kf.holdSec.toFixed(1)}s hold` : ''} (${kf.transition}) — click to edit or drag to retime`}
                     className="group absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 cursor-grab p-1 active:cursor-grabbing focus:outline-none"
                   >
                     <span
                       className={`block h-2.5 w-2.5 rotate-45 border shadow transition-transform ${
-                        isManual
-                          ? 'border-emerald-200 bg-emerald-400'
-                          : 'border-amber-200 bg-accent-amber'
+                        isSuggested
+                          ? 'border-violet-200 bg-violet-400'
+                          : isManual
+                            ? 'border-emerald-200 bg-emerald-400'
+                            : 'border-amber-200 bg-accent-amber'
                       } ${
                         isSelected
                           ? 'scale-125 ring-2 ring-white'

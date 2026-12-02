@@ -207,6 +207,8 @@ export interface StudioState {
   // ---- SIMULATE Free Explore Camera UI Slice (strictly Layer 3/4, cleared on export/reset) ----
   isExploreCameraActive: boolean;
   exploreZoomPct: number;
+  /** True while headless Auto-Suggest Zoom Boxes dry-run scanner is running (UI-only). */
+  isSuggestingZoomBoxes: boolean;
 
   // ---- Telemetry Slice (updated at <= 10 Hz by StudioController) ----
   telemetry: TelemetrySnapshot;
@@ -253,6 +255,8 @@ export interface StudioState {
   updateCameraKeyframe: (id: string, patch: Partial<CameraKeyframe>) => void;
   deleteCameraKeyframe: (id: string) => void;
   clearCameraKeyframes: () => void;
+  applySuggestedCameraKeyframes: (suggested: readonly CameraKeyframe[]) => void;
+  setIsSuggestingZoomBoxes: (active: boolean) => void;
   setZoomBoxMode: (active: boolean, editingKeyframeId?: string | null) => void;
   setSelectedKeyframeId: (id: string | null) => void;
   setExploreCameraState: (active: boolean, zoomPct?: number) => void;
@@ -343,6 +347,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   isExploreCameraActive: false,
   exploreZoomPct: 100,
+  isSuggestingZoomBoxes: false,
 
   telemetry: {
     ...INITIAL_TELEMETRY,
@@ -662,6 +667,27 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       isDrawingZoomBox: false,
     });
     persistIfEnabled(get());
+  },
+
+  applySuggestedCameraKeyframes: (suggested) => {
+    set((s) => {
+      const preservedManual = s.cameraKeyframes.filter((k) => k.source !== 'autoSuggest');
+      const next = sanitizeCameraKeyframes([...preservedManual, ...suggested]);
+      const stillSelected =
+        s.selectedKeyframeId !== null && next.some((k) => k.id === s.selectedKeyframeId)
+          ? s.selectedKeyframeId
+          : null;
+      return {
+        cameraKeyframes: next,
+        selectedKeyframeId: stillSelected,
+        editingKeyframeId: null,
+      };
+    });
+    persistIfEnabled(get());
+  },
+
+  setIsSuggestingZoomBoxes: (isSuggestingZoomBoxes) => {
+    set({ isSuggestingZoomBoxes });
   },
 
   setZoomBoxMode: (isDrawingZoomBox, editingKeyframeId = null) => {

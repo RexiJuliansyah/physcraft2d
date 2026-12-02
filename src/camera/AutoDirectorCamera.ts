@@ -69,6 +69,13 @@ export interface BoxFramingResult {
   readonly zoomMultiplier: number;
 }
 
+/** Responsive zoom-in lead duration (seconds) before a Zoom Box segment (`holdSec > 0`). */
+export const ZOOM_BOX_EASE_IN_SEC = 0.45;
+/** Smooth zoom-out release duration (seconds) after a Zoom Box segment (`holdSec > 0`). */
+export const ZOOM_BOX_EASE_OUT_SEC = 0.85;
+/** Crisp spring tracking omega (rad/s) during Zoom Box asymmetric ease-in/out segments. */
+const ZOOM_BOX_BLEND_OMEGA = 18.0;
+
 interface TargetEvaluation {
   readonly pose: CameraPose;
   /** True when target is purely driven by pinned manual keyframe(s) (no auto-director entity jitter). */
@@ -77,6 +84,8 @@ interface TargetEvaluation {
   readonly hardCut: boolean;
   /** True when entering keyframe[0] (`kfs[0].timeSec > 0`) from pre-keyframe Auto-Director with non-cut transition. */
   readonly enteringFirstFromAuto: boolean;
+  /** True during asymmetric zoom-in or zoom-out of a Zoom Box segment (`holdSec > 0`). */
+  readonly isSegmentBlend?: boolean;
 }
 
 interface SpringStep {
@@ -87,6 +96,16 @@ interface SpringStep {
 function smoothstep01(t: number): number {
   const u = clamp(t, 0, 1);
   return u * u * (3 - 2 * u);
+}
+
+/** Responsive ease-out cubic for snappy Zoom Box entry (fast punch, gentle settle). */
+function easeOutCubic01(t: number): number {
+  const inv = 1 - clamp(t, 0, 1);
+  return 1 - inv * inv * inv;
+}
+
+function isZoomBoxSegment(kf: CameraKeyframe): boolean {
+  return kf.type === 'manual' && typeof kf.holdSec === 'number' && kf.holdSec > 0;
 }
 
 /**
@@ -432,9 +451,11 @@ export class AutoDirectorCamera {
       this.easingIntoManual = false;
     }
 
-    const panOmega = FOLLOW_SPRING_OMEGA_MAP[this.config.followWeight];
+    const basePanOmega = FOLLOW_SPRING_OMEGA_MAP[this.config.followWeight];
     // Higher Smooth Zoom (0.85..1.0) = silkier gradual zoom transitions; lower = snappier.
-    const zoomOmega = clamp(14.0 - this.config.smoothZoom * 10.5, 3.2, 13.0);
+    const baseZoomOmega = clamp(14.0 - this.config.smoothZoom * 10.5, 3.2, 13.0);
+    const panOmega = evalRes.isSegmentBlend ? Math.max(basePanOmega, ZOOM_BOX_BLEND_OMEGA) : basePanOmega;
+    const zoomOmega = evalRes.isSegmentBlend ? Math.max(baseZoomOmega, ZOOM_BOX_BLEND_OMEGA) : baseZoomOmega;
 
     const nextZoom = stepCriticallyDamped(this.zoom, target.zoom, this.vZoom, zoomOmega, dt);
     this.zoom = Math.max(0.05, nextZoom.value);
@@ -597,18 +618,46 @@ export class AutoDirectorCamera {
     const first = kfs[0] as CameraKeyframe;
     const prevT = this.prevEvaluatedTimeSec;
 
-    // Region 1: Before the first keyframe -> standard Auto-Director scaled by baseZoom
+    // Region 1: Before the first keyframe -> standard Auto-Director (or asymmetric ease-in if first is a Zoom Box segment)
     if (visualSimTime < first.timeSec) {
+      const autoPose = this.computeAutoTarget(
+        view,
+        this.config.mode,
+        this.config.baseZoom,
+        canvasW,
+        canvasH,
+        dt,
+        snap,
+      );
+      if (isZoomBoxSegment(first) && first.transition !== 'cut') {
+        const leadIn = Math.min(ZOOM_BOX_EASE_IN_SEC, first.timeSec);
+        const leadStart = first.timeSec - leadIn;
+        if (leadIn > 1e-4 && visualSimTime >= leadStart) {
+          const boxPose = this.resolveKeyframePose(first, view, fitWidthZoom, canvasW, canvasH, dt, snap);
+          const rawU = clamp((visualSimTime - leadStart) / leadIn, 0, 1);
+          const u = first.transition === 'linear' ? rawU : easeOutCubic01(rawU);
+          const interpZoom = Math.max(0.05, autoPose.zoom + (boxPose.zoom - autoPose.zoom) * u);
+          return {
+            pose: {
+              x: this.clampX(view, autoPose.x + (boxPose.x - autoPose.x) * u, interpZoom, canvasW),
+              y: this.clampY(
+                view,
+                autoPose.y + (boxPose.y - autoPose.y) * u,
+                interpZoom,
+                canvasW,
+                canvasH,
+              ),
+              zoom: interpZoom,
+            },
+            isPureManual: false,
+            hardCut: false,
+            enteringFirstFromAuto: false,
+            isSegmentBlend: true,
+          };
+        }
+      }
       return {
-        pose: this.computeAutoTarget(
-          view,
-          this.config.mode,
-          this.config.baseZoom,
-          canvasW,
-          canvasH,
-          dt,
-          snap,
-        ),
+        pose: autoPose,
         isPureManual: false,
         hardCut: false,
         enteringFirstFromAuto: false,
@@ -652,11 +701,150 @@ export class AutoDirectorCamera {
 
     const poseA = this.resolveKeyframePose(curr, view, fitWidthZoom, canvasW, canvasH, dt, snap);
 
+    // Zoom Box Segment path (`holdSec > 0`): rock-steady hold during [timeSec, tEnd],
+    // then silky asymmetric zoom-out back to Auto-Director (and ease-in to next segment if present).
+    if (isZoomBoxSegment(curr)) {
+      const holdSec = curr.holdSec as number;
+      const tEnd = curr.timeSec + holdSec;
+
+      // Phase A: Holding inside the Zoom Box [curr.timeSec, tEnd]
+      if (visualSimTime <= tEnd + 1e-9) {
+        return {
+          pose: poseA,
+          isPureManual: true,
+          hardCut: crossedCut,
+          enteringFirstFromAuto: false,
+        };
+      }
+
+      // Phase B: Past tEnd — compute smooth return to Auto-Director (and optional lead-in to next Zoom Box)
+      const autoPose = this.computeAutoTarget(
+        view,
+        this.config.mode,
+        this.config.baseZoom,
+        canvasW,
+        canvasH,
+        dt,
+        snap,
+      );
+
+      if (!next || next.transition === 'cut' || isZoomBoxSegment(next)) {
+        const gapToNext = next ? Math.max(0, next.timeSec - tEnd) : Number.POSITIVE_INFINITY;
+        const nextLeadIn =
+          next && isZoomBoxSegment(next) && next.transition !== 'cut'
+            ? Math.min(ZOOM_BOX_EASE_IN_SEC, gapToNext * 0.4)
+            : 0;
+        const releaseDur = Math.min(ZOOM_BOX_EASE_OUT_SEC, Math.max(0, gapToNext - nextLeadIn));
+
+        // 1. Asymmetric Zoom-Out [tEnd, tEnd + releaseDur]
+        if (releaseDur > 1e-4 && visualSimTime < tEnd + releaseDur) {
+          const u = smoothstep01((visualSimTime - tEnd) / releaseDur);
+          const interpZoom = Math.max(0.05, poseA.zoom + (autoPose.zoom - poseA.zoom) * u);
+          return {
+            pose: {
+              x: this.clampX(view, poseA.x + (autoPose.x - poseA.x) * u, interpZoom, canvasW),
+              y: this.clampY(
+                view,
+                poseA.y + (autoPose.y - poseA.y) * u,
+                interpZoom,
+                canvasW,
+                canvasH,
+              ),
+              zoom: interpZoom,
+            },
+            isPureManual: false,
+            hardCut: false,
+            enteringFirstFromAuto: false,
+            isSegmentBlend: true,
+          };
+        }
+
+        // 2. Asymmetric Zoom-In into next Zoom Box [next.timeSec - nextLeadIn, next.timeSec)
+        if (next && nextLeadIn > 1e-4 && visualSimTime >= next.timeSec - nextLeadIn) {
+          const poseB = this.resolveKeyframePose(next, view, fitWidthZoom, canvasW, canvasH, dt, snap);
+          const rawU = clamp((visualSimTime - (next.timeSec - nextLeadIn)) / nextLeadIn, 0, 1);
+          const u = next.transition === 'linear' ? rawU : easeOutCubic01(rawU);
+          const interpZoom = Math.max(0.05, autoPose.zoom + (poseB.zoom - autoPose.zoom) * u);
+          return {
+            pose: {
+              x: this.clampX(view, autoPose.x + (poseB.x - autoPose.x) * u, interpZoom, canvasW),
+              y: this.clampY(
+                view,
+                autoPose.y + (poseB.y - autoPose.y) * u,
+                interpZoom,
+                canvasW,
+                canvasH,
+              ),
+              zoom: interpZoom,
+            },
+            isPureManual: false,
+            hardCut: false,
+            enteringFirstFromAuto: false,
+            isSegmentBlend: true,
+          };
+        }
+
+        // 3. Free Auto-Director window between zoom boxes (or after the final zoom box)
+        return {
+          pose: autoPose,
+          isPureManual: false,
+          hardCut: false,
+          enteringFirstFromAuto: false,
+        };
+      }
+
+      // Next keyframe is a traditional non-cut point keyframe: interpolate cleanly over [tEnd, next.timeSec]
+      const poseB = this.resolveKeyframePose(next, view, fitWidthZoom, canvasW, canvasH, dt, snap);
+      const span = next.timeSec - tEnd;
+      const rawU = span <= 1e-4 ? 1 : clamp((visualSimTime - tEnd) / span, 0, 1);
+      const u = next.transition === 'smooth' ? smoothstep01(rawU) : rawU;
+      const interpZoom = Math.max(0.05, poseA.zoom + (poseB.zoom - poseA.zoom) * u);
+      return {
+        pose: {
+          x: this.clampX(view, poseA.x + (poseB.x - poseA.x) * u, interpZoom, canvasW),
+          y: this.clampY(view, poseA.y + (poseB.y - poseA.y) * u, interpZoom, canvasW, canvasH),
+          zoom: interpZoom,
+        },
+        isPureManual: next.type === 'manual',
+        hardCut: false,
+        enteringFirstFromAuto: false,
+      };
+    }
+
+    // Standard Point Keyframe path (100% bit-identical to original behavior when holdSec is omitted)
     // Region 3: After the last keyframe, OR next keyframe is a hard 'cut' (hold poseA until next.timeSec)
     if (!next || next.transition === 'cut') {
       return {
         pose: poseA,
         isPureManual: curr.type === 'manual',
+        hardCut: crossedCut,
+        enteringFirstFromAuto,
+      };
+    }
+
+    // If curr is an 'auto' point keyframe and next is a Zoom Box segment, run Auto until next's lead-in
+    if (curr.type === 'auto' && isZoomBoxSegment(next)) {
+      const leadIn = Math.min(ZOOM_BOX_EASE_IN_SEC, Math.max(0, next.timeSec - curr.timeSec));
+      if (leadIn > 1e-4 && visualSimTime >= next.timeSec - leadIn) {
+        const poseB = this.resolveKeyframePose(next, view, fitWidthZoom, canvasW, canvasH, dt, snap);
+        const rawU = clamp((visualSimTime - (next.timeSec - leadIn)) / leadIn, 0, 1);
+        const u = next.transition === 'linear' ? rawU : easeOutCubic01(rawU);
+        const interpZoom = Math.max(0.05, poseA.zoom + (poseB.zoom - poseA.zoom) * u);
+        return {
+          pose: {
+            x: this.clampX(view, poseA.x + (poseB.x - poseA.x) * u, interpZoom, canvasW),
+            y: this.clampY(view, poseA.y + (poseB.y - poseA.y) * u, interpZoom, canvasW, canvasH),
+            zoom: interpZoom,
+          },
+          isPureManual: false,
+          hardCut: false,
+          enteringFirstFromAuto: false,
+          isSegmentBlend: true,
+        };
+      }
+      return {
+        pose: poseA,
+        isPureManual: false,
         hardCut: crossedCut,
         enteringFirstFromAuto,
       };

@@ -1,6 +1,7 @@
 import RAPIER from '@dimforge/rapier2d-compat';
 import { ProceduralAudioEngine } from '../audio/ProceduralAudioEngine';
 import { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
+import { suggestZoomBoxes } from '../camera/ZoomBoxSuggester';
 import { buildEditorPreviewView } from '../editor/stageEditorOps';
 import {
   CAMERA_LIMITS,
@@ -739,6 +740,9 @@ class StudioControllerImpl {
       worldY: framed.worldY,
       zoomMultiplier: framed.zoomMultiplier,
       transition: existingTarget?.transition ?? 'smooth',
+      ...(existingTarget?.holdSec !== undefined && existingTarget.holdSec > 0
+        ? { holdSec: existingTarget.holdSec }
+        : {}),
       ...(existingTarget?.label ? { label: existingTarget.label } : {}),
     };
 
@@ -820,6 +824,60 @@ class StudioControllerImpl {
   /** Deterministically seeks simulation to `targetTimeSec` (forward or backward) and pauses. */
   jumpToKeyframeTime(targetTimeSec: number): void {
     this.seekToTime(targetTimeSec);
+  }
+
+  /**
+   * Hybrid "Auto-Suggest Zoom Boxes":
+   * Runs a deterministic isolated headless dry-run using the current committed `SimConfig` + `seed`
+   * and populates 3–6 editable Draw Zoom Box segments on the timeline (preserving manual keyframes).
+   */
+  async autoSuggestZoomBoxes(): Promise<number> {
+    if (this.exportAbort !== null || this.huntAbort !== null) return 0;
+    const store = useStudioStore.getState();
+    if (store.isSuggestingZoomBoxes) return 0;
+
+    const gen = this.mountGeneration;
+    store.setIsSuggestingZoomBoxes(true);
+    try {
+      // Yield 1 tick so React paints the button loading spinner cleanly before headless scan
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 16);
+      });
+      if (gen !== this.mountGeneration || this.exportAbort !== null) return 0;
+
+      const latest = useStudioStore.getState();
+      const committed = this.getCommittedSimConfig();
+      const existingManual = latest.cameraKeyframes.filter((k) => k.source !== 'autoSuggest');
+      const result = await suggestZoomBoxes(committed, latest.aspectRatio, {
+        existingManualKeyframes: existingManual,
+      });
+
+      if (gen !== this.mountGeneration || this.exportAbort !== null) return 0;
+
+      useStudioStore.getState().applySuggestedCameraKeyframes(result.keyframes);
+      this.camera.setKeyframes(useStudioStore.getState().cameraKeyframes);
+
+      const activeView = this.getActiveView();
+      if (this.renderer && activeView && this.runState !== 'running') {
+        this.camera.fit(activeView, this.renderer.width, this.renderer.height, true);
+        this.renderActiveView();
+      }
+
+      if (result.keyframes.length > 0) {
+        this.showToast(
+          'ok',
+          `Suggested ${result.keyframes.length} Zoom Box${result.keyframes.length === 1 ? '' : 'es'} — click any rail bar to preview or redraw.`,
+        );
+      } else {
+        this.showToast('error', 'No dramatic Zoom Box windows found (check existing manual keys).');
+      }
+      return result.keyframes.length;
+    } catch {
+      this.showToast('error', 'Auto-Suggest Zoom Boxes scan failed.');
+      return 0;
+    } finally {
+      useStudioStore.getState().setIsSuggestingZoomBoxes(false);
+    }
   }
 
   // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import type {
   BrandingConfig,
   CameraConfig,
   CameraKeyframe,
+  CameraKeyframeSource,
   CameraKeyframeTransition,
   CameraKeyframeType,
   CameraMode,
@@ -946,6 +947,7 @@ export const CAMERA_LIMITS = {
   baseZoom: { min: 0.8, max: 3.5, step: 0.05 },
   smoothZoom: { min: 0.1, max: 1.0, step: 0.05 },
   keyframeZoom: { min: 0.7, max: 5.0, step: 0.05 },
+  keyframeHoldSec: { min: 0, max: 10.0, step: 0.1 },
   maxZoomHeadroom: 5.0,
   maxKeyframes: 64,
   maxKeyframeLabelLen: 32,
@@ -1227,6 +1229,10 @@ function isCameraKeyframeTransition(v: unknown): v is CameraKeyframeTransition {
   return v === 'smooth' || v === 'linear' || v === 'cut';
 }
 
+function isCameraKeyframeSource(v: unknown): v is CameraKeyframeSource {
+  return v === 'manual' || v === 'autoSuggest';
+}
+
 export function sanitizeCameraConfig(
   input: Partial<CameraConfig> | null | undefined,
 ): CameraConfig {
@@ -1298,6 +1304,15 @@ export function sanitizeCameraKeyframe(
   const id = typeof idRaw === 'string' && idRaw.trim().length > 0 ? idRaw.trim().slice(0, 64) : fallbackId;
 
   const autoModeRaw: unknown = rec['autoMode'];
+  const holdRaw = rec['holdSec'];
+  const holdSec =
+    typeof holdRaw === 'number' && Number.isFinite(holdRaw) && holdRaw > 0
+      ? Math.round(
+          clamp(holdRaw, CAMERA_LIMITS.keyframeHoldSec.min, CAMERA_LIMITS.keyframeHoldSec.max) * 10,
+        ) / 10
+      : undefined;
+  const sourceRaw: unknown = rec['source'];
+  const source = isCameraKeyframeSource(sourceRaw) && sourceRaw !== 'manual' ? sourceRaw : undefined;
   const labelRaw = rec['label'];
   const label =
     typeof labelRaw === 'string' && labelRaw.trim().length > 0
@@ -1315,8 +1330,14 @@ export function sanitizeCameraKeyframe(
   if (type === 'manual' && hasWorldCoords) {
     out.worldX = Math.round(wxRaw * 100) / 100;
     out.worldY = Math.round(wyRaw * 100) / 100;
+    if (holdSec !== undefined && holdSec > 0) {
+      out.holdSec = holdSec;
+    }
   } else if (type === 'auto' && isCameraMode(autoModeRaw)) {
     out.autoMode = autoModeRaw;
+  }
+  if (source !== undefined) {
+    out.source = source;
   }
   if (label !== undefined) {
     out.label = label;

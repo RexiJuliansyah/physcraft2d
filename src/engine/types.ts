@@ -204,6 +204,7 @@ export type RuleStackConfig = RuleConfigEntry[];
 
 export type CameraKeyframeType = 'manual' | 'auto';
 export type CameraKeyframeTransition = 'smooth' | 'linear' | 'cut';
+export type CameraKeyframeSource = 'manual' | 'autoSuggest';
 
 export interface CameraKeyframe {
   id: string;
@@ -214,6 +215,10 @@ export interface CameraKeyframe {
   zoomMultiplier: number; // 0.7–5.0 relative to fitWidthZoom
   autoMode?: CameraMode; // used when type === 'auto'
   transition: CameraKeyframeTransition; // easing from previous keyframe into this keyframe
+  /** Optional Zoom Box hold duration (seconds, 0..10). When > 0 on a manual box, eases in, holds, and returns to Auto-Director. */
+  holdSec?: number;
+  /** Origin tag distinguishing Auto-Suggested Zoom Boxes from manually drawn keyframes. */
+  source?: CameraKeyframeSource;
   label?: string;
 }
 
