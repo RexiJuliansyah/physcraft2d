@@ -444,6 +444,9 @@ export class HazardLayer {
   private readonly lavaZoneContainer = new Container();
   private readonly lavaZoneSlots: StageLavaZoneVisualSlot[] = [];
   private lzMagmaTex: Texture | null = null;
+  // Per-slot GLSL fBm magma meshes (classic Rising Lava look); null on shader compile failure → tile texture fallback
+  private readonly lzMagmaMeshes: Array<Mesh<MeshGeometry, Shader> | null> = [];
+  private readonly lzMagmaUniforms: Array<UniformGroup | null> = [];
   private readonly stageBlackHoleContainer = new Container();
   private readonly stageBlackHoleSlots: StageBlackHoleVisualSlot[] = [];
   private readonly stageGateContainer = new Container();
@@ -552,6 +555,9 @@ export class HazardLayer {
     this.theme = theme;
     if (theme === 'blueprintFlat') {
       if (this.lavaMesh) this.lavaMesh.visible = false;
+      for (const m of this.lzMagmaMeshes) {
+        if (m) m.visible = false;
+      }
       if (this.underGlowSprite) this.underGlowSprite.visible = false;
       this.emberContainer.visible = false;
     }
@@ -1888,6 +1894,7 @@ export class HazardLayer {
     });
     mg.destroy();
 
+    let zoneShaderOk = true;
     for (let i = 0; i < MAX_LAVA_ZONES; i++) {
       const sciFiRoot = new Container();
       sciFiRoot.visible = false;
@@ -1915,7 +1922,47 @@ export class HazardLayer {
       const leftRim = makeRim();
       const rightRim = makeRim();
 
-      sciFiRoot.addChild(glowHalo, magmaTile, topRim, botRim, leftRim, rightRim);
+      // Per-slot GLSL fBm magma mesh (same world-space procedural shader as the Rising Lava rule).
+      // Kept behind the rim sprites; falls back to `magmaTile` when the shader cannot compile.
+      let magmaMesh: Mesh<MeshGeometry, Shader> | null = null;
+      let magmaUniforms: UniformGroup | null = null;
+      if (zoneShaderOk) {
+        try {
+          const uniformGroup = new UniformGroup({
+            uTime: { value: 0, type: 'f32' },
+            uStage: { value: 1, type: 'f32' },
+            uDirection: { value: 0, type: 'f32' },
+            uOrigin: { value: new Float32Array([0, 0]), type: 'vec2<f32>' },
+            uSize: { value: new Float32Array([200, 80]), type: 'vec2<f32>' },
+          });
+          const shader = Shader.from({
+            gl: {
+              vertex: LAVA_VERTEX_GLSL,
+              fragment: LAVA_FRAGMENT_GLSL,
+            },
+            resources: {
+              lavaUniforms: uniformGroup,
+            },
+          });
+          const geometry = new MeshGeometry({
+            positions: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+            uvs: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]),
+            indices: new Uint32Array([0, 1, 2, 0, 2, 3]),
+          });
+          magmaMesh = new Mesh({ geometry, shader });
+          magmaMesh.visible = false;
+          magmaUniforms = uniformGroup;
+        } catch {
+          magmaMesh = null;
+          magmaUniforms = null;
+          zoneShaderOk = false;
+        }
+      }
+      if (magmaMesh) {
+        sciFiRoot.addChild(glowHalo, magmaTile, magmaMesh, topRim, botRim, leftRim, rightRim);
+      } else {
+        sciFiRoot.addChild(glowHalo, magmaTile, topRim, botRim, leftRim, rightRim);
+      }
 
       const bpRoot = new Container();
       bpRoot.visible = false;
@@ -1956,6 +2003,8 @@ export class HazardLayer {
         bpLeft,
         bpRight,
       });
+      this.lzMagmaMeshes.push(magmaMesh);
+      this.lzMagmaUniforms.push(magmaUniforms);
     }
 
     // 12b. Pre-allocate MAX_BLACK_HOLES = 8 unit-radius singularity visual slots
@@ -2634,6 +2683,8 @@ export class HazardLayer {
       this.lavaMesh = null;
       this.lavaUniformGroup = null;
     }
+    this.lzMagmaMeshes.length = 0;
+    this.lzMagmaUniforms.length = 0;
     if (this.underGlowTex) {
       this.underGlowTex.destroy(true);
       this.underGlowTex = null;
@@ -3455,11 +3506,32 @@ export class HazardLayer {
         slot.glowHalo.height = hPx + 28;
         slot.glowHalo.alpha = 0.26 + 0.14 * pulse;
 
-        slot.magmaTile.width = wPx;
-        slot.magmaTile.height = hPx;
-        slot.magmaTile.tilePosition.x = visualSimTime * 14 + i * 24;
-        slot.magmaTile.tilePosition.y = -visualSimTime * 22;
-        slot.magmaTile.alpha = 0.88;
+        const magmaMesh = this.lzMagmaMeshes[i];
+        const magmaUniforms = this.lzMagmaUniforms[i];
+        if (magmaMesh && magmaUniforms) {
+          // Classic GLSL fBm magma surface (same procedural look as the Rising Lava rule);
+          // crest band leads along the zone's advancing edge (top for 'up', right for 'right')
+          slot.magmaTile.visible = false;
+          magmaMesh.visible = true;
+          magmaMesh.position.set(-halfW, -halfH);
+          magmaMesh.scale.set(wPx, hPx);
+          const u = magmaUniforms.uniforms as unknown as LavaUniformValues;
+          u.uTime = visualSimTime;
+          u.uStage = z.mode === 'rising' ? 1.5 : 1.0;
+          u.uDirection = z.direction === 'right' ? 1 : 0;
+          u.uOrigin[0] = cxPx - halfW;
+          u.uOrigin[1] = cyPx - halfH;
+          u.uSize[0] = wPx;
+          u.uSize[1] = hPx;
+        } else {
+          // Shader fallback: tileable baked magma crust texture
+          slot.magmaTile.visible = true;
+          slot.magmaTile.width = wPx;
+          slot.magmaTile.height = hPx;
+          slot.magmaTile.tilePosition.x = visualSimTime * 14 + i * 24;
+          slot.magmaTile.tilePosition.y = -visualSimTime * 22;
+          slot.magmaTile.alpha = 0.88;
+        }
 
         slot.topRim.position.set(0, -halfH);
         slot.topRim.width = wPx;
