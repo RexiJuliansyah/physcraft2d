@@ -280,4 +280,39 @@ describe('Stage Editor Phase C: stageEditorOps & stageEditorStore', () => {
     }
     expect(useStageEditorStore.getState().undoStack.length).toBeLessThanOrEqual(EDITOR_HISTORY_CAP);
   });
+
+  it('snaps crusher piston anvilPos to the first solid surface below the head, with floor fallback', () => {
+    const base = createStarterStageBlueprint('horizontal');
+    const platform = {
+      id: 900,
+      kind: 'wall' as const,
+      points: [
+        { x: 6, y: 15.4 },
+        { x: 14, y: 15.4 },
+        { x: 14, y: 16.6 },
+        { x: 6, y: 16.6 },
+      ],
+    };
+
+    // Crusher placed above the platform: anvil sits on the platform's top face, never the floor
+    const withPlatform = { ...base, pistons: [], staticObstacles: [platform], conveyorBelts: [] };
+    const added = addStageObject(withPlatform, 'piston', 10, 4, 0);
+    expect(added.selected).not.toBeNull();
+    const piston = added.blueprint.pistons[0];
+    expect(piston).toBeDefined();
+    if (!piston) return;
+    expect(piston.anvilPos).toBe(15.4); // platform top face (previously always the floor: 24)
+    expect(piston.travel).toBe(10); // clamped so the ram stops exactly at the anvil (15.4 - 4 - 1.4)
+    expect(piston.anvilY).toBe(piston.anvilPos);
+
+    // Moving the crusher off the platform restores the arena-floor anvil via the update path
+    const moved = updateStageObject(added.blueprint, added.selected as StageSelectionRef, { x: 30 });
+    expect(moved.pistons[0]?.anvilPos).toBe(24);
+
+    // Without any solid below the head, the anvil falls back to the arena boundary (floor)
+    const bare = { ...base, pistons: [], conveyorBelts: [] };
+    const addedBare = addStageObject(bare, 'piston', 30, 4, 0);
+    expect(addedBare.blueprint.pistons[0]?.anvilPos).toBe(24);
+    expect(addedBare.blueprint.pistons[0]?.travel).toBe(16); // unclamped when the anvil is the floor
+  });
 });

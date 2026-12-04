@@ -190,6 +190,105 @@ export function makeBoxPoints(
   });
 }
 
+/**
+ * Resolves a crusher piston's opposing crush surface (`anvilPos`) as the axis projection of the
+ * FIRST solid surface ahead of the head: static walls / ramps / basins / funnels / splitters /
+ * pegs and conveyor belt decks whose silhouette overlaps the head's transverse span. Falls back
+ * to the arena-boundary projection when no obstacle sits fully ahead of the head's rest position.
+ */
+function computeCrushAnvilPos(
+  bp: StageBlueprint,
+  originX: number,
+  originY: number,
+  axisX: number,
+  axisY: number,
+  depthM: number,
+  spanM: number,
+): number {
+  const originT = originX * axisX + originY * axisY;
+  let boundaryT = Number.POSITIVE_INFINITY;
+  if (axisX > 1e-5) boundaryT = Math.min(boundaryT, (bp.width - originX) / axisX);
+  else if (axisX < -1e-5) boundaryT = Math.min(boundaryT, (0 - originX) / axisX);
+  if (axisY > 1e-5) boundaryT = Math.min(boundaryT, (bp.height - originY) / axisY);
+  else if (axisY < -1e-5) boundaryT = Math.min(boundaryT, (0 - originY) / axisY);
+  if (!Number.isFinite(boundaryT)) return round2(originT + depthM * 0.5);
+  boundaryT = Math.max(0, originT + boundaryT); // arena-boundary projection in absolute axis coords
+
+  const minAnvilT = originT + depthM * 0.5 + 0.15;
+  const headSMin = -originX * axisY + originY * axisX - spanM * 0.5;
+  const headSMax = -originX * axisY + originY * axisX + spanM * 0.5;
+  const bandEps = 0.02;
+
+  let bestT = boundaryT;
+  const considerPolygon = (points: readonly Vec2[]): void => {
+    if (points.length < 2) return;
+    let contactT = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i] as Vec2;
+      const q = points[(i + 1) % points.length] as Vec2;
+      const sp = -p.x * axisY + p.y * axisX;
+      const sq = -q.x * axisY + q.y * axisX;
+      const segLo = Math.min(sp, sq);
+      const segHi = Math.max(sp, sq);
+      const bandHit = segHi >= headSMin - bandEps && segLo <= headSMax + bandEps;
+      if (bandHit) {
+        const tp = p.x * axisX + p.y * axisY;
+        const tq = q.x * axisX + q.y * axisY;
+        // First-hit surface along +axis = minimum projection of the edge inside the head band
+        const tAt = (s: number): number => {
+          if (Math.abs(sq - sp) < 1e-9) return Math.min(tp, tq);
+          const u = (s - sp) / (sq - sp);
+          return tp + (tq - tp) * u;
+        };
+        const clipLo = Math.max(segLo, headSMin - bandEps);
+        const clipHi = Math.min(segHi, headSMax + bandEps);
+        const tEdge = Math.min(tAt(clipLo), tAt(clipHi));
+        if (tEdge < contactT) contactT = tEdge;
+      }
+      const ps = -p.x * axisY + p.y * axisX;
+      if (ps >= headSMin - bandEps && ps <= headSMax + bandEps) {
+        const tP = p.x * axisX + p.y * axisY;
+        if (tP < contactT) contactT = tP;
+      }
+    }
+    if (!Number.isFinite(contactT)) return;
+    if (contactT < minAnvilT || contactT > boundaryT) return;
+    if (contactT < bestT) bestT = contactT;
+  };
+
+  for (const st of bp.staticObstacles) considerPolygon(st.points);
+  for (const cb of bp.conveyorBelts) {
+    considerPolygon(makeBoxPoints(cb.x, cb.y, cb.width, cb.height, cb.angle));
+  }
+
+  return round2(bestT);
+}
+
+/**
+ * Recomputes a piston's opposing crush surface (`anvilPos`) against the solids ahead of its head
+ * and clamps `travel` for crushers so the ram stops exactly at that surface instead of bulldozing
+ * through to the arena boundary. Sine-profile pistons keep their authored travel untouched.
+ */
+function resolvePistonCrush(
+  bp: StageBlueprint,
+  ps: StagePistonBlueprint,
+): Pick<StagePistonBlueprint, 'travel' | 'anvilY' | 'anvilPos'> {
+  const dims = getPistonLocalDims(ps);
+  const ax = Number.isFinite(ps.axisX) ? ps.axisX : 0;
+  const ay = Number.isFinite(ps.axisY) ? ps.axisY : 1;
+  const anvilPos = computeCrushAnvilPos(bp, ps.originX, ps.originY, ax, ay, dims.depth, dims.span);
+  const crushOn = ps.crushEnabled ?? ps.crushesOrbs;
+  const originProj = ps.originX * ax + ps.originY * ay;
+  const travel = crushOn
+    ? round2(clamp(ps.travel, 0.5, Math.max(0.5, anvilPos - originProj - dims.depth * 0.5)))
+    : ps.travel;
+  return {
+    travel,
+    anvilY: round2(ps.originY + ay * travel + dims.depth * 0.5),
+    anvilPos,
+  };
+}
+
 export function makeCirclePoints(cx: number, cy: number, radius: number, segments = 12): Vec2[] {
   const pts: Vec2[] = [];
   for (let i = 0; i < segments; i++) {
@@ -513,11 +612,10 @@ export function addStageObject(
       const axisY = isHoriz ? 1 : 0;
       const width = isHoriz ? 3.2 : 2.8;
       const height = isHoriz ? 2.8 : 3.2;
-      const travel = isHoriz
+      const rawTravel = isHoriz
         ? round2(clamp(next.height - cy - height * 0.5 - 0.5, 2, 16))
         : round2(clamp(next.width - cx - width * 0.5 - 0.5, 2, 14));
-      const anvilPos = isHoriz ? next.height : next.width;
-      const ps: StagePistonBlueprint = {
+      const draft: StagePistonBlueprint = {
         id,
         originX: cx,
         originY: cy,
@@ -525,16 +623,15 @@ export function addStageObject(
         height,
         axisX,
         axisY,
-        travel,
+        travel: rawTravel,
         speedRadPerSec: 1.8,
         phaseOffset: 0,
         restitution: 0.35,
         motionProfile: 'crusher',
         crushesOrbs: true,
         crushEnabled: true,
-        anvilY: isHoriz ? next.height : round2(cy + height * 0.5),
-        anvilPos,
       };
+      const ps: StagePistonBlueprint = { ...draft, ...resolvePistonCrush(next, draft) };
       return {
         blueprint: { ...next, pistons: [...next.pistons, ps] },
         selected: { kind: 'piston', id },
@@ -1290,17 +1387,8 @@ export function updateStageObject(
       const nx = round2(clamp(patch.x ?? cur.originX, 0.5, W - 0.5));
       const ny = round2(clamp(patch.y ?? cur.originY, 0.5, H - 0.5));
       const crushOn = patch.crushEnabled ?? cur.crushEnabled ?? cur.crushesOrbs;
-      const travel = round2(clamp(patch.travel ?? cur.travel, 0.5, Math.max(W, H)));
-      // Keep anvilPos aligned with arena boundary in facing direction unless custom
-      let tMax = Number.POSITIVE_INFINITY;
-      if (ax > 1e-5) tMax = Math.min(tMax, (W - nx) / ax);
-      else if (ax < -1e-5) tMax = Math.min(tMax, (0 - nx) / ax);
-      if (ay > 1e-5) tMax = Math.min(tMax, (H - ny) / ay);
-      else if (ay < -1e-5) tMax = Math.min(tMax, (0 - ny) / ay);
-      const wallAnvilPos = round2(nx * ax + ny * ay + (Number.isFinite(tMax) ? Math.max(0, tMax) : travel));
-
-      const list = [...next.pistons];
-      list[idx] = {
+      const rawTravel = round2(clamp(patch.travel ?? cur.travel, 0.5, Math.max(W, H)));
+      const draft: StagePistonBlueprint = {
         ...cur,
         originX: nx,
         originY: ny,
@@ -1308,15 +1396,17 @@ export function updateStageObject(
         height: storedH,
         axisX: round2(ax),
         axisY: round2(ay),
-        travel,
+        travel: rawTravel,
         speedRadPerSec: round2(clamp(patch.speedRadPerSec ?? cur.speedRadPerSec, 0.2, 6)),
         phaseOffset: round2(patch.phaseOffset ?? cur.phaseOffset),
         motionProfile: crushOn ? 'crusher' : 'sine',
         crushesOrbs: crushOn,
         crushEnabled: crushOn,
-        anvilY: round2(ny + ay * travel + nextDepth * 0.5),
-        anvilPos: wallAnvilPos,
       };
+      // Opposing crush surface snaps to the nearest wall / ramp / conveyor deck ahead of the head
+      // (falls back to the arena boundary) and crusher travel stops exactly at that surface
+      const list = [...next.pistons];
+      list[idx] = { ...draft, ...resolvePistonCrush(next, draft) };
       return { ...next, pistons: list };
     }
 
@@ -1699,7 +1789,7 @@ export function duplicateStageObject(
         originY: round2(clamp(src.originY + offsetM, 1, H - 1)),
       };
       return {
-        blueprint: { ...next, pistons: [...next.pistons, copy] },
+        blueprint: { ...next, pistons: [...next.pistons, { ...copy, ...resolvePistonCrush(next, copy) }] },
         selected: { kind: 'piston', id },
       };
     }
