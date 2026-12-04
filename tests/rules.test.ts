@@ -3,6 +3,7 @@ import { SimulationEngine } from '../src/engine/SimulationEngine';
 import {
   DEFAULT_SIM_CONFIG,
   PIXELS_PER_METER,
+  STAGE_BLUEPRINT_VERSION,
   createDefaultRuleEntry,
   createDefaultRuleStack,
   encodeBlackHoleMode,
@@ -875,7 +876,7 @@ describe('Modular Rule Stack (AC-2)', () => {
 
   it('Horizontal multi-tier custom stage with Rising Lava set to bottom-up (Up) rises cleanly from bottom without sweeping left-side finish gate, and syncRules updates immediately while paused', async () => {
     const horizontalSerpentineStage: StageBlueprint = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'test-horiz-serpentine',
       name: 'Horizontal Serpentine Test',
       orientation: 'horizontal',

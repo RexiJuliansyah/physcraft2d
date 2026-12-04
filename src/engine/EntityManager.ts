@@ -1,6 +1,7 @@
 import { attachAppendages } from './AppendageFactory';
 import { COLLISION_MASK } from './CollisionGroups';
 import { computeLavaDistanceM } from './constants';
+import { isScheduledActive } from './ObjectSchedule';
 import type { PRNG } from './PRNG';
 import type {
   AppendageConfig,
@@ -15,6 +16,7 @@ import type {
   RapierModule,
   RapierWorld,
   SawbladeObstacle,
+  SpawnZoneBounds,
 } from './types';
 
 /** Neon palette + name stems. Color & name are drawn from the seeded PRNG only. */
@@ -73,8 +75,8 @@ export interface SpawnParams {
   readonly radiusM: number;
   readonly elasticity: number;
   readonly spawn: Bounds;
-  /** Optional multi-zone spawns (`1–8`); when `length > 1`, orbs distribute round-robin deterministically. */
-  readonly spawnZones?: readonly Bounds[];
+  /** Optional multi-zone spawns (`1–8`); when `length > 1`, orbs distribute round-robin deterministically. Zones may carry schedules (`SpawnZoneBounds`). */
+  readonly spawnZones?: readonly SpawnZoneBounds[];
   readonly floorY: number;
   readonly orientation: ArenaOrientation;
   readonly survivalRanking: boolean;
@@ -96,6 +98,8 @@ export class EntityManager implements EntityLookup {
   private floorY = 100;
   private orientation: ArenaOrientation = 'vertical';
   private survivalRanking = true;
+  /** Entities created at reset but held dormant until their spawn zone's `appearAtSec` crosses. */
+  private pendingSpawns = 0;
 
   get all(): readonly EntityRecord[] {
     return this.records;
@@ -103,6 +107,11 @@ export class EntityManager implements EntityLookup {
 
   get aliveCount(): number {
     return this.alive;
+  }
+
+  /** Entities still waiting for their scheduled spawn zone to activate. */
+  get pendingSpawnCount(): number {
+    return this.pendingSpawns;
   }
 
   get infectedCount(): number {
@@ -141,6 +150,7 @@ export class EntityManager implements EntityLookup {
     this.rankingDirty = true;
     this.alive = 0;
     this.infected = 0;
+    this.pendingSpawns = 0;
   }
 
   /**
@@ -157,11 +167,18 @@ export class EntityManager implements EntityLookup {
     const r = p.radiusM;
     const cell = Math.max(2 * r * 1.3, 0.7);
     const jitter = Math.max(0, (cell - 2 * r) * 0.45);
-    const zones = p.spawnZones && p.spawnZones.length > 1 ? p.spawnZones : null;
+    // Preserve legacy single-zone placement/PRNG order unless that one zone is scheduled.
+    const singleScheduledZone = p.spawnZones?.[0];
+    const zones =
+      p.spawnZones &&
+      (p.spawnZones.length > 1 || (singleScheduledZone?.appearAtSec ?? 0) > 0)
+        ? p.spawnZones
+        : null;
 
     // Preserve single-zone PRNG & placement stream 100% bit-identically on all built-in presets
     const spawnCentersX: number[] = new Array<number>(p.count);
     const spawnCentersY: number[] = new Array<number>(p.count);
+    const spawnAtSecById: number[] = new Array<number>(p.count).fill(0);
 
     if (!zones) {
       const width = p.spawn.maxX - p.spawn.minX;
@@ -204,6 +221,11 @@ export class EntityManager implements EntityLookup {
         g.cursor += 1;
         spawnCentersX[id] = g.offsetX + (cellIndex % g.cols) * cell;
         spawnCentersY[id] = g.z.minY + Math.floor(cellIndex / g.cols) * cell + cell * 0.5;
+        // Empty schedule windows (`disappear <= appear`) deliberately never spawn. Use -1 so
+        // they do not leave `pendingSpawnCount` stuck forever / block a legitimate winner.
+        const appear = g.z.appearAtSec ?? 0;
+        spawnAtSecById[id] =
+          appear > 0 && !isScheduledActive(g.z, appear) ? -1 : appear;
       }
     }
 
@@ -268,6 +290,7 @@ export class EntityManager implements EntityLookup {
         wingOffsetTicks,
         phaseOffset,
         alive: true,
+        spawnAtSec: spawnAtSecById[id] ?? 0,
         infected: false,
         isPanicking: false,
         radius: r,
@@ -290,9 +313,36 @@ export class EntityManager implements EntityLookup {
       this.records.push(rec);
       // Only register the parent orb collider handle (Guardrail #1: rules ignore appendages).
       this.colliderToEntity.set(collider.handle, id);
+
+      // Scheduled spawn zones: hold entities dormant (physics disabled, not counted alive)
+      // until `updateScheduledSpawns()` crosses `spawnAtSec` — PRNG stream untouched.
+      if (rec.spawnAtSec !== 0) {
+        rec.alive = false;
+        body.setEnabled(false);
+        for (const h of appendageBodyHandles) world.getRigidBody(h).setEnabled(false);
+        if (rec.spawnAtSec > 0) this.pendingSpawns += 1;
+      }
     }
-    this.alive = p.count;
+    this.alive = p.count - this.pendingSpawns;
     this.rankingDirty = true;
+  }
+
+  /**
+   * Activates dormant scheduled-spawn entities whose zone `appearAtSec` has just been crossed.
+   * Pure function of `simTime` — identical result when scrubbing, slow-mo, or offline export.
+   */
+  updateScheduledSpawns(world: RapierWorld, simTime: number): void {
+    if (this.pendingSpawns === 0) return;
+    for (const e of this.records) {
+      if (e.alive || e.spawnAtSec <= 0) continue;
+      if (simTime + 1e-6 < e.spawnAtSec) continue;
+      e.alive = true;
+      this.alive += 1;
+      this.pendingSpawns -= 1;
+      world.getRigidBody(e.bodyHandle).setEnabled(true);
+      for (const h of e.appendageBodyHandles) world.getRigidBody(h).setEnabled(true);
+      this.rankingDirty = true;
+    }
   }
 
   snapshotPrev(): void {

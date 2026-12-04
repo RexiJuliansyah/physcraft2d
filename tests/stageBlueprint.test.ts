@@ -219,7 +219,7 @@ describe('Phase B: StageBlueprint, StageBuilder, Multi-Axis Crush Pistons & Conv
 
     // Clamps out-of-range dimensions, speeds, and array caps
     const overRaw = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'clamped',
       name: 'Clamped',
       orientation: 'vertical',
@@ -361,7 +361,7 @@ describe('Phase B: StageBlueprint, StageBuilder, Multi-Axis Crush Pistons & Conv
 
     // 1. Horizontal rightward piston crushing orbs against right arena boundary (x = 20)
     const horizCrushStage: StageBlueprint = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'horiz-crush',
       name: 'Horizontal Wall Crush',
       orientation: 'horizontal',
@@ -409,7 +409,7 @@ describe('Phase B: StageBlueprint, StageBuilder, Multi-Axis Crush Pistons & Conv
 
     // 2. Upward piston crushing orbs against top ceiling (y = 0)
     const upCrushStage: StageBlueprint = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'up-crush',
       name: 'Upward Ceiling Crush',
       orientation: 'vertical',
@@ -457,7 +457,7 @@ describe('Phase B: StageBlueprint, StageBuilder, Multi-Axis Crush Pistons & Conv
 
     // 3. Head-to-head opposing horizontal pistons pinching orbs in the middle
     const opposingStage: StageBlueprint = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'opposing-crush',
       name: 'Opposing Piston Crush',
       orientation: 'horizontal',
@@ -522,7 +522,7 @@ describe('Phase B: StageBlueprint, StageBuilder, Multi-Axis Crush Pistons & Conv
   it('drives orbs on ConveyorBeltObstacle top deck (forward & reverse), ignores underside, and yields to Gravity Flip', async () => {
     // 1. Forward (+8 m/s) belt drives orbs right; reverse (dirX=-1, speed=+8 -> canonical speed=-8) drives orbs left
     const beltStage: StageBlueprint = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'belt-test',
       name: 'Belt Test',
       orientation: 'horizontal',
@@ -595,7 +595,7 @@ describe('Phase B: StageBlueprint, StageBuilder, Multi-Axis Crush Pistons & Conv
 
     // 2. Underside contact NEVER pulls orbs (spawn right under belt with anti-gravity pushing orbs into underside)
     const underStage: StageBlueprint = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'under-belt',
       name: 'Underside Test',
       orientation: 'horizontal',
@@ -696,7 +696,7 @@ describe('Phase B: StageBlueprint, StageBuilder, Multi-Axis Crush Pistons & Conv
 
     // Oriented finishGate crowns winner when orb crosses gate
     const gateStage: StageBlueprint = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'gate-race',
       name: 'Finish Gate Race',
       orientation: 'vertical',
@@ -729,7 +729,7 @@ describe('Phase B: StageBlueprint, StageBuilder, Multi-Axis Crush Pistons & Conv
   it('handles ScrubCache up to 32 pistons/32 spinners, forwards conveyorBelts/finishGates, frames custom bounds in AutoDirectorCamera (Guardrail #5), and round-trips customStage in configSchema + store', async () => {
     // 1. Guardrail #5: ScrubCache dynamic caps up to 32 pistons & 32 spinners + conveyorBelts/finishGates forwarding
     const heavyBp: StageBlueprint = {
-      version: 1,
+      version: STAGE_BLUEPRINT_VERSION,
       id: 'heavy-32',
       name: 'Heavy 32x32 Stage',
       orientation: 'horizontal',

@@ -16,6 +16,7 @@ import {
   decodeBlackHoleMode,
   encodeBlackHoleMode,
 } from '../engine/constants';
+import { copyScheduleFields, isScheduledActive } from '../engine/ObjectSchedule';
 import { computePistonPhase01, isCrusherInCrushWindow } from '../obstacles/ProceduralTrackGen';
 import {
   stepBlackHoleObstacle,
@@ -44,6 +45,7 @@ import type {
   PistonObstacle,
   SawbladeObstacle,
   SawbladeState,
+  ScheduledFields,
   SimulationView,
   SuddenDeathGateObstacle,
   SuddenDeathGateRenderState,
@@ -184,7 +186,7 @@ export interface ScrubEntityMeta {
 }
 
 /** Static per-sawblade rail & geometry metadata (stored once per cache/chunk). */
-export interface ScrubSawbladeMeta {
+export interface ScrubSawbladeMeta extends ScheduledFields {
   readonly id: number;
   readonly originX: number;
   readonly originY: number;
@@ -198,7 +200,7 @@ export interface ScrubSawbladeMeta {
 }
 
 /** Static per-wind-zone geometry metadata (stored once per cache/chunk). */
-export interface ScrubWindZoneMeta {
+export interface ScrubWindZoneMeta extends ScheduledFields {
   readonly id: number;
   readonly x: number;
   readonly y: number;
@@ -214,7 +216,7 @@ export interface ScrubWindZoneMeta {
 }
 
 /** Static per-closing-wall geometry metadata (stored once per cache/chunk). */
-export interface ScrubClosingWallMeta {
+export interface ScrubClosingWallMeta extends ScheduledFields {
   readonly id: number;
   readonly originX: number;
   readonly originY: number;
@@ -353,6 +355,9 @@ export function extractSawbladeMeta(
       phaseOffset: s.phaseOffset,
       radius: s.radius,
       spinRadPerSec: s.spinRadPerSec,
+      ...(s.appearAtSec !== undefined ? { appearAtSec: s.appearAtSec } : {}),
+      ...(s.disappearAtSec !== undefined ? { disappearAtSec: s.disappearAtSec } : {}),
+      ...(s.telegraphSec !== undefined ? { telegraphSec: s.telegraphSec } : {}),
     };
   }
   return meta;
@@ -378,6 +383,9 @@ export function extractWindZoneMeta(
       pulseIntervalSec: z.pulseIntervalSec,
       dutyCycle: z.dutyCycle,
       phaseOffset: z.phaseOffset,
+      ...(z.appearAtSec !== undefined ? { appearAtSec: z.appearAtSec } : {}),
+      ...(z.disappearAtSec !== undefined ? { disappearAtSec: z.disappearAtSec } : {}),
+      ...(z.telegraphSec !== undefined ? { telegraphSec: z.telegraphSec } : {}),
     };
   }
   return meta;
@@ -401,6 +409,9 @@ export function extractClosingWallMeta(
       maxTravel: w.maxTravel,
       closeSpeed: w.closeSpeed,
       lethalOnTouch: w.lethalOnTouch,
+      ...(w.appearAtSec !== undefined ? { appearAtSec: w.appearAtSec } : {}),
+      ...(w.disappearAtSec !== undefined ? { disappearAtSec: w.disappearAtSec } : {}),
+      ...(w.telegraphSec !== undefined ? { telegraphSec: w.telegraphSec } : {}),
     };
   }
   return meta;
@@ -1046,6 +1057,7 @@ export class ScrubCache {
         wingOffsetTicks: m.wingOffsetTicks,
         phaseOffset: m.phaseOffset,
         alive: true,
+        spawnAtSec: 0,
         infected: false,
         isPanicking: false,
         radius: 0.3,
@@ -1098,6 +1110,7 @@ export class ScrubCache {
       angle: m.phaseOffset,
       prevAngle: m.phaseOffset,
       state: 'inactive',
+      ...copyScheduleFields(m),
     }));
 
     const windZones: WindZoneObstacle[] = this.windZoneMeta.map((m) => ({
@@ -1116,6 +1129,7 @@ export class ScrubCache {
       phaseOffset: m.phaseOffset,
       deployed: false,
       intensity: 0,
+      ...copyScheduleFields(m),
     }));
 
     const closingWalls: ClosingWallObstacle[] = this.closingWallMeta.map((m) => ({
@@ -1137,6 +1151,7 @@ export class ScrubCache {
       travel: 0,
       prevTravel: 0,
       state: 'inactive',
+      ...copyScheduleFields(m),
     }));
 
     const lavaZones: LavaZoneObstacle[] = (arena.lavaZones ?? []).map((lz) => ({ ...lz }));
@@ -1393,7 +1408,14 @@ export class ScrubCache {
         ps.y = py;
         ps.phase01 = computePistonPhase01(interpTime, ps.speedRadPerSec, ps.phaseOffset);
         const crushOn = ps.crushEnabled ?? ps.crushesOrbs;
-        if (crushOn && ps.motionProfile === 'crusher') {
+        if (!isScheduledActive(ps, interpTime)) {
+          // Scheduled-inactive: park at mount with no crush window (matches live preStep)
+          ps.prevX = ps.originX;
+          ps.prevY = ps.originY;
+          ps.x = ps.originX;
+          ps.y = ps.originY;
+          ps.inCrushWindow = false;
+        } else if (crushOn && ps.motionProfile === 'crusher') {
           ps.inCrushWindow = isCrusherInCrushWindow(ps.phase01);
         } else if (crushOn) {
           const ext01 = 0.5 * (1 - Math.cos(interpTime * ps.speedRadPerSec + ps.phaseOffset));
@@ -1429,6 +1451,7 @@ export class ScrubCache {
           angle: m.phaseOffset,
           prevAngle: m.phaseOffset,
           state: 'inactive',
+          ...copyScheduleFields(m),
         });
       }
 
@@ -1509,6 +1532,7 @@ export class ScrubCache {
           phaseOffset: m.phaseOffset,
           deployed: false,
           intensity: 0,
+          ...copyScheduleFields(m),
         });
       }
 
@@ -1564,6 +1588,7 @@ export class ScrubCache {
           travel: 0,
           prevTravel: 0,
           state: 'inactive',
+          ...copyScheduleFields(m),
         });
       }
 

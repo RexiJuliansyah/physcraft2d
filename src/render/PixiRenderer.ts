@@ -231,6 +231,10 @@ export class PixiRenderer {
     this.sparks.container.visible = false;
     this.shake.reset();
 
+    // Edit mode: scheduled objects always render fully visible & selectable on canvas
+    this.obstacles.setEditorScheduleOverride(true);
+    this.hazards.setEditorScheduleOverride(true);
+
     this.backdrop.build(previewView.arena);
     this.obstacles.build(previewView.arena);
     this.obstacles.resetFlashes();
@@ -286,6 +290,8 @@ export class PixiRenderer {
     this.editorModeActive = false;
     this.editorPreviewView = null;
     this.editorCamera = null;
+    this.obstacles.setEditorScheduleOverride(false);
+    this.hazards.setEditorScheduleOverride(false);
     this.hudContainer.visible = true;
     this.creatures.container.visible = true;
     this.trails.container.visible = true;

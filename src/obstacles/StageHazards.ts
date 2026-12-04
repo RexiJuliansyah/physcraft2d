@@ -18,6 +18,7 @@ import type {
   RuleStackConfig,
   SuddenDeathGateObstacle,
 } from '../engine/types';
+import { isScheduledActive } from '../engine/ObjectSchedule';
 import type { StageGlobalRulesSpec } from './StageBlueprint';
 
 /** Evaluates a `LavaZoneObstacle`'s deterministic AABB and active flag at `simTime` in place. */
@@ -29,6 +30,16 @@ export function stepLavaZonePose(zone: LavaZoneObstacle, simTime: number): void 
   const baseMaxX = zone.x + halfW;
   const baseMinY = zone.y - halfH;
   const baseMaxY = zone.y + halfH;
+
+  if (!isScheduledActive(zone, t)) {
+    zone.active = false;
+    zone.currentRise = 0;
+    zone.curMinX = baseMinX;
+    zone.curMaxX = baseMaxX;
+    zone.curMinY = baseMinY;
+    zone.curMaxY = baseMaxY;
+    return;
+  }
 
   if (zone.mode === 'static') {
     // Static pools are lethal from `t = 0`; `onsetTime` only gates rising fronts.
@@ -74,6 +85,11 @@ export function stepLavaZonePose(zone: LavaZoneObstacle, simTime: number): void 
 /** Evaluates a `BlackHoleObstacle`'s deterministic activation & intensity ramp at `simTime` in place. */
 export function stepBlackHoleObstacle(bh: BlackHoleObstacle, simTime: number): void {
   const t = Math.max(0, simTime);
+  if (!isScheduledActive(bh, t)) {
+    bh.active = false;
+    bh.intensity = 0;
+    return;
+  }
   const onset = Math.max(0, bh.onsetTime);
   if (onset > 1e-6 && t < onset - 1e-6) {
     bh.active = false;
@@ -144,6 +160,23 @@ export function stepLaserBeamObstacle(
     return;
   }
 
+  // Scheduled-inactive (before appearAtSec / after disappearAtSec): fully idle, no charging telegraph
+  if (!isScheduledActive(lb, t)) {
+    lb.phase = 'idle';
+    lb.currentAngle = lb.angle;
+    const end = clipFiniteLaserRay(
+      lb.originX,
+      lb.originY,
+      Math.cos(lb.angle),
+      Math.sin(lb.angle),
+      lb.length,
+      bounds,
+    );
+    lb.endX = end.endX;
+    lb.endY = end.endY;
+    return;
+  }
+
   const elapsed = Math.max(0, t - onset);
   const sweeps = lb.sweepAngle > 1e-4 && Math.abs(lb.sweepSpeed) > 1e-4;
   const currentAngle = sweeps
@@ -184,6 +217,11 @@ export function stepSuddenDeathGateObstacle(
   simTime: number,
 ): void {
   const t = Math.max(0, simTime);
+  if (!isScheduledActive(gate, t)) {
+    gate.active = false;
+    gate.progress = 0;
+    return;
+  }
   const onset = Math.max(0, gate.onsetTime);
   if (t < onset - 1e-6) {
     gate.active = false;

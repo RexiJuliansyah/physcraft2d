@@ -1,5 +1,6 @@
 import RAPIER from '@dimforge/rapier2d-compat';
 import { driveAppendagesPreStep, rescaleAppendageAnchors } from './AppendageFactory';
+import { isScheduledActive } from './ObjectSchedule';
 import { ensureRapierInit } from './rapierInit';
 import { PRNG } from './PRNG';
 import { EventBus } from './EventBus';
@@ -376,6 +377,7 @@ export class SimulationEngine implements SimulationView {
 
     this.rules?.onPreStep(ctx);
     driveAppendagesPreStep(world, this.entityManager.all, this.simTime, this.tickCount);
+    this.entityManager.updateScheduledSpawns(world, (this.tickCount + 1) * FIXED_DT);
     this.applyConveyorDrive(world, arena);
     this.applyAntiStallNudges(world, arena);
     arena.preStep((this.tickCount + 1) * FIXED_DT, this.handlePistonSlam);
@@ -447,6 +449,7 @@ export class SimulationEngine implements SimulationView {
 
     for (let pi = 0; pi < pads.length; pi++) {
       const pad = pads[pi] as BoostPadObstacle;
+      if (!isScheduledActive(pad, this.simTime)) continue;
       const halfW = pad.width * 0.5;
       const halfH = pad.height * 0.5;
       // Rotate world offset by -angle: cos(-a) = dirX, sin(-a) = -dirY
@@ -571,6 +574,7 @@ export class SimulationEngine implements SimulationView {
       for (let bi = 0; bi < belts.length; bi++) {
         const belt = belts[bi] as ConveyorBeltObstacle;
         if (Math.abs(belt.speed) < 1e-4) continue;
+        if (!isScheduledActive(belt, this.simTime)) continue;
 
         // Guardrail #1: canonical orientation guarantees local -Y (dirY, -dirX) is always the top deck
         const outTopX = belt.dirY;
@@ -1387,6 +1391,8 @@ export class SimulationEngine implements SimulationView {
    */
   private evaluateWinner(): void {
     if (this.winnerRecord !== null) return;
+    // A run cannot end while scheduled spawn zones still hold dormant entities
+    if (this.entityManager.pendingSpawnCount > 0) return;
     const arena = this.currentArena;
     const arenaSelfTerminates =
       arena !== null &&
@@ -1434,6 +1440,7 @@ export class SimulationEngine implements SimulationView {
         for (let gi = 0; gi < gates.length; gi++) {
           const g = gates[gi];
           if (!g) continue;
+          if (!isScheduledActive(g, this.simTime)) continue;
           const cosNeg = Math.cos(-g.angle);
           const sinNeg = Math.sin(-g.angle);
           const dx = e.x - g.x;

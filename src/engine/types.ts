@@ -276,6 +276,8 @@ export interface EntityRecord {
 
   // Dynamic simulation state
   alive: boolean;
+  /** Seconds from run start when this entity's spawn zone activates (`0` = spawned at reset). */
+  spawnAtSec: number;
   infected: boolean;
   isPanicking: boolean;
   radius: number; // meters
@@ -448,8 +450,30 @@ export interface Bounds {
   maxY: number;
 }
 
+/**
+ * Optional per-object timed appearance & disappearance contract shared by every
+ * stage obstacle / hazard / zone (schema + runtime). Absent/zero fields mean
+ * "active from run start until run end" (100% backward compatible).
+ */
+export interface ScheduledFields {
+  /** Seconds from run start when the object becomes active (`0`/absent = active from start). */
+  readonly appearAtSec?: number;
+  /** Seconds from run start when the object deactivates (`null`/absent = stays active until run end). */
+  readonly disappearAtSec?: number | null;
+  /** Optional ghost-telegraph warning duration before appearing (s). */
+  readonly telegraphSec?: number;
+}
+
+/** Spawn region bounds carrying an optional per-zone schedule (`Bounds`-compatible for legacy consumers). */
+export interface SpawnZoneBounds extends ScheduledFields {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
 /** Static obstacle polygon in world meters (closed, convex). */
-export interface StaticObstacleShape {
+export interface StaticObstacleShape extends ScheduledFields {
   readonly id: number;
   readonly kind: Exclude<
     ObstacleKind,
@@ -469,7 +493,7 @@ export interface StaticObstacleShape {
 }
 
 /** Kinematic rotating obstacle. `angle` is updated by `Arena.preStep`. */
-export interface KinematicObstacle {
+export interface KinematicObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'spinner';
   readonly centerX: number;
@@ -490,7 +514,7 @@ export type ArenaOrientation = 'vertical' | 'horizontal';
 export type PistonMotionProfile = 'sine' | 'crusher';
 
 /** Kinematic reciprocating hydraulic piston (world meters). `prevX/prevY/x/y` updated by `Arena.preStep`. */
-export interface PistonObstacle {
+export interface PistonObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'piston';
   readonly colliderHandle: number;
@@ -527,7 +551,7 @@ export interface PistonObstacle {
  * Guardrail #1: canonicalized so `dirX > 0 || (dirX === 0 && dirY >= 0)` and
  * `angle === Math.atan2(dirY, dirX)` strictly, guaranteeing local `-Y` is always the top deck.
  */
-export interface ConveyorBeltObstacle {
+export interface ConveyorBeltObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'conveyorBelt';
   /** Center X in world meters. */
@@ -549,7 +573,7 @@ export interface ConveyorBeltObstacle {
 }
 
 /** Oriented finish gate zone for custom stages (`0–4` per blueprint). */
-export interface StageFinishGate {
+export interface StageFinishGate extends ScheduledFields {
   readonly id: number;
   readonly x: number;
   readonly y: number;
@@ -560,7 +584,7 @@ export interface StageFinishGate {
 }
 
 /** Interactive directional Boost Pad (world meters). `angle === Math.atan2(dirY, dirX)` strictly. */
-export interface BoostPadObstacle {
+export interface BoostPadObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'boostPad';
   readonly x: number;
@@ -584,7 +608,7 @@ export interface BoostPadObstacle {
  * Fully JSON-serializable; runtime pose (`x`, `y`, `prevX`, `prevY`, `angle`, `prevAngle`, `state`)
  * is evaluated deterministically via `stepSawbladePose()`.
  */
-export interface SawbladeObstacle {
+export interface SawbladeObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'sawblade';
   readonly originX: number;
@@ -617,7 +641,7 @@ export interface SawbladeObstacle {
  * Fully JSON-serializable; `angle === Math.atan2(dirY, dirX)` strictly so hitbox,
  * turbine nozzle housing, and aerodynamic wind streaks stay 100% aligned.
  */
-export interface WindZoneObstacle {
+export interface WindZoneObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'windZone';
   /** Zone center X/Y in world meters. */
@@ -650,7 +674,7 @@ export interface WindZoneObstacle {
  * Stage-Editor-ready multi-instance armored hydraulic Closing / Shrinking Wall (world meters).
  * Fully JSON-serializable; advances inward along `(axisX, axisY)` from `(originX, originY)`.
  */
-export interface ClosingWallObstacle {
+export interface ClosingWallObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'closingWall';
   /** Initial wall center X/Y at rest flush against outer arena edge (world meters). */
@@ -684,7 +708,7 @@ export type LavaZoneMode = 'static' | 'rising';
 export type LavaZoneDirection = 'up' | 'right';
 
 /** Stage-placed Lava Zone hazard (`static` pool or `rising` expanding magma front, world meters). */
-export interface LavaZoneObstacle {
+export interface LavaZoneObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'lavaZone';
   readonly x: number;
@@ -706,7 +730,7 @@ export interface LavaZoneObstacle {
 }
 
 /** Stage-placed Black Hole singularity hazard (world meters). */
-export interface BlackHoleObstacle {
+export interface BlackHoleObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'blackHole';
   readonly centerX: number;
@@ -721,7 +745,7 @@ export interface BlackHoleObstacle {
 }
 
 /** Stage-placed static or sweeping Laser Beam hazard (world meters). */
-export interface LaserBeamObstacle {
+export interface LaserBeamObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'laserBeam';
   readonly originX: number;
@@ -741,7 +765,7 @@ export interface LaserBeamObstacle {
 }
 
 /** Stage-placed oriented Sudden Death Gate barrier (world meters). */
-export interface SuddenDeathGateObstacle {
+export interface SuddenDeathGateObstacle extends ScheduledFields {
   readonly id: number;
   readonly kind: 'suddenDeathGate';
   readonly x: number;
@@ -769,8 +793,8 @@ export interface Arena {
   readonly bounds: Bounds;
   /** Primary region where creatures are spawned (meters). */
   readonly spawn: Bounds;
-  /** All spawn regions (`[spawn]` on built-in presets; `1–8` on custom stages). */
-  readonly spawnZones: readonly Bounds[];
+  /** All spawn regions (`[spawn]` on built-in presets; `1–8` on custom stages; optional per-zone schedule). */
+  readonly spawnZones: readonly SpawnZoneBounds[];
   /** Oriented finish gates (`[]` on built-in presets; `0–4` on custom stages). */
   readonly finishGates: readonly StageFinishGate[];
   /** Vertical elevation (meters) where SuddenDeathGate crusher walls mount. */

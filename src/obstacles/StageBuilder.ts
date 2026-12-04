@@ -7,6 +7,7 @@ import {
   STAGE_BLUEPRINT_VERSION,
   getPistonLocalDims,
 } from '../engine/constants';
+import { copyScheduleFields, hasSchedule, isScheduledActive } from '../engine/ObjectSchedule';
 import type {
   Arena,
   BlackHoleObstacle,
@@ -23,6 +24,8 @@ import type {
   RapierModule,
   RapierWorld,
   SawbladeObstacle,
+  ScheduledFields,
+  SpawnZoneBounds,
   StageFinishGate,
   StaticObstacleShape,
   SuddenDeathGateObstacle,
@@ -70,17 +73,27 @@ interface SpinnerRuntime {
   readonly body: RigidBody;
   readonly phase: number;
   readonly omega: number;
+  wasScheduledActive: boolean;
 }
 
 interface PistonRuntime {
   readonly obstacle: PistonObstacle;
   readonly body: RigidBody;
+  wasScheduledActive: boolean;
 }
 
 interface ClosingWallRuntime {
   readonly obstacle: ClosingWallObstacle;
   readonly body: RigidBody;
   readonly onsetTime: number;
+  wasScheduledActive: boolean;
+}
+
+/** Scheduled interior static collider toggled via `Collider.setEnabled()` in `preStep`. */
+interface ScheduledStaticRuntime {
+  readonly collider: Collider;
+  readonly shape: ScheduledFields;
+  wasActive: boolean;
 }
 
 interface SuddenDeathGateRuntime {
@@ -225,12 +238,16 @@ export function buildArenaFromBlueprint(
   };
 
   // 1. Interior static obstacles from blueprint (skip any stray outer boundary boxes — Guardrail #3)
+  const scheduledStatics: ScheduledStaticRuntime[] = [];
+  // Conveyor belts own static Rapier deck colliders too, so their deck must toggle together
+  // with their force-drive schedule (not merely skip `applyConveyorDrive`).
+  const scheduledConveyorColliders: ScheduledStaticRuntime[] = [];
   for (const st of bp.staticObstacles) {
     if (isOuterBoundaryBox(st, bounds)) continue;
     const id = nextId++;
     if (st.kind === 'peg') {
       const { cx, cy, r } = polygonCenterAndRadius(st.points);
-      world.createCollider(
+      const collider = world.createCollider(
         rapier.ColliderDesc.ball(r)
           .setTranslation(cx, cy)
           .setFriction(0.1)
@@ -238,7 +255,8 @@ export function buildArenaFromBlueprint(
           .setCollisionGroups(COLLISION_MASK.WORLD_STATIC),
         fixed,
       );
-      statics.push({ id, kind: 'peg', points: circlePoly(cx, cy, r, 12) });
+      statics.push({ id, kind: 'peg', points: circlePoly(cx, cy, r, 12), ...copyScheduleFields(st) });
+      if (hasSchedule(st)) scheduledStatics.push({ collider, shape: st, wasActive: true });
     } else {
       const flat = new Float32Array(st.points.length * 2);
       for (let i = 0; i < st.points.length; i++) {
@@ -248,7 +266,7 @@ export function buildArenaFromBlueprint(
       }
       const desc = rapier.ColliderDesc.convexHull(flat);
       if (!desc) continue;
-      world.createCollider(
+      const collider = world.createCollider(
         desc
           .setFriction(P.staticFriction)
           .setRestitution(P.staticRestitution)
@@ -259,7 +277,9 @@ export function buildArenaFromBlueprint(
         id,
         kind: st.kind,
         points: st.points.map((p) => ({ x: p.x, y: p.y })),
+        ...copyScheduleFields(st),
       });
+      if (hasSchedule(st)) scheduledStatics.push({ collider, shape: st, wasActive: true });
     }
   }
 
@@ -278,8 +298,9 @@ export function buildArenaFromBlueprint(
       dirY: canon.dirY,
       angle: canon.angle,
       speed: canon.speed,
+      ...copyScheduleFields(rawBelt),
     };
-    world.createCollider(
+    const collider = world.createCollider(
       rapier.ColliderDesc.cuboid(belt.width * 0.5, belt.height * 0.5)
         .setTranslation(belt.x, belt.y)
         .setRotation(belt.angle)
@@ -288,6 +309,9 @@ export function buildArenaFromBlueprint(
         .setCollisionGroups(COLLISION_MASK.WORLD_STATIC),
       fixed,
     );
+    if (hasSchedule(belt)) {
+      scheduledConveyorColliders.push({ collider, shape: belt, wasActive: true });
+    }
     conveyorBelts.push(belt);
   }
 
@@ -330,10 +354,12 @@ export function buildArenaFromBlueprint(
         blades: sp.blades,
         phase: sp.phase,
         angle: sp.phase,
+        ...copyScheduleFields(sp),
       },
       body,
       phase: sp.phase,
       omega: sp.omega,
+      wasScheduledActive: true,
     });
   }
 
@@ -410,8 +436,9 @@ export function buildArenaFromBlueprint(
       prevY: initY,
       x: initX,
       y: initY,
+      ...copyScheduleFields(ps),
     };
-    pistons.push({ obstacle: pistonObs, body });
+    pistons.push({ obstacle: pistonObs, body, wasScheduledActive: true });
   }
 
   // 5. Boost Pads
@@ -443,6 +470,7 @@ export function buildArenaFromBlueprint(
       angle: sb.phaseOffset,
       prevAngle: sb.phaseOffset,
       state: 'active',
+      ...copyScheduleFields(sb),
     };
     stepSawbladePose(saw, 0, true);
     sawblades.push(saw);
@@ -466,6 +494,7 @@ export function buildArenaFromBlueprint(
       phaseOffset: wz.phaseOffset,
       deployed: true,
       intensity: 1,
+      ...copyScheduleFields(wz),
     };
     stepWindZoneState(zone, 0, 0);
     windZones.push(zone);
@@ -494,6 +523,7 @@ export function buildArenaFromBlueprint(
       travel: 0,
       prevTravel: 0,
       state: 'inactive',
+      ...copyScheduleFields(cw),
     };
     stepClosingWallPose(wall, 0, onsetTime, true);
     const body = world.createRigidBody(
@@ -506,7 +536,7 @@ export function buildArenaFromBlueprint(
         .setCollisionGroups(COLLISION_MASK.WORLD_STATIC),
       body,
     );
-    closingWalls.push({ obstacle: wall, body, onsetTime });
+    closingWalls.push({ obstacle: wall, body, onsetTime, wasScheduledActive: true });
   }
 
   // 8b. Stage-Placed Lava Zones (`static` or `rising`)
@@ -529,6 +559,7 @@ export function buildArenaFromBlueprint(
       curMaxX: lz.x + lz.width * 0.5,
       curMinY: lz.y - lz.height * 0.5,
       curMaxY: lz.y + lz.height * 0.5,
+      ...copyScheduleFields(lz),
     };
     stepLavaZonePose(zone, 0);
     lavaZones.push(zone);
@@ -547,6 +578,7 @@ export function buildArenaFromBlueprint(
       onsetTime: bh.onsetTime ?? 0,
       active: false,
       intensity: 0,
+      ...copyScheduleFields(bh),
     };
     stepBlackHoleObstacle(hole, 0);
     blackHoles.push(hole);
@@ -570,6 +602,7 @@ export function buildArenaFromBlueprint(
       currentAngle: lb.angle,
       endX: lb.originX + Math.cos(lb.angle) * lb.length,
       endY: lb.originY + Math.sin(lb.angle) * lb.length,
+      ...copyScheduleFields(lb),
     };
     stepLaserBeamObstacle(beam, 0, bounds);
     laserBeams.push(beam);
@@ -589,6 +622,7 @@ export function buildArenaFromBlueprint(
       closeDuration: sdg.closeDuration,
       active: false,
       progress: 0,
+      ...copyScheduleFields(sdg),
     };
     stepSuddenDeathGateObstacle(gate, 0);
 
@@ -652,7 +686,7 @@ export function buildArenaFromBlueprint(
   addBoundaryBox('wall', -wt / 2, wallCy, wt / 2, wallHalfH, P.staticRestitution);
   addBoundaryBox('wall', W + wt / 2, wallCy, wt / 2, wallHalfH, P.staticRestitution);
 
-  const spawnZones: Bounds[] = bp.spawnZones.map((z) => ({ ...z }));
+  const spawnZones: SpawnZoneBounds[] = bp.spawnZones.map((z) => ({ ...z }));
   const finishGates: StageFinishGate[] = bp.finishGates.map((fg) => ({ ...fg }));
 
   const preStep: Arena['preStep'] = (
@@ -660,6 +694,17 @@ export function buildArenaFromBlueprint(
     onPistonSlam?: (piston: PistonObstacle) => void,
   ): void => {
     for (const sp of spinners) {
+      if (!isScheduledActive(sp.obstacle, nextSimTime)) {
+        if (sp.wasScheduledActive) {
+          sp.body.setEnabled(false);
+          sp.wasScheduledActive = false;
+        }
+        continue;
+      }
+      if (!sp.wasScheduledActive) {
+        sp.body.setEnabled(true);
+        sp.wasScheduledActive = true;
+      }
       const angle = sp.phase + sp.omega * nextSimTime;
       sp.body.setNextKinematicRotation(angle);
       sp.obstacle.angle = angle;
@@ -672,6 +717,23 @@ export function buildArenaFromBlueprint(
       const prevPhase01 = o.phase01;
       const nextPhase01 = computePistonPhase01(nextSimTime, o.speedRadPerSec, o.phaseOffset);
       o.phase01 = nextPhase01;
+
+      if (!isScheduledActive(o, nextSimTime)) {
+        // Scheduled-inactive: park the ram at its mount and disable its collider
+        if (ps.wasScheduledActive) {
+          ps.body.setEnabled(false);
+          ps.wasScheduledActive = false;
+        }
+        o.inCrushWindow = false;
+        ps.body.setNextKinematicTranslation({ x: o.originX, y: o.originY });
+        o.x = o.originX;
+        o.y = o.originY;
+        continue;
+      }
+      if (!ps.wasScheduledActive) {
+        ps.body.setEnabled(true);
+        ps.wasScheduledActive = true;
+      }
 
       const ext01 =
         o.motionProfile === 'crusher'
@@ -702,15 +764,49 @@ export function buildArenaFromBlueprint(
     }
 
     for (let si = 0; si < sawblades.length; si++) {
-      stepSawbladePose(sawblades[si] as SawbladeObstacle, nextSimTime, false);
+      const saw = sawblades[si] as SawbladeObstacle;
+      if (!isScheduledActive(saw, nextSimTime)) {
+        saw.state = 'inactive';
+        saw.prevX = saw.originX;
+        saw.prevY = saw.originY;
+        saw.x = saw.originX;
+        saw.y = saw.originY;
+        continue;
+      }
+      stepSawbladePose(saw, nextSimTime, false);
     }
 
     for (let wi = 0; wi < windZones.length; wi++) {
-      stepWindZoneState(windZones[wi] as WindZoneObstacle, nextSimTime, 0);
+      const wz = windZones[wi] as WindZoneObstacle;
+      if (!isScheduledActive(wz, nextSimTime)) {
+        wz.deployed = false;
+        wz.intensity = 0;
+        continue;
+      }
+      stepWindZoneState(wz, nextSimTime, 0);
     }
 
     for (let ci = 0; ci < closingWalls.length; ci++) {
       const cw = closingWalls[ci] as ClosingWallRuntime;
+      if (!isScheduledActive(cw.obstacle, nextSimTime)) {
+        // Scheduled-inactive: park the slab flush at its mount and disable its collider
+        if (cw.wasScheduledActive) {
+          cw.body.setEnabled(false);
+          cw.wasScheduledActive = false;
+        }
+        cw.obstacle.state = 'inactive';
+        cw.obstacle.prevX = cw.obstacle.originX;
+        cw.obstacle.prevY = cw.obstacle.originY;
+        cw.obstacle.x = cw.obstacle.originX;
+        cw.obstacle.y = cw.obstacle.originY;
+        cw.obstacle.prevTravel = cw.obstacle.travel;
+        cw.obstacle.travel = 0;
+        continue;
+      }
+      if (!cw.wasScheduledActive) {
+        cw.body.setEnabled(true);
+        cw.wasScheduledActive = true;
+      }
       stepClosingWallPose(cw.obstacle, nextSimTime, cw.onsetTime, false);
       cw.body.setNextKinematicTranslation({ x: cw.obstacle.x, y: cw.obstacle.y });
     }
@@ -768,6 +864,24 @@ export function buildArenaFromBlueprint(
         g.rightBody.setNextKinematicTranslation({ x: rx, y: ry });
       }
     }
+
+    // Scheduled interior statics: toggle colliders exactly when the active window flips
+    for (let qi = 0; qi < scheduledStatics.length; qi++) {
+      const sq = scheduledStatics[qi] as ScheduledStaticRuntime;
+      const active = isScheduledActive(sq.shape, nextSimTime);
+      if (active !== sq.wasActive) {
+        sq.collider.setEnabled(active);
+        sq.wasActive = active;
+      }
+    }
+    for (let qi = 0; qi < scheduledConveyorColliders.length; qi++) {
+      const sq = scheduledConveyorColliders[qi] as ScheduledStaticRuntime;
+      const active = isScheduledActive(sq.shape, nextSimTime);
+      if (active !== sq.wasActive) {
+        sq.collider.setEnabled(active);
+        sq.wasActive = active;
+      }
+    }
   };
 
   return {
@@ -819,6 +933,7 @@ export function exportArenaToStageBlueprint(
       id: st.id,
       kind: st.kind,
       points: st.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+      ...copyScheduleFields(st),
     });
   }
 
@@ -830,6 +945,7 @@ export function exportArenaToStageBlueprint(
     omega: k.omega ?? 1.8,
     blades: k.blades ?? Math.max(2, k.localPolygons.length - 1),
     phase: k.phase ?? k.angle,
+    ...copyScheduleFields(k),
   }));
 
   const pistons: StagePistonBlueprint[] = arena.pistons.map((p) => {
@@ -854,6 +970,7 @@ export function exportArenaToStageBlueprint(
       ...(p.crushEnabled !== undefined ? { crushEnabled: p.crushEnabled } : {}),
       anvilY: p.anvilY + dy,
       ...(shiftedAnvilPos !== undefined ? { anvilPos: shiftedAnvilPos } : {}),
+      ...copyScheduleFields(p),
     };
   });
 
@@ -880,6 +997,7 @@ export function exportArenaToStageBlueprint(
     phaseOffset: sb.phaseOffset,
     radius: sb.radius,
     spinRadPerSec: sb.spinRadPerSec,
+    ...copyScheduleFields(sb),
   }));
 
   const windZones: StageWindZoneBlueprint[] = arena.windZones.map((wz) => ({
@@ -895,6 +1013,7 @@ export function exportArenaToStageBlueprint(
     pulseIntervalSec: wz.pulseIntervalSec,
     dutyCycle: wz.dutyCycle,
     phaseOffset: wz.phaseOffset,
+    ...copyScheduleFields(wz),
   }));
 
   const closingWalls: StageClosingWallBlueprint[] = arena.closingWalls.map((cw) => ({
@@ -909,6 +1028,7 @@ export function exportArenaToStageBlueprint(
     closeSpeed: cw.closeSpeed,
     lethalOnTouch: cw.lethalOnTouch,
     ...(cw.onsetTime !== undefined ? { onsetTime: cw.onsetTime } : {}),
+    ...copyScheduleFields(cw),
   }));
 
   const lavaZones: LavaZoneSpec[] = (arena.lavaZones ?? []).map((lz) => ({
@@ -926,6 +1046,7 @@ export function exportArenaToStageBlueprint(
         }
       : {}),
     ...(lz.onsetTime > 0 ? { onsetTime: lz.onsetTime } : {}),
+    ...copyScheduleFields(lz),
   }));
 
   const blackHoles: BlackHoleSpec[] = (arena.blackHoles ?? []).map((bh) => ({
@@ -936,6 +1057,7 @@ export function exportArenaToStageBlueprint(
     killRadius: bh.killRadius,
     strength: bh.strength,
     ...(bh.onsetTime > 0 ? { onsetTime: bh.onsetTime } : {}),
+    ...copyScheduleFields(bh),
   }));
 
   const laserBeams: LaserBeamSpec[] = (arena.laserBeams ?? []).map((lb) => ({
@@ -949,6 +1071,7 @@ export function exportArenaToStageBlueprint(
     ...(lb.onsetTime > 0 ? { onsetTime: lb.onsetTime } : {}),
     ...(lb.pulseIntervalSec > 0 ? { pulseIntervalSec: lb.pulseIntervalSec } : {}),
     ...(lb.dutyCycle < 1.0 ? { dutyCycle: lb.dutyCycle } : {}),
+    ...copyScheduleFields(lb),
   }));
 
   const suddenDeathGates: SuddenDeathGateSpec[] = (arena.suddenDeathGates ?? []).map((sdg) => ({
@@ -960,16 +1083,18 @@ export function exportArenaToStageBlueprint(
     angle: sdg.angle,
     onsetTime: sdg.onsetTime,
     closeDuration: sdg.closeDuration,
+    ...copyScheduleFields(sdg),
   }));
 
-  const spawnZones: Bounds[] = (arena.spawnZones.length > 0 ? arena.spawnZones : [arena.spawn]).map(
-    (z) => ({
-      minX: z.minX + dx,
-      minY: z.minY + dy,
-      maxX: z.maxX + dx,
-      maxY: z.maxY + dy,
-    }),
-  );
+  const spawnZones: SpawnZoneBounds[] = (
+    arena.spawnZones.length > 0 ? arena.spawnZones : [arena.spawn]
+  ).map((z) => ({
+    minX: z.minX + dx,
+    minY: z.minY + dy,
+    maxX: z.maxX + dx,
+    maxY: z.maxY + dy,
+    ...copyScheduleFields(z as SpawnZoneBounds),
+  }));
 
   const finishGates: StageFinishGate[] = arena.finishGates.map((fg) => ({
     ...fg,

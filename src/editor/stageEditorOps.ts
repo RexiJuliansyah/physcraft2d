@@ -12,11 +12,13 @@ import {
   MAX_SAWBLADES,
   MAX_SUDDEN_DEATH_GATES,
   MAX_WIND_ZONES,
+  OBJECT_SCHEDULE_LIMITS,
   STAGE_BLUEPRINT_VERSION,
   STAGE_LIMITS,
   clamp,
   getPistonLocalDims,
 } from '../engine/constants';
+import { copyScheduleFields } from '../engine/ObjectSchedule';
 import type {
   Arena,
   ArenaOrientation,
@@ -33,7 +35,9 @@ import type {
   LavaZoneObstacle,
   PistonObstacle,
   SawbladeObstacle,
+  ScheduledFields,
   SimulationView,
+  SpawnZoneBounds,
   StageFinishGate,
   StaticObstacleShape,
   SuddenDeathGateObstacle,
@@ -1306,10 +1310,236 @@ export interface StageObjectPatch {
   readonly closeDuration?: number;
   // Finish Gate
   readonly label?: string;
+  // Schedule / Timing (all kinds; `disappearAtSec: null` = never disappears)
+  readonly appearAtSec?: number;
+  readonly disappearAtSec?: number | null;
+  readonly telegraphSec?: number;
+}
+
+/** Mutable schedule update (explicit deletion handled via `clearAppear` + key delete). */
+interface ScheduleUpdate {
+  clearAppear?: boolean;
+  appearAtSec?: number;
+  disappearAtSec?: number | null;
+  telegraphSec?: number;
+}
+
+/**
+ * Extracts only the schedule fields present on the patch. `appearAtSec: 0` explicitly CLEARS
+ * the schedule (= active from start); `disappearAtSec: null` clears the disappearance deadline.
+ */
+function schedulePatchFields(patch: StageObjectPatch): ScheduleUpdate {
+  const out: ScheduleUpdate = {};
+  if (patch.appearAtSec !== undefined) {
+    const v = round2(clamp(patch.appearAtSec, 0, OBJECT_SCHEDULE_LIMITS.appearAtSec.max));
+    if (v > 0) out.appearAtSec = v;
+    else out.clearAppear = true;
+  }
+  if (patch.disappearAtSec !== undefined) {
+    out.disappearAtSec =
+      patch.disappearAtSec === null
+        ? null
+        : round2(clamp(patch.disappearAtSec, 0, OBJECT_SCHEDULE_LIMITS.disappearAtSec.max));
+  }
+  if (patch.telegraphSec !== undefined) {
+    out.telegraphSec = round2(clamp(patch.telegraphSec, 0, OBJECT_SCHEDULE_LIMITS.telegraphSec.max));
+  }
+  return out;
+}
+
+/** Merges a schedule update onto an existing schedulable object (deletes cleared keys). */
+function mergeSchedule<T extends ScheduledFields>(cur: T, upd: ScheduleUpdate): T {
+  const merged: Record<string, unknown> = { ...(cur as Record<string, unknown>) };
+  if (upd.clearAppear) delete merged['appearAtSec'];
+  else if (upd.appearAtSec !== undefined) merged['appearAtSec'] = upd.appearAtSec;
+  if (upd.disappearAtSec !== undefined) merged['disappearAtSec'] = upd.disappearAtSec;
+  if (upd.telegraphSec !== undefined) merged['telegraphSec'] = upd.telegraphSec;
+  return merged as T;
+}
+
+/**
+ * Generic post-pass for `updateStageObject`: merges schedule patch fields onto whichever
+ * blueprint list the selection kind belongs to (single source of truth for all 16 kinds).
+ */
+function applySchedulePatchToBlueprint(
+  bp: StageBlueprint,
+  ref: StageSelectionRef,
+  patch: StageObjectPatch,
+): StageBlueprint {
+  const upd = schedulePatchFields(patch);
+  const hasSchedulePatch =
+    patch.appearAtSec !== undefined ||
+    patch.disappearAtSec !== undefined ||
+    patch.telegraphSec !== undefined;
+  if (!hasSchedulePatch) {
+    return bp;
+  }
+  switch (ref.kind) {
+    case 'wall':
+    case 'ramp':
+    case 'bumper': {
+      const idx = bp.staticObstacles.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.staticObstacles];
+      list[idx] = mergeSchedule(list[idx] as StaticObstacleShape, upd);
+      return { ...bp, staticObstacles: list };
+    }
+    case 'spinner': {
+      const idx = bp.spinners.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.spinners];
+      list[idx] = mergeSchedule(list[idx] as StageSpinnerBlueprint, upd);
+      return { ...bp, spinners: list };
+    }
+    case 'piston': {
+      const idx = bp.pistons.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.pistons];
+      list[idx] = mergeSchedule(list[idx] as StagePistonBlueprint, upd);
+      return { ...bp, pistons: list };
+    }
+    case 'conveyorBelt': {
+      const idx = bp.conveyorBelts.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.conveyorBelts];
+      list[idx] = mergeSchedule(list[idx] as ConveyorBeltObstacle, upd);
+      return { ...bp, conveyorBelts: list };
+    }
+    case 'boostPad': {
+      const idx = bp.boostPads.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.boostPads];
+      list[idx] = mergeSchedule(list[idx] as BoostPadObstacle, upd);
+      return { ...bp, boostPads: list };
+    }
+    case 'sawblade': {
+      const idx = bp.sawblades.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.sawblades];
+      list[idx] = mergeSchedule(list[idx] as StageSawbladeBlueprint, upd);
+      return { ...bp, sawblades: list };
+    }
+    case 'windZone': {
+      const idx = bp.windZones.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.windZones];
+      list[idx] = mergeSchedule(list[idx] as StageWindZoneBlueprint, upd);
+      return { ...bp, windZones: list };
+    }
+    case 'closingWall': {
+      const idx = bp.closingWalls.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.closingWalls];
+      list[idx] = mergeSchedule(list[idx] as StageClosingWallBlueprint, upd);
+      return { ...bp, closingWalls: list };
+    }
+    case 'lavaZone': {
+      const cur = bp.lavaZones ?? [];
+      const idx = cur.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...cur];
+      list[idx] = mergeSchedule(list[idx] as LavaZoneSpec, upd);
+      return { ...bp, lavaZones: list };
+    }
+    case 'blackHole': {
+      const cur = bp.blackHoles ?? [];
+      const idx = cur.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...cur];
+      list[idx] = mergeSchedule(list[idx] as BlackHoleSpec, upd);
+      return { ...bp, blackHoles: list };
+    }
+    case 'laserBeam': {
+      const cur = bp.laserBeams ?? [];
+      const idx = cur.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...cur];
+      list[idx] = mergeSchedule(list[idx] as LaserBeamSpec, upd);
+      return { ...bp, laserBeams: list };
+    }
+    case 'suddenDeathGate': {
+      const cur = bp.suddenDeathGates ?? [];
+      const idx = cur.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...cur];
+      list[idx] = mergeSchedule(list[idx] as SuddenDeathGateSpec, upd);
+      return { ...bp, suddenDeathGates: list };
+    }
+    case 'spawnZone': {
+      const idx = ref.id - 1;
+      const z = bp.spawnZones[idx];
+      if (!z) return bp;
+      const list = [...bp.spawnZones];
+      list[idx] = mergeSchedule(z as SpawnZoneBounds, upd);
+      return { ...bp, spawnZones: list };
+    }
+    case 'finishGate': {
+      const idx = bp.finishGates.findIndex((o) => o.id === ref.id);
+      if (idx < 0) return bp;
+      const list = [...bp.finishGates];
+      list[idx] = mergeSchedule(list[idx] as StageFinishGate, upd);
+      return { ...bp, finishGates: list };
+    }
+    default:
+      return bp;
+  }
+}
+
+/**
+ * Reads the schedule fields of any placed object (for Inspector defaults & canvas badges).
+ * Returns `null` when the selection does not exist.
+ */
+export function getStageObjectSchedule(
+  bp: StageBlueprint,
+  ref: StageSelectionRef,
+): ScheduledFields | null {
+  switch (ref.kind) {
+    case 'wall':
+    case 'ramp':
+    case 'bumper':
+      return bp.staticObstacles.find((o) => o.id === ref.id) ?? null;
+    case 'spinner':
+      return bp.spinners.find((o) => o.id === ref.id) ?? null;
+    case 'piston':
+      return bp.pistons.find((o) => o.id === ref.id) ?? null;
+    case 'conveyorBelt':
+      return bp.conveyorBelts.find((o) => o.id === ref.id) ?? null;
+    case 'boostPad':
+      return bp.boostPads.find((o) => o.id === ref.id) ?? null;
+    case 'sawblade':
+      return bp.sawblades.find((o) => o.id === ref.id) ?? null;
+    case 'windZone':
+      return bp.windZones.find((o) => o.id === ref.id) ?? null;
+    case 'closingWall':
+      return bp.closingWalls.find((o) => o.id === ref.id) ?? null;
+    case 'lavaZone':
+      return (bp.lavaZones ?? []).find((o) => o.id === ref.id) ?? null;
+    case 'blackHole':
+      return (bp.blackHoles ?? []).find((o) => o.id === ref.id) ?? null;
+    case 'laserBeam':
+      return (bp.laserBeams ?? []).find((o) => o.id === ref.id) ?? null;
+    case 'suddenDeathGate':
+      return (bp.suddenDeathGates ?? []).find((o) => o.id === ref.id) ?? null;
+    case 'spawnZone':
+      return bp.spawnZones[ref.id - 1] ?? null;
+    case 'finishGate':
+      return bp.finishGates.find((o) => o.id === ref.id) ?? null;
+    default:
+      return null;
+  }
 }
 
 /** Pure immutable property updater for any selected object kind. */
 export function updateStageObject(
+  bp: StageBlueprint,
+  ref: StageSelectionRef,
+  patch: StageObjectPatch,
+): StageBlueprint {
+  const updated = updateStageObjectInner(bp, ref, patch);
+  return applySchedulePatchToBlueprint(updated, ref, patch);
+}
+
+function updateStageObjectInner(
   bp: StageBlueprint,
   ref: StageSelectionRef,
   patch: StageObjectPatch,
@@ -1332,12 +1562,22 @@ export function updateStageObject(
       let updated: StaticObstacleShape;
       if (cur.kind === 'peg') {
         const nr = round2(clamp(patch.radius ?? g.radius, 0.4, 8));
-        updated = { id: cur.id, kind: 'peg', points: makeCirclePoints(nx, ny, nr, 12) };
+        updated = {
+          id: cur.id,
+          kind: 'peg',
+          points: makeCirclePoints(nx, ny, nr, 12),
+          ...copyScheduleFields(cur),
+        };
       } else if (cur.points.length === 4 || patch.width !== undefined || patch.height !== undefined) {
         const nw = round2(clamp(patch.width ?? g.width, 0.6, W));
         const nh = round2(clamp(patch.height ?? g.height, 0.4, H));
         const na = cleanZero(patch.angle ?? g.angle);
-        updated = { id: cur.id, kind: cur.kind, points: makeBoxPoints(nx, ny, nw, nh, na) };
+        updated = {
+          id: cur.id,
+          kind: cur.kind,
+          points: makeBoxPoints(nx, ny, nw, nh, na),
+          ...copyScheduleFields(cur),
+        };
       } else {
         // Translate/rotate generic convex polygon (e.g. splitter triangle)
         const dx = nx - g.x;
@@ -1347,7 +1587,7 @@ export function updateStageObject(
           const rot = da !== 0 ? rotateVec(pt.x - g.x, pt.y - g.y, da) : { x: pt.x - g.x, y: pt.y - g.y };
           return { x: round2(g.x + dx + rot.x), y: round2(g.y + dy + rot.y) };
         });
-        updated = { id: cur.id, kind: cur.kind, points: pts };
+        updated = { id: cur.id, kind: cur.kind, points: pts, ...copyScheduleFields(cur) };
       }
       const list = [...next.staticObstacles];
       list[idx] = updated;
@@ -1568,6 +1808,7 @@ export function updateStageObject(
         maxX: round2(cx + nw * 0.5),
         minY: round2(cy - nh * 0.5),
         maxY: round2(cy + nh * 0.5),
+        ...copyScheduleFields(cur as SpawnZoneBounds),
       };
       return { ...next, spawnZones: list };
     }
@@ -1608,6 +1849,7 @@ export function updateStageObject(
         mode,
         ...(mode === 'rising' ? { direction, riseSpeed, maxRise } : {}),
         ...(onsetTime > 0 ? { onsetTime } : {}),
+        ...copyScheduleFields(cur),
       };
       return { ...next, lavaZones: list };
     }
@@ -1630,6 +1872,7 @@ export function updateStageObject(
         killRadius,
         strength: round2(clamp(patch.strength ?? cur.strength, 0.4, 5.0)),
         ...(onsetTime > 0 ? { onsetTime } : {}),
+        ...copyScheduleFields(cur),
       };
       return { ...next, blackHoles: list };
     }
@@ -1654,6 +1897,7 @@ export function updateStageObject(
         ...(sweepAngle > 0 ? { sweepAngle, sweepSpeed } : {}),
         ...(onsetTime > 0 ? { onsetTime } : {}),
         ...(pulse > 0 ? { pulseIntervalSec: pulse, dutyCycle: duty } : {}),
+        ...copyScheduleFields(cur),
       };
       return { ...next, laserBeams: list };
     }
@@ -1672,6 +1916,7 @@ export function updateStageObject(
         angle: cleanZero(round2(patch.angle ?? cur.angle)),
         onsetTime: round2(clamp(patch.onsetTime ?? cur.onsetTime, 0, 180)),
         closeDuration: round2(clamp(patch.closeDuration ?? cur.closeDuration, 1, 60)),
+        ...copyScheduleFields(cur),
       };
       return { ...next, suddenDeathGates: list };
     }
@@ -1755,6 +2000,7 @@ export function duplicateStageObject(
         id,
         kind: src.kind,
         points: src.points.map((pt) => ({ x: round2(pt.x + dx), y: round2(pt.y + dy) })),
+        ...copyScheduleFields(src),
       };
       return {
         blueprint: { ...next, staticObstacles: [...next.staticObstacles, copy] },
@@ -1888,7 +2134,13 @@ export function duplicateStageObject(
       const nMinY = round2(clamp(src.minY + offsetM, 0.5, Math.max(0.5, H - zh - 0.5)));
       const list = [
         ...next.spawnZones,
-        { minX: nMinX, minY: nMinY, maxX: round2(nMinX + zw), maxY: round2(nMinY + zh) },
+        {
+          minX: nMinX,
+          minY: nMinY,
+          maxX: round2(nMinX + zw),
+          maxY: round2(nMinY + zh),
+          ...copyScheduleFields(src as SpawnZoneBounds),
+        },
       ];
       return {
         blueprint: { ...next, spawnZones: list },

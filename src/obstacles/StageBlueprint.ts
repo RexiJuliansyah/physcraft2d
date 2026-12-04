@@ -12,7 +12,9 @@ import {
   MAX_SAWBLADES,
   MAX_SUDDEN_DEATH_GATES,
   MAX_WIND_ZONES,
+  OBJECT_SCHEDULE_LIMITS,
   STAGE_BLUEPRINT_VERSION,
+  SUPPORTED_STAGE_BLUEPRINT_VERSIONS,
   STAGE_LIMITS,
   clamp,
 } from '../engine/constants';
@@ -25,12 +27,14 @@ import type {
   LavaZoneDirection,
   LavaZoneMode,
   PistonMotionProfile,
+  ScheduledFields,
+  SpawnZoneBounds,
   StageFinishGate,
   StaticObstacleShape,
   Vec2,
 } from '../engine/types';
 
-export interface StageSpinnerBlueprint {
+export interface StageSpinnerBlueprint extends ScheduledFields {
   readonly id: number;
   readonly centerX: number;
   readonly centerY: number;
@@ -40,7 +44,7 @@ export interface StageSpinnerBlueprint {
   readonly phase: number;
 }
 
-export interface StagePistonBlueprint {
+export interface StagePistonBlueprint extends ScheduledFields {
   readonly id: number;
   readonly originX: number;
   readonly originY: number;
@@ -59,7 +63,7 @@ export interface StagePistonBlueprint {
   readonly anvilPos?: number | null;
 }
 
-export interface StageSawbladeBlueprint {
+export interface StageSawbladeBlueprint extends ScheduledFields {
   readonly id: number;
   readonly originX: number;
   readonly originY: number;
@@ -72,7 +76,7 @@ export interface StageSawbladeBlueprint {
   readonly spinRadPerSec: number;
 }
 
-export interface StageWindZoneBlueprint {
+export interface StageWindZoneBlueprint extends ScheduledFields {
   readonly id: number;
   readonly x: number;
   readonly y: number;
@@ -87,7 +91,7 @@ export interface StageWindZoneBlueprint {
   readonly phaseOffset: number;
 }
 
-export interface StageClosingWallBlueprint {
+export interface StageClosingWallBlueprint extends ScheduledFields {
   readonly id: number;
   readonly originX: number;
   readonly originY: number;
@@ -102,7 +106,7 @@ export interface StageClosingWallBlueprint {
   readonly onsetTime?: number;
 }
 
-export interface LavaZoneSpec {
+export interface LavaZoneSpec extends ScheduledFields {
   readonly id: number;
   readonly x: number;
   readonly y: number;
@@ -115,7 +119,7 @@ export interface LavaZoneSpec {
   readonly onsetTime?: number;
 }
 
-export interface BlackHoleSpec {
+export interface BlackHoleSpec extends ScheduledFields {
   readonly id: number;
   readonly centerX: number;
   readonly centerY: number;
@@ -125,7 +129,7 @@ export interface BlackHoleSpec {
   readonly onsetTime?: number;
 }
 
-export interface LaserBeamSpec {
+export interface LaserBeamSpec extends ScheduledFields {
   readonly id: number;
   readonly originX: number;
   readonly originY: number;
@@ -138,7 +142,7 @@ export interface LaserBeamSpec {
   readonly dutyCycle?: number;
 }
 
-export interface SuddenDeathGateSpec {
+export interface SuddenDeathGateSpec extends ScheduledFields {
   readonly id: number;
   readonly x: number;
   readonly y: number;
@@ -191,8 +195,8 @@ export interface StageBlueprint {
   readonly width: number;
   /** Interior playable arena height in world meters (`15–120`). */
   readonly height: number;
-  /** 1–8 orb spawn regions inside `[0..width] × [0..height]`. */
-  readonly spawnZones: readonly Bounds[];
+  /** 1–8 orb spawn regions inside `[0..width] × [0..height]` (optional per-zone schedule). */
+  readonly spawnZones: readonly SpawnZoneBounds[];
   /** 0–4 oriented finish gate zones. */
   readonly finishGates: readonly StageFinishGate[];
   /** Optional legacy horizontal floor conveyor speed (m/s, default `0`). */
@@ -298,6 +302,41 @@ function sanitizeBounds(raw: unknown, width: number, height: number): Bounds | n
   return { minX: x0, minY: y0, maxX: x1, maxY: y1 };
 }
 
+function sanitizeSecField(v: unknown, min: number, max: number): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+  const r = Math.round(clamp(v, min, max) * 100) / 100;
+  return r > 0 ? r : undefined;
+}
+
+/** Mutable accumulator for optional schedule fields (absent stays absent for legacy round-trips). */
+type MutableScheduleFields = {
+  appearAtSec?: number;
+  disappearAtSec?: number | null;
+  telegraphSec?: number;
+};
+
+/**
+ * Parses optional per-object schedule fields (`appearAtSec` / `disappearAtSec` / `telegraphSec`).
+ * Absent or zero fields stay absent on the output so legacy stages round-trip bit-identically.
+ * `disappearAtSec <= appearAtSec` is preserved as authored: the active window is simply empty,
+ * which `isScheduledActive()` resolves deterministically as "never visible".
+ */
+function sanitizeScheduleFields(raw: Record<string, unknown>): MutableScheduleFields {
+  const out: MutableScheduleFields = {};
+  const appear = sanitizeSecField(raw['appearAtSec'], OBJECT_SCHEDULE_LIMITS.appearAtSec.min, OBJECT_SCHEDULE_LIMITS.appearAtSec.max);
+  if (appear !== undefined) out.appearAtSec = appear;
+  const disappearRaw = raw['disappearAtSec'];
+  if (disappearRaw === null) {
+    out.disappearAtSec = null;
+  } else {
+    const disappear = sanitizeSecField(disappearRaw, OBJECT_SCHEDULE_LIMITS.disappearAtSec.min, OBJECT_SCHEDULE_LIMITS.disappearAtSec.max);
+    if (disappear !== undefined) out.disappearAtSec = disappear;
+  }
+  const telegraph = sanitizeSecField(raw['telegraphSec'], OBJECT_SCHEDULE_LIMITS.telegraphSec.min, OBJECT_SCHEDULE_LIMITS.telegraphSec.max);
+  if (telegraph !== undefined) out.telegraphSec = telegraph;
+  return out;
+}
+
 function sanitizeStaticObstacle(
   raw: unknown,
   fallbackId: number,
@@ -332,6 +371,7 @@ function sanitizeStaticObstacle(
     id,
     kind: kindRaw as StaticObstacleShape['kind'],
     points: pts,
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -355,6 +395,7 @@ function sanitizeSpinner(
     omega: clamp(finiteNum(raw['omega'], 1.8), -12, 12),
     blades: Math.round(clamp(finiteNum(raw['blades'], 3), 2, 6)),
     phase: finiteNum(raw['phase'], 0),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -409,6 +450,7 @@ function sanitizePiston(
     ...(hasExplicitCrushEnabled ? { crushEnabled: raw['crushEnabled'] as boolean } : {}),
     ...(anvilY !== undefined ? { anvilY } : {}),
     ...(anvilPos !== null ? { anvilPos } : {}),
+    ...sanitizeScheduleFields(raw),
   };
   return out;
 }
@@ -438,6 +480,7 @@ function sanitizeBoostPad(
     angle: cleanZero(Math.atan2(dir.y, dir.x)),
     boostSpeed: clamp(finiteNum(raw['boostSpeed'], 18), 10, 26),
     cooldownTicks: Math.round(clamp(finiteNum(raw['cooldownTicks'], 18), 6, 120)),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -481,6 +524,7 @@ function sanitizeConveyorBelt(
     dirY: canon.dirY,
     angle: canon.angle,
     speed: canon.speed,
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -511,6 +555,7 @@ function sanitizeSawblade(
     phaseOffset: finiteNum(raw['phaseOffset'], 0),
     radius: clamp(finiteNum(raw['radius'], 0.9), 0.4, 3.0),
     spinRadPerSec: clamp(finiteNum(raw['spinRadPerSec'], 14), -40, 40),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -540,6 +585,7 @@ function sanitizeWindZone(
     pulseIntervalSec: clamp(finiteNum(raw['pulseIntervalSec'], 0), 0, 30),
     dutyCycle: clamp(finiteNum(raw['dutyCycle'], 1), 0.2, 1.0),
     phaseOffset: finiteNum(raw['phaseOffset'], 0),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -573,6 +619,7 @@ function sanitizeClosingWall(
     closeSpeed: clamp(finiteNum(raw['closeSpeed'], 1.0), 0.05, 10),
     lethalOnTouch: typeof raw['lethalOnTouch'] === 'boolean' ? raw['lethalOnTouch'] : false,
     ...(onsetTime !== undefined ? { onsetTime } : {}),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -601,6 +648,7 @@ function sanitizeFinishGate(
     height: clamp(finiteNum(raw['height'], 4.0), 0.8, height),
     angle: cleanZero(finiteNum(raw['angle'], 0)),
     ...(label !== undefined ? { label } : {}),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -649,6 +697,7 @@ function sanitizeLavaZone(
     ...(riseSpeed !== undefined ? { riseSpeed } : {}),
     ...(maxRise !== undefined ? { maxRise } : {}),
     ...(onsetTime !== undefined ? { onsetTime } : {}),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -677,6 +726,7 @@ function sanitizeBlackHole(
     killRadius,
     strength: clamp(finiteNum(raw['strength'], 1.8), 0.2, 6.0),
     ...(onsetTime !== undefined ? { onsetTime } : {}),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -724,6 +774,7 @@ function sanitizeLaserBeam(
     ...(onsetTime !== undefined ? { onsetTime } : {}),
     ...(pulseIntervalSec !== undefined ? { pulseIntervalSec } : {}),
     ...(dutyCycle !== undefined ? { dutyCycle } : {}),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -748,6 +799,7 @@ function sanitizeSuddenDeathGate(
     angle: cleanZero(finiteNum(raw['angle'], 0)),
     onsetTime: clamp(finiteNum(raw['onsetTime'], 20), 0, 300),
     closeDuration: clamp(finiteNum(raw['closeDuration'], 10), 0.5, 120),
+    ...sanitizeScheduleFields(raw),
   };
 }
 
@@ -842,7 +894,7 @@ function sanitizeStageRules(raw: unknown): StageGlobalRulesSpec | undefined {
 export function sanitizeStageBlueprint(input: unknown): StageBlueprint | null {
   if (!isRecord(input)) return null;
   const ver = input['version'];
-  if (ver !== undefined && ver !== STAGE_BLUEPRINT_VERSION) return null;
+  if (ver !== undefined && !SUPPORTED_STAGE_BLUEPRINT_VERSIONS.includes(ver as number)) return null;
 
   const width = clamp(finiteNum(input['width'], 32), STAGE_LIMITS.width.min, STAGE_LIMITS.width.max);
   const height = clamp(
@@ -864,11 +916,17 @@ export function sanitizeStageBlueprint(input: unknown): StageBlueprint | null {
       ? nameRaw.trim().slice(0, 64)
       : 'Custom Stage';
 
-  const spawnZones: Bounds[] = [];
+  const spawnZones: SpawnZoneBounds[] = [];
   if (Array.isArray(input['spawnZones'])) {
     for (let i = 0; i < input['spawnZones'].length && spawnZones.length < STAGE_LIMITS.maxSpawnZones; i++) {
-      const z = sanitizeBounds(input['spawnZones'][i], width, height);
-      if (z) spawnZones.push(z);
+      const zRaw = input['spawnZones'][i];
+      const z = sanitizeBounds(zRaw, width, height);
+      if (z) {
+        spawnZones.push({
+          ...z,
+          ...(isRecord(zRaw) ? sanitizeScheduleFields(zRaw) : {}),
+        });
+      }
     }
   }
   if (spawnZones.length === 0) {
@@ -1119,10 +1177,13 @@ export function deserializeStageBlueprint(json: string): StageBlueprintParseResu
   if (!isRecord(raw)) {
     return { ok: false, error: 'Stage blueprint root must be a JSON object.' };
   }
-  if (raw['version'] !== STAGE_BLUEPRINT_VERSION) {
+  if (
+    raw['version'] !== STAGE_BLUEPRINT_VERSION &&
+    !SUPPORTED_STAGE_BLUEPRINT_VERSIONS.includes(raw['version'] as number)
+  ) {
     return {
       ok: false,
-      error: `Unsupported stage blueprint version: ${String(raw['version'])}. Expected ${STAGE_BLUEPRINT_VERSION}.`,
+      error: `Unsupported stage blueprint version: ${String(raw['version'])}. Expected ${SUPPORTED_STAGE_BLUEPRINT_VERSIONS.join(' or ')}.`,
     };
   }
   const blueprint = sanitizeStageBlueprint(raw);

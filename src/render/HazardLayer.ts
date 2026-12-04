@@ -36,6 +36,8 @@ import type {
   WindZoneObstacle,
 } from '../engine/types';
 import { THEME } from './theme';
+import { scheduleAppearAlpha, schedulePhase } from '../engine/ObjectSchedule';
+import type { ScheduledFields, SchedulePhase } from '../engine/ObjectSchedule';
 
 const PPM = PIXELS_PER_METER;
 const PARTICLE_POOL_SIZE = 160;
@@ -2329,6 +2331,30 @@ export class HazardLayer {
     }
   }
 
+  /** Edit-mode override: scheduled objects always render fully visible & selectable on canvas. */
+  private editorScheduleOverride = false;
+
+  setEditorScheduleOverride(on: boolean): void {
+    this.editorScheduleOverride = on;
+  }
+
+  private schedPhaseOf(o: ScheduledFields | undefined | null, visualSimTime: number): SchedulePhase {
+    return this.editorScheduleOverride ? 'active' : schedulePhase(o, visualSimTime);
+  }
+
+  /** Ghost telegraph pulse / pop-in fade factor for a scheduled slot (1 when fully active). */
+  private scheduleGhostAlpha(
+    sched: SchedulePhase,
+    o: ScheduledFields | undefined,
+    visualSimTime: number,
+  ): number {
+    if (sched === 'telegraph') {
+      return 0.18 + 0.2 * (0.5 + 0.5 * Math.sin(visualSimTime * 5.5));
+    }
+    if (sched === 'appearing') return scheduleAppearAlpha(o, visualSimTime);
+    return 1;
+  }
+
   sync(view: SimulationView, alpha = 1, dtRenderSec = FIXED_DT): void {
     const h = view.hazards;
     const b = view.arena.bounds;
@@ -2937,9 +2963,11 @@ export class HazardLayer {
     for (let i = 0; i < this.windSlots.length; i++) {
       const slot = this.windSlots[i] as WindZoneVisualSlot;
       const z = i < count ? windZones[i] : undefined;
+      const sched = z ? this.schedPhaseOf(z, visualSimTime) : 'inactive';
 
-      // Guardrail #1: hide completely only when absent or not yet deployed (`deployed === false`)
-      if (!z || !z.deployed) {
+      // Guardrail #1: hide completely when absent / scheduled-inactive / not yet deployed,
+      // EXCEPT during the schedule telegraph window (subtle pulsing ghost before appearing)
+      if (!z || sched === 'inactive' || sched === 'gone' || (!z.deployed && sched !== 'telegraph')) {
         slot.sciFiRoot.visible = false;
         slot.bpRoot.visible = false;
         continue;
@@ -3058,6 +3086,11 @@ export class HazardLayer {
           }
         }
       }
+
+      // Schedule telegraph / pop-in modulation (whole slot ghosted; 1 when fully active)
+      const schedAlpha = this.scheduleGhostAlpha(sched, z, visualSimTime);
+      slot.sciFiRoot.alpha = slot.sciFiRoot.visible ? schedAlpha : 0;
+      slot.bpRoot.alpha = slot.bpRoot.visible ? schedAlpha : 0;
     }
 
     this.windZoneContainer.visible = anyVisible;
@@ -3082,8 +3115,36 @@ export class HazardLayer {
       const slot = this.sawSlots[i] as SawbladeVisualSlot;
       const saw = i < count ? sawblades[i] : undefined;
 
-      // Guardrail #5: immediately hide inactive or shrunk pool slots
+      // Guardrail #5: immediately hide inactive or shrunk pool slots — EXCEPT the schedule
+      // telegraph window, which renders a subtle pulsing blade ghost at the mount point
       if (!saw || saw.state === 'inactive') {
+        const sched = saw ? this.schedPhaseOf(saw, visualSimTime) : 'inactive';
+        if (saw && sched === 'telegraph') {
+          const ghost = this.scheduleGhostAlpha(sched, saw, visualSimTime);
+          const radiusPx = Math.max(8, saw.radius * PPM);
+          const ghostScale = radiusPx / SAW_REF_RADIUS;
+          slot.sciFiRailRoot.visible = false;
+          slot.bpRailRoot.visible = false;
+          slot.bpBladeRoot.visible = false;
+          slot.bpDeployRing.visible = false;
+          slot.deployRing.visible = false;
+          slot.sciFiBladeRoot.visible = is25d;
+          slot.bpBladeRoot.visible = !is25d;
+          if (is25d) {
+            slot.sciFiBladeRoot.position.set(saw.originX * PPM, saw.originY * PPM);
+            slot.shadowDisc.scale.set(ghostScale);
+            slot.bladeDisc.scale.set(ghostScale);
+            slot.bladeDisc.rotation = 0;
+            slot.bladeDisc.alpha = ghost;
+          } else {
+            slot.bpBladeRoot.position.set(saw.originX * PPM, saw.originY * PPM);
+            slot.bpBladeDisc.scale.set(ghostScale);
+            slot.bpBladeDisc.rotation = 0;
+            slot.bpBladeDisc.alpha = ghost;
+          }
+          anyVisible = true;
+          continue;
+        }
         slot.sciFiRailRoot.visible = false;
         slot.sciFiBladeRoot.visible = false;
         slot.bpRailRoot.visible = false;
@@ -3238,6 +3299,11 @@ export class HazardLayer {
           slot.root.visible = false;
           continue;
         }
+        const sbSched = this.schedPhaseOf(sb, visualSimTime);
+        if (sbSched === 'inactive' || sbSched === 'gone') {
+          slot.root.visible = false;
+          continue;
+        }
         ox = sb.originX * PPM;
         oy = sb.originY * PPM;
         ex = sb.endX * PPM;
@@ -3257,6 +3323,11 @@ export class HazardLayer {
       const lenPx = Math.max(4, Math.hypot(ex - ox, ey - oy));
 
       slot.root.visible = true;
+      slot.root.alpha = this.scheduleGhostAlpha(
+        this.schedPhaseOf(isRuleBeam ? undefined : stageBeams[i - ruleBeams.length], visualSimTime),
+        isRuleBeam ? undefined : stageBeams[i - ruleBeams.length],
+        visualSimTime,
+      );
 
       if (is25d) {
         slot.sciFiRoot.visible = true;
@@ -3406,8 +3477,14 @@ export class HazardLayer {
         slot.root.visible = false;
         continue;
       }
+      const bhSched = this.schedPhaseOf(bh, visualSimTime);
+      if (bhSched === 'inactive' || bhSched === 'gone') {
+        slot.root.visible = false;
+        continue;
+      }
 
       slot.root.visible = true;
+      slot.root.alpha = this.scheduleGhostAlpha(bhSched, bh, visualSimTime);
       slot.root.position.set(bh.centerX * PPM, bh.centerY * PPM);
       const intensity = bh.active ? Math.max(0.3, bh.intensity) : 0.28;
       const pullPx = Math.max(24, bh.pullRadius * PPM);
@@ -3484,6 +3561,12 @@ export class HazardLayer {
         slot.bpRoot.visible = false;
         continue;
       }
+      const zSched = this.schedPhaseOf(z, visualSimTime);
+      if (zSched === 'inactive' || zSched === 'gone') {
+        slot.sciFiRoot.visible = false;
+        slot.bpRoot.visible = false;
+        continue;
+      }
 
       const cxPx = ((z.curMinX + z.curMaxX) * 0.5) * PPM;
       const cyPx = ((z.curMinY + z.curMaxY) * 0.5) * PPM;
@@ -3492,7 +3575,8 @@ export class HazardLayer {
       const halfW = wPx * 0.5;
       const halfH = hPx * 0.5;
       const pulse = 0.5 + 0.5 * Math.sin(visualSimTime * 5.2 + i);
-      const baseAlpha = z.active ? 1.0 : 0.34;
+      const baseAlpha =
+        (z.active ? 1.0 : 0.34) * this.scheduleGhostAlpha(zSched, z, visualSimTime);
       const isRisingUp = z.mode === 'rising' && z.direction === 'up';
       const isRisingRight = z.mode === 'rising' && z.direction === 'right';
 
@@ -3609,8 +3693,14 @@ export class HazardLayer {
         slot.root.visible = false;
         continue;
       }
+      const gSched = this.schedPhaseOf(g, visualSimTime);
+      if (gSched === 'inactive' || gSched === 'gone') {
+        slot.root.visible = false;
+        continue;
+      }
 
       slot.root.visible = true;
+      slot.root.alpha = this.scheduleGhostAlpha(gSched, g, visualSimTime);
       slot.root.position.set(g.x * PPM, g.y * PPM);
       slot.root.rotation = g.angle;
 
@@ -3830,6 +3920,8 @@ export class HazardLayer {
     for (let i = 0; i < this.closingWallSlots.length; i++) {
       const slot = this.closingWallSlots[i] as ClosingWallVisualSlot;
       const w = i < count ? walls[i] : undefined;
+      // Schedule-inactive parks state='inactive'; the closing wall's own 'warning' state
+      // (pre-onset window) already provides its deployment telegraph, so plain hiding suffices
       if (!w || w.state === 'inactive') {
         slot.sciFiRoot.visible = false;
         slot.bpRoot.visible = false;

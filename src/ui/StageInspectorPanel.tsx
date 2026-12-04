@@ -1,9 +1,10 @@
-import { Copy, Layers, Sliders, Trash2 } from 'lucide-react';
+import { Clock3, Copy, Layers, Sliders, Trash2 } from 'lucide-react';
 import {
   STAGE_OBJECT_LABELS,
   deleteStageObject,
   duplicateStageObject,
   getStageObjectGeometry,
+  getStageObjectSchedule,
   listStageObjects,
   updateStageObject,
   type StageObjectPatch,
@@ -849,6 +850,71 @@ export function StageInspectorPanel() {
 
             {/* Kind-Specific Parameters */}
             {renderContextualParams()}
+
+            {/* Schedule / Timing (all kinds) */}
+            {(() => {
+              const sched = getStageObjectSchedule(draft, selectedRef);
+              const appear = sched?.appearAtSec ?? 0;
+              const disappear = sched?.disappearAtSec ?? null;
+              const telegraph = sched?.telegraphSec ?? 1;
+              const emptyWindow =
+                disappear !== null && disappear <= appear && appear > 0;
+              return (
+                <div
+                  className="space-y-2 border-t border-border-subtle pt-2"
+                  data-testid="schedule-section"
+                >
+                  <div className="flex items-center gap-1.5">
+                    <Clock3 className="h-3 w-3 text-amber-300" />
+                    <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                      Schedule / Timing
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <CompactNumInput
+                      label="Appear (s)"
+                      value={appear}
+                      min={0}
+                      max={180}
+                      step={0.5}
+                      onCommit={(v) => {
+                        applyPatchDiscrete({ appearAtSec: v > 0 ? v : 0 });
+                      }}
+                    />
+                    <CompactNumInput
+                      label="End (s)"
+                      value={disappear ?? 0}
+                      min={0}
+                      max={180}
+                      step={0.5}
+                      onCommit={(v) => {
+                        applyPatchDiscrete({ disappearAtSec: v > 0 ? v : null });
+                      }}
+                    />
+                    <CompactNumInput
+                      label="Telegraph"
+                      value={telegraph}
+                      min={0}
+                      max={5}
+                      step={0.1}
+                      onCommit={(v) => {
+                        applyPatchDiscrete({
+                          telegraphSec: Math.max(0, Math.min(5, v)),
+                        });
+                      }}
+                    />
+                  </div>
+                  <p className="font-mono text-[9px] text-text-muted">
+                    Appear 0 = from start · End 0 = never · Telegraph = ghost warning
+                  </p>
+                  {emptyWindow ? (
+                    <p className="font-mono text-[9px] text-rose-300">
+                      End ≤ Appear: object stays hidden (empty active window).
+                    </p>
+                  ) : null}
+                </div>
+              );
+            })()}
 
             {/* Duplicate / Delete Actions */}
             <div className="grid grid-cols-2 gap-2 border-t border-border-subtle pt-2">

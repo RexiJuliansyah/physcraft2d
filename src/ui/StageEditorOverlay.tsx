@@ -220,6 +220,59 @@ export function StageEditorOverlay() {
     y: wy * tf.scale + tf.offsetY,
   });
 
+  // Scheduled-object timing badges: `⏱ 15s` or `15s–45s` chips for every object with a schedule
+  type ScheduleBadge = { readonly key: string; readonly xM: number; readonly yM: number; readonly label: string };
+  const fmtSchedule = (s: { appearAtSec?: number; disappearAtSec?: number | null }): string | null => {
+    const a = s.appearAtSec ?? 0;
+    const d = s.disappearAtSec ?? null;
+    if (a <= 0 && d === null) return null;
+    return d !== null ? `${a}s–${d}s` : `${a}s`;
+  };
+  const scheduleBadges: ScheduleBadge[] = [];
+  const pushBadge = (
+    key: string,
+    xM: number,
+    yM: number,
+    s: { appearAtSec?: number; disappearAtSec?: number | null },
+  ): void => {
+    const label = fmtSchedule(s);
+    if (label !== null) scheduleBadges.push({ key, xM, yM, label });
+  };
+  const polyCenterM = (pts: readonly { x: number; y: number }[]): { x: number; y: number } => {
+    let sx = 0;
+    let sy = 0;
+    for (const p of pts) {
+      sx += p.x;
+      sy += p.y;
+    }
+    const n = Math.max(1, pts.length);
+    return { x: sx / n, y: sy / n };
+  };
+  for (const st of draft.staticObstacles) {
+    const c = polyCenterM(st.points);
+    pushBadge(`st-${st.id}`, c.x, c.y, st);
+  }
+  for (const sp of draft.spinners) pushBadge(`sp-${sp.id}`, sp.centerX, sp.centerY, sp);
+  for (const ps of draft.pistons) pushBadge(`pi-${ps.id}`, ps.originX, ps.originY, ps);
+  for (const cb of draft.conveyorBelts) pushBadge(`cb-${cb.id}`, cb.x, cb.y, cb);
+  for (const bp of draft.boostPads) pushBadge(`bp-${bp.id}`, bp.x, bp.y, bp);
+  for (const sb of draft.sawblades) pushBadge(`sw-${sb.id}`, sb.originX, sb.originY, sb);
+  for (const wz of draft.windZones) pushBadge(`wz-${wz.id}`, wz.x, wz.y, wz);
+  for (const cw of draft.closingWalls) pushBadge(`cw-${cw.id}`, cw.originX, cw.originY, cw);
+  for (const lz of draft.lavaZones ?? []) pushBadge(`lz-${lz.id}`, lz.x, lz.y, lz);
+  for (const bh of draft.blackHoles ?? []) pushBadge(`bh-${bh.id}`, bh.centerX, bh.centerY, bh);
+  for (const lb of draft.laserBeams ?? []) pushBadge(`lb-${lb.id}`, lb.originX, lb.originY, lb);
+  for (const sdg of draft.suddenDeathGates ?? []) pushBadge(`sdg-${sdg.id}`, sdg.x, sdg.y, sdg);
+  draft.spawnZones.forEach((z, idx) => {
+    pushBadge(
+      `sz-${idx}`,
+      (z.minX + z.maxX) * 0.5,
+      (z.minY + z.maxY) * 0.5,
+      z as { appearAtSec?: number; disappearAtSec?: number | null },
+    );
+  });
+  for (const fg of draft.finishGates) pushBadge(`fg-${fg.id}`, fg.x, fg.y, fg);
+
   const startHandleDrag = (
     e: ReactPointerEvent<SVGGElement | SVGCircleElement | SVGRectElement>,
     mode: ActiveDragMode,
@@ -608,6 +661,39 @@ export function StageEditorOverlay() {
                 fontFamily="JetBrains Mono, monospace"
               >
                 SPAWN {idx + 1}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* 2.5 Schedule / Timing badges for every scheduled object (edit-mode only) */}
+        {scheduleBadges.map((b) => {
+          const p = worldToCss(b.xM, b.yM);
+          const chipW = Math.max(34, b.label.length * 7.2 + 16);
+          return (
+            <g key={b.key} className="pointer-events-none" data-testid={`schedule-badge-${b.key}`}>
+              <rect
+                x={p.x - chipW * 0.5}
+                y={p.y - 22}
+                width={chipW}
+                height={15}
+                rx={3}
+                fill="#1a1206"
+                fillOpacity={0.9}
+                stroke="#f59e0b"
+                strokeOpacity={0.65}
+                strokeWidth={1}
+              />
+              <circle cx={p.x - chipW * 0.5 + 6.5} cy={p.y - 14.5} r={2.2} fill="#fbbf24" />
+              <text
+                x={p.x - chipW * 0.5 + 11}
+                y={p.y - 11.5}
+                fill="#fcd34d"
+                fontSize="9"
+                fontWeight="700"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                {b.label}
               </text>
             </g>
           );

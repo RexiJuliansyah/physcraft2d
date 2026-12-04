@@ -8,6 +8,8 @@ import {
   type Texture,
 } from 'pixi.js';
 import { PIXELS_PER_METER, getPistonLocalDims } from '../engine/constants';
+import { hasSchedule, scheduleAppearAlpha, schedulePhase } from '../engine/ObjectSchedule';
+import type { ScheduledFields } from '../engine/ObjectSchedule';
 import type {
   Arena,
   BoostPadObstacle,
@@ -47,6 +49,7 @@ interface BoostPadVisual {
   readonly widthPx: number;
   readonly chevrons: readonly Graphics[];
   readonly flashG: Graphics;
+  readonly sched: ScheduledFields | undefined;
   flashAlpha: number;
 }
 
@@ -54,6 +57,7 @@ interface ConveyorBeltVisual {
   readonly root: Container;
   readonly stripG: Graphics;
   readonly speedMps: number;
+  readonly sched: ScheduledFields | undefined;
 }
 
 interface PistonVisual {
@@ -132,6 +136,8 @@ function findTopEdge(points: readonly Vec2[]): [Vec2, Vec2] | null {
  * - `blueprintFlat`: crisp neon wireframes on dark fills.
  *
  * All static geometry is built once per arena load/theme switch (zero per-frame rebuilds).
+ * Unscheduled statics stay baked in the shared `staticG` layer (dense-arena draw-call safe);
+ * scheduled statics get individual pooled per-shape nodes so they can hide / telegraph / pop-in.
  */
 export class ObstacleLayer {
   readonly container = new Container();
@@ -139,6 +145,7 @@ export class ObstacleLayer {
   private readonly shadowG = new Graphics();
   private readonly staticG = new Graphics();
   private readonly additiveG = new Graphics();
+  private readonly scheduledStaticContainer = new Container();
   private readonly pegHaloContainer = new Container();
   private readonly conveyorBeltContainer = new Container();
   private readonly boostPadContainer = new Container();
@@ -150,6 +157,8 @@ export class ObstacleLayer {
   private pistonNodes: PistonVisual[] = [];
   private boostPadNodes: BoostPadVisual[] = [];
   private conveyorBeltNodes: ConveyorBeltVisual[] = [];
+  private scheduledStaticNodes: { readonly shape: ScheduledFields; readonly root: Container }[] = [];
+  private finishGateRoots: { readonly gate: ScheduledFields; readonly root: Container }[] = [];
   private readonly pistonByCollider = new Map<number, PistonVisual>();
   private readonly pistonById = new Map<number, PistonVisual>();
   private readonly boostPadById = new Map<number, BoostPadVisual>();
@@ -158,12 +167,19 @@ export class ObstacleLayer {
   private haloTex: Texture | null = null;
   private theme: VisualThemeId = 'industrial25d';
   private lastArena: Arena | null = null;
+  /** Edit-mode override: scheduled objects always render fully visible & selectable on canvas. */
+  private editorScheduleOverride = false;
+
+  setEditorScheduleOverride(on: boolean): void {
+    this.editorScheduleOverride = on;
+  }
 
   constructor() {
     this.additiveG.blendMode = 'add';
     this.container.addChild(
       this.shadowG,
       this.staticG,
+      this.scheduledStaticContainer,
       this.additiveG,
       this.pegHaloContainer,
       this.conveyorBeltContainer,
@@ -195,6 +211,36 @@ export class ObstacleLayer {
     this.theme = theme;
     if (this.lastArena) {
       this.build(this.lastArena);
+    }
+  }
+
+  /**
+   * Deterministic per-object schedule visual: hides inactive/gone objects, pulses a subtle
+   * ghost during the telegraph window, and ramps a smooth pop-in fade right after appearing.
+   */
+  private applyScheduleVisual(
+    target: Container,
+    o: ScheduledFields | undefined | null,
+    visualSimTime: number,
+  ): void {
+    if (this.editorScheduleOverride) {
+      target.visible = true;
+      target.alpha = 1;
+      return;
+    }
+    const phase = schedulePhase(o, visualSimTime);
+    if (phase === 'inactive' || phase === 'gone') {
+      target.visible = false;
+      target.alpha = 0;
+      return;
+    }
+    target.visible = true;
+    if (phase === 'telegraph') {
+      target.alpha = 0.16 + 0.16 * (0.5 + 0.5 * Math.sin(visualSimTime * 5.5));
+    } else if (phase === 'appearing') {
+      target.alpha = scheduleAppearAlpha(o, visualSimTime);
+    } else {
+      target.alpha = 1;
     }
   }
 
@@ -313,6 +359,8 @@ export class ObstacleLayer {
       if (sp && k) {
         sp.rotor.rotation = k.angle;
         sp.shadow.rotation = k.angle;
+        this.applyScheduleVisual(sp.rotor, k, visualSimTime);
+        this.applyScheduleVisual(sp.shadow, k, visualSimTime);
       }
     }
 
@@ -335,6 +383,42 @@ export class ObstacleLayer {
       vis.rod.scale.x = rodScaleX;
       vis.rodShadow.scale.x = rodScaleX;
 
+      // Deterministic schedule visual: hidden while inactive, ghost pulse, pop-in fade
+      const schedPhase = this.editorScheduleOverride
+        ? ('active' as const)
+        : schedulePhase(ps, visualSimTime);
+      if (schedPhase === 'inactive' || schedPhase === 'gone') {
+        vis.housingShadow.visible = false;
+        vis.housing.visible = false;
+        vis.rodShadow.visible = false;
+        vis.rod.visible = false;
+        vis.ramShadow.visible = false;
+        vis.ramHead.visible = false;
+        if (vis.anvilG) vis.anvilG.visible = false;
+        if (vis.slamWarnG) vis.slamWarnG.alpha = 0;
+      } else {
+        vis.housingShadow.visible = true;
+        vis.housing.visible = true;
+        vis.rodShadow.visible = true;
+        vis.rod.visible = true;
+        vis.ramShadow.visible = true;
+        vis.ramHead.visible = true;
+        if (vis.anvilG) vis.anvilG.visible = true;
+        let schedAlpha = 1;
+        if (schedPhase === 'telegraph') {
+          schedAlpha = 0.16 + 0.16 * (0.5 + 0.5 * Math.sin(visualSimTime * 5.5));
+        } else if (schedPhase === 'appearing') {
+          schedAlpha = scheduleAppearAlpha(ps, visualSimTime);
+        }
+        vis.housingShadow.alpha = schedAlpha;
+        vis.housing.alpha = schedAlpha;
+        vis.rodShadow.alpha = schedAlpha;
+        vis.rod.alpha = schedAlpha;
+        vis.ramShadow.alpha = schedAlpha;
+        vis.ramHead.alpha = schedAlpha;
+        if (vis.anvilG) vis.anvilG.alpha = schedAlpha;
+      }
+
       // Deterministic slam telegraph & active crush glow strip (driven purely by phase01 — works while scrubbing!)
       if (vis.slamWarnG) {
         if (ps.phase01 >= 0.48 && ps.phase01 < 0.62) {
@@ -352,6 +436,8 @@ export class ObstacleLayer {
     // Deterministic Boost Pad scrolling chevrons driven purely from visualSimTime (zero allocations)
     for (let i = 0; i < this.boostPadNodes.length; i++) {
       const bp = this.boostPadNodes[i] as BoostPadVisual;
+      this.applyScheduleVisual(bp.root, bp.sched, visualSimTime);
+      if (!bp.root.visible) continue;
       const travelSpan = Math.max(24, bp.widthPx - 28);
       const halfSpan = travelSpan * 0.5;
       const chevs = bp.chevrons;
@@ -368,11 +454,21 @@ export class ObstacleLayer {
     // Deterministic placeable Conveyor Belt chevron scrolling driven by visualSimTime (zero allocations)
     for (let i = 0; i < this.conveyorBeltNodes.length; i++) {
       const cb = this.conveyorBeltNodes[i] as ConveyorBeltVisual;
+      this.applyScheduleVisual(cb.root, cb.sched, visualSimTime);
+      if (!cb.root.visible) continue;
       if (Math.abs(cb.speedMps) > 1e-4) {
         const raw = (visualSimTime * cb.speedMps * PPM) % BELT_CHEVRON_PITCH;
         const offset = raw < 0 ? raw + BELT_CHEVRON_PITCH : raw;
         cb.stripG.x = offset - BELT_CHEVRON_PITCH;
       }
+    }
+
+    // Scheduled per-shape static nodes + scheduled finish gates (ghost telegraph / pop-in / hide)
+    for (const node of this.scheduledStaticNodes) {
+      this.applyScheduleVisual(node.root, node.shape, visualSimTime);
+    }
+    for (const fgNode of this.finishGateRoots) {
+      this.applyScheduleVisual(fgNode.root, fgNode.gate, visualSimTime);
     }
 
     // Subtle deterministic pulse on FINISH GATE laser thresholds (zero allocations)
@@ -449,6 +545,11 @@ export class ObstacleLayer {
       cb.root.destroy({ children: true });
     }
     this.conveyorBeltNodes = [];
+    for (const node of this.scheduledStaticNodes) {
+      node.root.destroy({ children: true });
+    }
+    this.scheduledStaticNodes = [];
+    this.finishGateRoots = [];
     for (const bp of this.boostPadNodes) {
       bp.root.destroy({ children: true });
     }
@@ -467,6 +568,10 @@ export class ObstacleLayer {
     for (const shape of arena.statics) {
       // On conveyor arenas, let BackdropLayer's animated conveyor belt occupy the floor surface
       if (arena.conveyorSpeed > 0 && shape.kind === 'basin') continue;
+      if (hasSchedule(shape)) {
+        this.buildScheduledStaticFlat(shape);
+        continue;
+      }
       const color = OBSTACLE_COLORS[shape.kind];
       const pts = shape.points.flatMap((p) => [p.x * PPM, p.y * PPM]);
       g.poly(pts, true).stroke({ width: 10, color, alpha: 0.12 });
@@ -512,6 +617,40 @@ export class ObstacleLayer {
     }
   }
 
+  /** Builds an individual pooled node for a scheduled static (2D Blueprint theme). */
+  private buildScheduledStaticFlat(shape: StaticObstacleShape): void {
+    const root = new Container();
+    const g = new Graphics();
+    const color = OBSTACLE_COLORS[shape.kind];
+    const pts = shape.points.flatMap((p) => [p.x * PPM, p.y * PPM]);
+    g.poly(pts, true).stroke({ width: 10, color, alpha: 0.12 });
+    g.poly(pts, true).fill({ color: THEME.bgCard, alpha: 0.92 }).stroke({ width: 3, color, alpha: 0.95 });
+    root.addChild(g);
+    this.scheduledStaticContainer.addChild(root);
+    this.scheduledStaticNodes.push({ shape, root });
+  }
+
+  /** Builds an individual pooled node for a scheduled static (2.5D Sci-Fi theme). */
+  private buildScheduledStatic25D(arena: Arena, shape: StaticObstacleShape): void {
+    const root = new Container();
+    const sh = new Graphics();
+    const g = new Graphics();
+    const add = new Graphics();
+    add.blendMode = 'add';
+    root.addChild(sh, g, add);
+    if (shape.kind === 'peg') {
+      this.drawPeg25D(shape, sh, g, root);
+    } else if (shape.kind === 'splitter') {
+      this.drawSplitter25D(shape, sh, g, add);
+    } else if (this.isOverheadGantryBeam(arena, shape)) {
+      this.drawOverheadGantry25D(arena, shape, sh, g, add);
+    } else {
+      this.drawStructural25D(shape, sh, g, add);
+    }
+    this.scheduledStaticContainer.addChild(root);
+    this.scheduledStaticNodes.push({ shape, root });
+  }
+
   private buildIndustrial25D(arena: Arena): void {
     const sh = this.shadowG.clear();
     const g = this.staticG.clear();
@@ -520,6 +659,10 @@ export class ObstacleLayer {
     for (const shape of arena.statics) {
       // On conveyor arenas, let BackdropLayer's animated conveyor belt & floor anvils show cleanly
       if (arena.conveyorSpeed > 0 && shape.kind === 'basin') continue;
+      if (hasSchedule(shape)) {
+        this.buildScheduledStatic25D(arena, shape);
+        continue;
+      }
       if (shape.kind === 'peg') {
         this.drawPeg25D(shape, sh, g);
       } else if (shape.kind === 'splitter') {
@@ -1148,7 +1291,7 @@ export class ObstacleLayer {
 
     root.addChild(baseG, stripG, maskG, rollerG);
     this.conveyorBeltContainer.addChild(root);
-    this.conveyorBeltNodes.push({ root, stripG, speedMps: belt.speed });
+    this.conveyorBeltNodes.push({ root, stripG, speedMps: belt.speed, sched: belt });
   }
 
   /**
@@ -1244,7 +1387,7 @@ export class ObstacleLayer {
 
     root.addChild(shadowG, chassisG, stripG, maskG, trimG);
     this.conveyorBeltContainer.addChild(root);
-    this.conveyorBeltNodes.push({ root, stripG, speedMps: belt.speed });
+    this.conveyorBeltNodes.push({ root, stripG, speedMps: belt.speed, sched: belt });
   }
 
   /** Pre-builds 2D Blueprint schematic Boost Pad: oriented dashed sensor box & 3 scrolling chevron arrows. */
@@ -1314,6 +1457,7 @@ export class ObstacleLayer {
       widthPx: wPx,
       chevrons,
       flashG,
+      sched: pad,
       flashAlpha: 0,
     };
     this.boostPadNodes.push(vis);
@@ -1407,6 +1551,7 @@ export class ObstacleLayer {
       widthPx: wPx,
       chevrons,
       flashG,
+      sched: pad,
       flashAlpha: 0,
     };
     this.boostPadNodes.push(vis);
@@ -1555,6 +1700,7 @@ export class ObstacleLayer {
 
     root.addChild(g, beacon, badgeWrap);
     this.finishGateContainer.addChild(root);
+    this.finishGateRoots.push({ gate, root });
   }
 
   /** Detects the wide overhead hydraulic press gantry beam on horizontal press arenas. */
@@ -1824,7 +1970,7 @@ export class ObstacleLayer {
     add.poly(pts, true).stroke({ width: 10, color, alpha: 0.28 });
   }
 
-  private drawPeg25D(shape: StaticObstacleShape, sh: Graphics, g: Graphics): void {
+  private drawPeg25D(shape: StaticObstacleShape, sh: Graphics, g: Graphics, haloTarget?: Container): void {
     const { cx, cy, r } = polygonCenterAndRadius(shape.points);
     const px = cx * PPM;
     const py = cy * PPM;
@@ -1861,7 +2007,7 @@ export class ObstacleLayer {
       const baseScale = (rPx * 1.65) / 44;
       halo.scale.set(baseScale);
       halo.alpha = 0.28;
-      this.pegHaloContainer.addChild(halo);
+      (haloTarget ?? this.pegHaloContainer).addChild(halo);
       this.pegNodes.push({
         xM: cx,
         yM: cy,

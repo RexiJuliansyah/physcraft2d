@@ -41,6 +41,7 @@ function makeMockEntity(
     wingOffsetTicks: 0,
     phaseOffset: 0,
     alive: true,
+    spawnAtSec: 0,
     infected: false,
     isPanicking: false,
     radius: 0.3,

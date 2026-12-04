@@ -70,7 +70,9 @@ export const GLOBAL_RULE_IDS: readonly RuleId[] = ['infection', 'size-growth', '
 export const GLOBAL_RULE_SET: ReadonlySet<RuleId> = new Set<RuleId>(GLOBAL_RULE_IDS);
 
 /** Hard limits for custom JSON `StageBlueprint` dimensions, speeds, and obstacle arrays. */
-export const STAGE_BLUEPRINT_VERSION = 1 as const;
+export const STAGE_BLUEPRINT_VERSION = 2 as const;
+/** Blueprint versions accepted by the deserializer (`1` = pre-schedule stages, fields default to always-active). */
+export const SUPPORTED_STAGE_BLUEPRINT_VERSIONS: readonly number[] = [1, 2];
 export const CONVEYOR_SPEED_MIN = -15;
 export const CONVEYOR_SPEED_MAX = 15;
 export const STAGE_LIMITS = {
@@ -85,6 +87,17 @@ export const STAGE_LIMITS = {
   maxSpawnZones: 8,
   maxFinishGates: 4,
 } as const;
+
+/** Per-object timed appearance/disappearance limits in seconds (`ScheduledFields`, 0–180 s window). */
+export const OBJECT_SCHEDULE_LIMITS = {
+  appearAtSec: { min: 0, max: 180 },
+  disappearAtSec: { min: 0, max: 180 },
+  telegraphSec: { min: 0, max: 5 },
+} as const;
+/** Default ghost-pulse warning duration before a scheduled object appears. */
+export const DEFAULT_TELEGRAPH_SEC = 1.0;
+/** Smooth pop-in fade duration (s) right after a scheduled object appears. */
+export const APPEAR_FADE_SEC = 0.35;
 
 export interface PistonLocalDims {
   /** Extent along the piston travel axis `(axisX, axisY)` in world meters. */
