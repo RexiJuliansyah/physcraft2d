@@ -328,20 +328,31 @@ export function distributeStageObjects(
   return next;
 }
 
+export type MirrorAxis = 'x' | 'y';
+
+/** Center coordinate of the active mirror axis (arena midpoint). */
+export function mirrorAxisCoord(bp: StageBlueprint, axis: MirrorAxis): number {
+  return (axis === 'x' ? bp.width : bp.height) * 0.5;
+}
+
 /**
- * Writes an X-mirrored version of `src` (about vertical axis `x = axisX`) onto `target`'s slot.
+ * Writes a mirrored version of `src` onto `target`'s slot about the chosen arena center axis.
  * Mirror rules: polygon points reflected + winding reversed; spinner/sawblade spin inverted;
- * piston/sawblade/closing-wall `axisX` negated; conveyor/boost/wind `dirX` negated (+ canonicalized);
- * laser `angle → π − angle`; gates `angle → −angle`; spawn zone `[minX,maxX]` reflected.
- * Schedule fields are carried over untouched (the target already copied them).
+ * directional vectors reflected (+ canonicalized); laser/gate angles reflected; spawn zones
+ * reflected on their bounds. Schedule fields are carried over untouched.
  */
 function writeMirroredObject(
   bp: StageBlueprint,
   src: StageSelectionRef,
   target: StageSelectionRef,
-  axisX: number,
+  axis: MirrorAxis,
+  axisCoord: number,
 ): StageBlueprint {
-  const mx = (x: number): number => r2(2 * axisX - x);
+  const isX = axis === 'x';
+  const mirroredCoord = (v: number): number => r2(2 * axisCoord - v);
+  const mx = (v: number): number => (isX ? mirroredCoord(v) : v);
+  const my = (v: number): number => (isX ? v : mirroredCoord(v));
+  const framedAngle = (a: number): number => wrapAngle(isX ? Math.PI - a : -a);
   const next = cloneStageBlueprint(bp);
   const replaceIn = <T extends { id: number }>(list: readonly T[], make: (s: T) => T): T[] => {
     const s = list.find((o) => o.id === src.id);
@@ -356,7 +367,7 @@ function writeMirroredObject(
         ...next,
         staticObstacles: replaceIn(next.staticObstacles, (s) => ({
           ...s,
-          points: s.points.map((p) => ({ x: mx(p.x), y: p.y })).reverse(),
+          points: s.points.map((p) => ({ x: mx(p.x), y: my(p.y) })).reverse(),
         })),
       };
     case 'spinner':
@@ -365,8 +376,9 @@ function writeMirroredObject(
         spinners: replaceIn(next.spinners, (s) => ({
           ...s,
           centerX: mx(s.centerX),
+          centerY: my(s.centerY),
           omega: cleanZero(-s.omega),
-          phase: wrapAngle(Math.PI - s.phase),
+          phase: wrapAngle(isX ? Math.PI - s.phase : -s.phase),
         })),
       };
     case 'piston':
@@ -375,17 +387,24 @@ function writeMirroredObject(
         pistons: replaceIn(next.pistons, (s) => ({
           ...s,
           originX: mx(s.originX),
-          axisX: cleanZero(-s.axisX),
+          originY: my(s.originY),
+          axisX: isX ? cleanZero(-s.axisX) : s.axisX,
+          axisY: isX ? s.axisY : cleanZero(-s.axisY),
         })),
       };
     case 'conveyorBelt':
       return {
         ...next,
         conveyorBelts: replaceIn(next.conveyorBelts, (s) => {
-          const canon = canonicalizeConveyorOrientation(-s.dirX, s.dirY, s.speed);
+          const canon = canonicalizeConveyorOrientation(
+            isX ? -s.dirX : s.dirX,
+            isX ? s.dirY : -s.dirY,
+            s.speed,
+          );
           return {
             ...s,
             x: mx(s.x),
+            y: my(s.y),
             dirX: canon.dirX,
             dirY: canon.dirY,
             angle: canon.angle,
@@ -396,12 +415,18 @@ function writeMirroredObject(
     case 'boostPad':
       return {
         ...next,
-        boostPads: replaceIn(next.boostPads, (s) => ({
-          ...s,
-          x: mx(s.x),
-          dirX: cleanZero(-s.dirX),
-          angle: cleanZero(Math.atan2(s.dirY, -s.dirX)),
-        })),
+        boostPads: replaceIn(next.boostPads, (s) => {
+          const dirX = isX ? cleanZero(-s.dirX) : s.dirX;
+          const dirY = isX ? s.dirY : cleanZero(-s.dirY);
+          return {
+            ...s,
+            x: mx(s.x),
+            y: my(s.y),
+            dirX,
+            dirY,
+            angle: cleanZero(Math.atan2(dirY, dirX)),
+          };
+        }),
       };
     case 'sawblade':
       return {
@@ -409,19 +434,27 @@ function writeMirroredObject(
         sawblades: replaceIn(next.sawblades, (s) => ({
           ...s,
           originX: mx(s.originX),
-          axisX: cleanZero(-s.axisX),
+          originY: my(s.originY),
+          axisX: isX ? cleanZero(-s.axisX) : s.axisX,
+          axisY: isX ? s.axisY : cleanZero(-s.axisY),
           spinRadPerSec: cleanZero(-s.spinRadPerSec),
         })),
       };
     case 'windZone':
       return {
         ...next,
-        windZones: replaceIn(next.windZones, (s) => ({
-          ...s,
-          x: mx(s.x),
-          dirX: cleanZero(-s.dirX),
-          angle: cleanZero(Math.atan2(s.dirY, -s.dirX)),
-        })),
+        windZones: replaceIn(next.windZones, (s) => {
+          const dirX = isX ? cleanZero(-s.dirX) : s.dirX;
+          const dirY = isX ? s.dirY : cleanZero(-s.dirY);
+          return {
+            ...s,
+            x: mx(s.x),
+            y: my(s.y),
+            dirX,
+            dirY,
+            angle: cleanZero(Math.atan2(dirY, dirX)),
+          };
+        }),
       };
     case 'closingWall':
       return {
@@ -429,15 +462,24 @@ function writeMirroredObject(
         closingWalls: replaceIn(next.closingWalls, (s) => ({
           ...s,
           originX: mx(s.originX),
-          axisX: cleanZero(-s.axisX),
+          originY: my(s.originY),
+          axisX: isX ? cleanZero(-s.axisX) : s.axisX,
+          axisY: isX ? s.axisY : cleanZero(-s.axisY),
         })),
       };
     case 'lavaZone':
-      return { ...next, lavaZones: replaceIn(next.lavaZones ?? [], (s) => ({ ...s, x: mx(s.x) })) };
+      return {
+        ...next,
+        lavaZones: replaceIn(next.lavaZones ?? [], (s) => ({ ...s, x: mx(s.x), y: my(s.y) })),
+      };
     case 'blackHole':
       return {
         ...next,
-        blackHoles: replaceIn(next.blackHoles ?? [], (s) => ({ ...s, centerX: mx(s.centerX) })),
+        blackHoles: replaceIn(next.blackHoles ?? [], (s) => ({
+          ...s,
+          centerX: mx(s.centerX),
+          centerY: my(s.centerY),
+        })),
       };
     case 'laserBeam':
       return {
@@ -445,7 +487,8 @@ function writeMirroredObject(
         laserBeams: replaceIn(next.laserBeams ?? [], (s) => ({
           ...s,
           originX: mx(s.originX),
-          angle: wrapAngle(Math.PI - s.angle),
+          originY: my(s.originY),
+          angle: framedAngle(s.angle),
         })),
       };
     case 'suddenDeathGate':
@@ -454,63 +497,229 @@ function writeMirroredObject(
         suddenDeathGates: replaceIn(next.suddenDeathGates ?? [], (s) => ({
           ...s,
           x: mx(s.x),
+          y: my(s.y),
           angle: cleanZero(-s.angle),
         })),
       };
     case 'finishGate':
       return {
         ...next,
-        finishGates: replaceIn(next.finishGates, (s) => ({ ...s, x: mx(s.x), angle: cleanZero(-s.angle) })),
+        finishGates: replaceIn(next.finishGates, (s) => ({
+          ...s,
+          x: mx(s.x),
+          y: my(s.y),
+          angle: cleanZero(-s.angle),
+        })),
       };
     case 'spawnZone': {
       const s = next.spawnZones[src.id - 1];
       const ti = target.id - 1;
       if (!s || !next.spawnZones[ti]) return next;
       const list = [...next.spawnZones];
-      list[ti] = { ...s, minX: mx(s.maxX), maxX: mx(s.minX) };
+      list[ti] = isX
+        ? { ...s, minX: mirroredCoord(s.maxX), maxX: mirroredCoord(s.minX) }
+        : { ...s, minY: mirroredCoord(s.maxY), maxY: mirroredCoord(s.minY) };
       return { ...next, spawnZones: list };
     }
   }
 }
 
-/** Geometry center X used to decide whether an object already lies on the mirror axis. */
-function centerX(bp: StageBlueprint, ref: StageSelectionRef): number | null {
-  return getStageObjectGeometry(bp, ref)?.x ?? null;
+/** Geometry center along the active mirror axis. */
+function centerOnAxis(
+  bp: StageBlueprint,
+  ref: StageSelectionRef,
+  axis: MirrorAxis,
+): number | null {
+  const g = getStageObjectGeometry(bp, ref);
+  return g ? (axis === 'x' ? g.x : g.y) : null;
+}
+
+/** Max center offset (m) when matching an existing object to a mirrored counterpart. */
+const MIRROR_COUNTERPART_POS_TOLERANCE_M = 0.35;
+/** Max local width/height difference (m) allowed between a pair. */
+const MIRROR_COUNTERPART_SIZE_TOLERANCE_M = 0.25;
+
+/**
+ * Finds the existing counterpart of `ref` mirrored across the chosen center axis.
+ * Matching is geometric: same editor kind, mirrored center, matching cross-axis coordinate,
+ * and similar extents.
+ */
+export function findMirrorCounterpart(
+  bp: StageBlueprint,
+  ref: StageSelectionRef,
+  axis: MirrorAxis = 'x',
+  axisCoord: number = mirrorAxisCoord(bp, axis),
+): StageSelectionRef | null {
+  const g = getStageObjectGeometry(bp, ref);
+  if (!g) return null;
+  const center = axis === 'x' ? g.x : g.y;
+  if (Math.abs(center - axisCoord) < MIRROR_AXIS_EPSILON_M) return null;
+  const expected = 2 * axisCoord - center;
+  const other = axis === 'x' ? g.y : g.x;
+  let best: StageSelectionRef | null = null;
+  let bestDist = MIRROR_COUNTERPART_POS_TOLERANCE_M;
+  for (const item of listStageObjects(bp)) {
+    if (item.kind !== ref.kind || item.id === ref.id) continue;
+    const candidate: StageSelectionRef = { kind: item.kind, id: item.id };
+    const cg = getStageObjectGeometry(bp, candidate);
+    if (!cg) continue;
+    const otherCandidate = axis === 'x' ? cg.y : cg.x;
+    if (Math.abs(otherCandidate - other) > MIRROR_COUNTERPART_POS_TOLERANCE_M) continue;
+    if (Math.abs(cg.width - g.width) > MIRROR_COUNTERPART_SIZE_TOLERANCE_M) continue;
+    if (Math.abs(cg.height - g.height) > MIRROR_COUNTERPART_SIZE_TOLERANCE_M) continue;
+    const candidateCenter = axis === 'x' ? cg.x : cg.y;
+    const dist = Math.abs(candidateCenter - expected);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 /**
- * Creates an X-mirrored counterpart of `ref` about `x = axisX` (defaults to the arena center).
+ * Re-applies the mirrored transform to `ref`'s existing counterpart after a geometry edit, so a
+ * mirrored pair stays symmetric while one of them is moved / rotated / resized.
+ * Matching uses the pre-edit blueprint; returns `after` unchanged when there is no pair.
+ */
+export function syncMirroredCounterpart(
+  before: StageBlueprint,
+  after: StageBlueprint,
+  ref: StageSelectionRef,
+  axis: MirrorAxis = 'x',
+  axisCoord: number = mirrorAxisCoord(after, axis),
+): StageBlueprint {
+  const counterpart = findMirrorCounterpart(before, ref, axis, axisCoord);
+  if (!counterpart) return after;
+  if (!getStageObjectGeometry(after, counterpart)) return after;
+  return writeMirroredObject(after, ref, counterpart, axis, axisCoord);
+}
+
+/**
+ * Mirror-aware bulk variant for group moves: every transformed ref updates its counterpart unless
+ * that counterpart is itself part of the transformed set (both halves selected moves rigidly).
+ */
+export function syncMirroredCounterparts(
+  before: StageBlueprint,
+  after: StageBlueprint,
+  refs: readonly StageSelectionRef[],
+  axis: MirrorAxis = 'x',
+  axisCoord: number = mirrorAxisCoord(after, axis),
+): StageBlueprint {
+  let next = after;
+  for (const ref of refs) {
+    const counterpart = findMirrorCounterpart(before, ref, axis, axisCoord);
+    if (!counterpart || containsRef(refs, counterpart)) continue;
+    if (!getStageObjectGeometry(next, counterpart)) continue;
+    next = writeMirroredObject(next, ref, counterpart, axis, axisCoord);
+  }
+  return next;
+}
+
+/**
+ * Creates a mirrored counterpart of `ref` about the chosen center axis.
  * Returns `mirror: null` when the object sits on the axis or the kind's pool limit is reached.
  */
-export function mirrorStageObjectX(
+export function mirrorStageObjectAxis(
   bp: StageBlueprint,
   ref: StageSelectionRef,
-  axisX: number = bp.width * 0.5,
+  axis: MirrorAxis = 'x',
+  axisCoord: number = mirrorAxisCoord(bp, axis),
 ): { readonly blueprint: StageBlueprint; readonly mirror: StageSelectionRef | null } {
-  const cx = centerX(bp, ref);
-  if (cx === null || Math.abs(cx - axisX) < MIRROR_AXIS_EPSILON_M) return { blueprint: bp, mirror: null };
+  const center = centerOnAxis(bp, ref, axis);
+  if (center === null || Math.abs(center - axisCoord) < MIRROR_AXIS_EPSILON_M) {
+    return { blueprint: bp, mirror: null };
+  }
   const dup = duplicateStageObject(bp, ref, 0);
   if (!dup.selected || sameRef(dup.selected, ref)) return { blueprint: bp, mirror: null };
-  return { blueprint: writeMirroredObject(dup.blueprint, ref, dup.selected, axisX), mirror: dup.selected };
+  return {
+    blueprint: writeMirroredObject(dup.blueprint, ref, dup.selected, axis, axisCoord),
+    mirror: dup.selected,
+  };
 }
 
 /** Mirrors every ref; returns originals + their new counterparts as the selection. */
-export function mirrorStageObjectsX(
+export function mirrorStageObjectsAxis(
   bp: StageBlueprint,
   refs: readonly StageSelectionRef[],
-  axisX: number = bp.width * 0.5,
+  axis: MirrorAxis = 'x',
+  axisCoord: number = mirrorAxisCoord(bp, axis),
 ): BatchMutationResult {
   let next = bp;
   const selection: StageSelectionRef[] = [...refs];
   for (const ref of refs) {
-    const res = mirrorStageObjectX(next, ref, axisX);
+    const res = mirrorStageObjectAxis(next, ref, axis, axisCoord);
     next = res.blueprint;
     if (res.mirror) selection.push(res.mirror);
   }
   return { blueprint: next, selection };
 }
 
-/** Palette placement that optionally also creates the X-mirrored counterpart. */
+/**
+ * Inspector action: mirrors every selected object across the active axis, skipping refs that
+ * already have a matching counterpart (so pressing Mirror twice never duplicates a pair).
+ */
+export function mirrorSelectedStageObjects(
+  bp: StageBlueprint,
+  refs: readonly StageSelectionRef[],
+  axis: MirrorAxis = 'x',
+  axisCoord: number = mirrorAxisCoord(bp, axis),
+): BatchMutationResult {
+  let next = bp;
+  const selection: StageSelectionRef[] = [...refs];
+  for (const ref of refs) {
+    if (findMirrorCounterpart(next, ref, axis, axisCoord)) continue;
+    const res = mirrorStageObjectAxis(next, ref, axis, axisCoord);
+    next = res.blueprint;
+    if (res.mirror) selection.push(res.mirror);
+  }
+  return { blueprint: next, selection };
+}
+
+/** Backwards-compatible X-axis wrappers (vertical centerline). */
+export function findMirrorCounterpartX(
+  bp: StageBlueprint,
+  ref: StageSelectionRef,
+  axisX: number = bp.width * 0.5,
+): StageSelectionRef | null {
+  return findMirrorCounterpart(bp, ref, 'x', axisX);
+}
+
+export function syncMirroredCounterpartX(
+  before: StageBlueprint,
+  after: StageBlueprint,
+  ref: StageSelectionRef,
+  axisX: number = after.width * 0.5,
+): StageBlueprint {
+  return syncMirroredCounterpart(before, after, ref, 'x', axisX);
+}
+
+export function syncMirroredCounterpartsX(
+  before: StageBlueprint,
+  after: StageBlueprint,
+  refs: readonly StageSelectionRef[],
+  axisX: number = after.width * 0.5,
+): StageBlueprint {
+  return syncMirroredCounterparts(before, after, refs, 'x', axisX);
+}
+
+export function mirrorStageObjectX(
+  bp: StageBlueprint,
+  ref: StageSelectionRef,
+  axisX: number = bp.width * 0.5,
+): { readonly blueprint: StageBlueprint; readonly mirror: StageSelectionRef | null } {
+  return mirrorStageObjectAxis(bp, ref, 'x', axisX);
+}
+
+export function mirrorStageObjectsX(
+  bp: StageBlueprint,
+  refs: readonly StageSelectionRef[],
+  axisX: number = bp.width * 0.5,
+): BatchMutationResult {
+  return mirrorStageObjectsAxis(bp, refs, 'x', axisX);
+}
+
+/** Palette placement that optionally also creates the mirrored counterpart on the active axis. */
 export function addStageObjectWithMirror(
   bp: StageBlueprint,
   kind: StageObjectKind,
@@ -518,12 +727,13 @@ export function addStageObjectWithMirror(
   y: number,
   snapStepM: EditorSnapStep,
   mirrorEnabled: boolean,
+  axis: MirrorAxis = 'x',
 ): { readonly blueprint: StageBlueprint; readonly selected: StageSelectionRef | null; readonly selection: StageSelectionRef[] } {
   const res = addStageObject(bp, kind, x, y, snapStepM);
   if (!mirrorEnabled || !res.selected) {
     return { blueprint: res.blueprint, selected: res.selected, selection: res.selected ? [res.selected] : [] };
   }
-  const m = mirrorStageObjectX(res.blueprint, res.selected);
+  const m = mirrorStageObjectAxis(res.blueprint, res.selected, axis);
   return {
     blueprint: m.blueprint,
     selected: res.selected,

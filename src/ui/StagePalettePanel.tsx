@@ -108,7 +108,8 @@ export function StagePalettePanel() {
 
   const draft = useStageEditorStore((s) => s.draftBlueprint);
   const selectedRef = useStageEditorStore((s) => s.selectedRef);
-  const mirrorXEnabled = useStageEditorStore((s) => s.mirrorXEnabled);
+  const mirrorEnabled = useStageEditorStore((s) => s.mirrorEnabled);
+  const mirrorAxis = useStageEditorStore((s) => s.mirrorAxis);
   const snapStepM = useStageEditorStore((s) => s.snapStepM);
   const editorPanX = useStageEditorStore((s) => s.editorPanX);
   const editorPanY = useStageEditorStore((s) => s.editorPanY);
@@ -189,7 +190,8 @@ export function StagePalettePanel() {
       centerX,
       centerY,
       snapStepM,
-      mirrorXEnabled,
+      mirrorEnabled,
+      mirrorAxis,
     );
     applyEdit(res.blueprint, res.selection.length > 0 ? res.selection : res.selected);
   };

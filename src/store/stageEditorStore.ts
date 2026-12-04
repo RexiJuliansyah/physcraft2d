@@ -11,6 +11,7 @@ import {
   serializeStageBlueprint,
   type StageBlueprint,
 } from '../obstacles/StageBlueprint';
+import type { MirrorAxis } from '../editor/stageEditorBatchOps';
 
 export type StudioMode = 'simulate' | 'editor';
 
@@ -92,8 +93,10 @@ export interface StageEditorState {
   selectedRef: StageSelectionRef | null;
   /** Full multi-selection (always contains selectedRef when non-null). */
   selectedRefs: StageSelectionRef[];
-  /** Mirror / Symmetry placement about the vertical arena center axis. */
-  mirrorXEnabled: boolean;
+  /** Live mirror / symmetry mode about the arena center axis. */
+  mirrorEnabled: boolean;
+  /** Active reflection axis: `x` = vertical centerline, `y` = horizontal centerline. */
+  mirrorAxis: MirrorAxis;
   /** Quick Test-Drop mode: canvas clicks spawn isolated sandbox marbles instead of selecting. */
   testDropActive: boolean;
   /** Edit-Mode schedule preview time in seconds (null = show every object fully active). */
@@ -123,7 +126,8 @@ export interface StageEditorState {
   setSelection: (refs: readonly StageSelectionRef[], primary?: StageSelectionRef | null) => void;
   /** Shift+Click toggle of a single ref within the multi-selection. */
   toggleSelectedRef: (ref: StageSelectionRef) => void;
-  setMirrorXEnabled: (on: boolean) => void;
+  setMirrorEnabled: (on: boolean) => void;
+  setMirrorAxis: (axis: MirrorAxis) => void;
   setTestDropActive: (on: boolean) => void;
   setPreviewTimeSec: (t: number | null) => void;
   setSnapStepM: (step: EditorSnapStep) => void;
@@ -154,7 +158,8 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
   draftBlueprint: initialDraft,
   selectedRef: null,
   selectedRefs: [],
-  mirrorXEnabled: false,
+  mirrorEnabled: false,
+  mirrorAxis: 'x',
   testDropActive: false,
   previewTimeSec: null,
   snapStepM: 1.0,
@@ -210,8 +215,12 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
     });
   },
 
-  setMirrorXEnabled: (mirrorXEnabled) => {
-    set({ mirrorXEnabled });
+  setMirrorEnabled: (mirrorEnabled) => {
+    set({ mirrorEnabled });
+  },
+
+  setMirrorAxis: (mirrorAxis) => {
+    set({ mirrorAxis });
   },
 
   setTestDropActive: (testDropActive) => {

@@ -10,7 +10,8 @@ import {
   FilePlus2,
   Grid,
   Magnet,
-  MoveHorizontal,
+  FlipHorizontal2,
+  FlipVertical2,
   PanelLeft,
   PanelRight,
   Play,
@@ -153,14 +154,16 @@ export function TopBar() {
   const draftBlueprint = useStageEditorStore((s) => s.draftBlueprint);
   const snapStepM = useStageEditorStore((s) => s.snapStepM);
   const gridEnabled = useStageEditorStore((s) => s.gridEnabled);
-  const mirrorXEnabled = useStageEditorStore((s) => s.mirrorXEnabled);
+  const mirrorEnabled = useStageEditorStore((s) => s.mirrorEnabled);
+  const mirrorAxis = useStageEditorStore((s) => s.mirrorAxis);
   const testDropActive = useStageEditorStore((s) => s.testDropActive);
   const previewTimeSec = useStageEditorStore((s) => s.previewTimeSec);
   const undoCount = useStageEditorStore((s) => s.undoStack.length);
   const redoCount = useStageEditorStore((s) => s.redoStack.length);
   const cycleSnapStep = useStageEditorStore((s) => s.cycleSnapStep);
   const setGridEnabled = useStageEditorStore((s) => s.setGridEnabled);
-  const setMirrorXEnabled = useStageEditorStore((s) => s.setMirrorXEnabled);
+  const setMirrorEnabled = useStageEditorStore((s) => s.setMirrorEnabled);
+  const setMirrorAxis = useStageEditorStore((s) => s.setMirrorAxis);
   const setTestDropActive = useStageEditorStore((s) => s.setTestDropActive);
   const setPreviewTimeSec = useStageEditorStore((s) => s.setPreviewTimeSec);
   const setJsonModalOpen = useStageEditorStore((s) => s.setJsonModalOpen);
@@ -691,24 +694,56 @@ export function TopBar() {
               <span>Grid {gridEnabled ? 'ON' : 'OFF'}</span>
             </button>
 
-            {/* Mirror-X Symmetry Placement Toggle */}
-            <button
-              type="button"
-              data-testid="editor-mirror-btn"
-              aria-pressed={mirrorXEnabled}
-              onClick={() => {
-                setMirrorXEnabled(!mirrorXEnabled);
-              }}
-              title="Mirror new placements about the vertical arena center axis"
-              className={`flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors ${
-                mirrorXEnabled
-                  ? 'border-pink-400/55 bg-pink-500/15 text-pink-200 hover:bg-pink-500/25'
-                  : 'border-border-subtle bg-bg-card text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
+            {/* Mirror Symmetry Editing Toggle + active axis (X = vertical centerline, Y = horizontal) */}
+            <div
+              className={`flex h-6 items-center overflow-hidden rounded-md border font-mono text-[11px] font-medium transition-colors ${
+                mirrorEnabled
+                  ? 'border-pink-400/55 bg-pink-500/15 text-pink-200'
+                  : 'border-border-subtle bg-bg-card text-text-secondary'
               }`}
             >
-              <MoveHorizontal className="h-3 w-3" />
-              <span>Mirror X</span>
-            </button>
+              <button
+                type="button"
+                data-testid="editor-mirror-btn"
+                aria-pressed={mirrorEnabled}
+                onClick={() => {
+                  setMirrorEnabled(!mirrorEnabled);
+                }}
+                title="Mirror new placements and keep mirrored pairs symmetric during move / rotate / resize"
+                className={`flex h-full items-center gap-1 px-2 transition-colors ${
+                  mirrorEnabled ? 'hover:bg-pink-500/25' : 'hover:bg-bg-elevated hover:text-text-primary'
+                }`}
+              >
+                {mirrorAxis === 'x' ? (
+                  <FlipHorizontal2 className="h-3 w-3" />
+                ) : (
+                  <FlipVertical2 className="h-3 w-3" />
+                )}
+                <span>Mirror</span>
+              </button>
+              <div className="flex h-full items-stretch border-l border-border-subtle">
+                {(['x', 'y'] as const).map((axis) => {
+                  const active = mirrorAxis === axis;
+                  return (
+                    <button
+                      key={axis}
+                      type="button"
+                      data-testid={`editor-mirror-axis-${axis}`}
+                      aria-pressed={active}
+                      title={axis === 'x' ? 'Reflect across vertical centerline (flip X)' : 'Reflect across horizontal centerline (flip Y)'}
+                      onClick={() => setMirrorAxis(axis)}
+                      className={`w-5 text-center uppercase transition-colors ${
+                        active
+                          ? 'bg-pink-500/35 text-pink-50'
+                          : 'text-text-muted hover:bg-bg-elevated hover:text-text-primary'
+                      }`}
+                    >
+                      {axis}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             {/* Isolated Quick Test Drop Toggle */}
             <button

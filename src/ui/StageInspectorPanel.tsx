@@ -1,10 +1,12 @@
-import { Clock3, Copy, Layers, Sliders, Trash2 } from 'lucide-react';
+import { Clock3, Copy, FlipHorizontal2, FlipVertical2, Layers, Sliders, Trash2 } from 'lucide-react';
 import {
   alignStageObjects,
   commonScheduleValue,
   deleteStageObjects,
   distributeStageObjects,
   duplicateStageObjects,
+  mirrorSelectedStageObjects,
+  syncMirroredCounterpart,
   updateStageObjectsSchedule,
   type AlignMode,
   type DistributeAxis,
@@ -104,6 +106,8 @@ export function StageInspectorPanel() {
   const draft = useStageEditorStore((s) => s.draftBlueprint);
   const selectedRef = useStageEditorStore((s) => s.selectedRef);
   const selectedRefs = useStageEditorStore((s) => s.selectedRefs);
+  const mirrorEnabled = useStageEditorStore((s) => s.mirrorEnabled);
+  const mirrorAxis = useStageEditorStore((s) => s.mirrorAxis);
   const setSelectedRef = useStageEditorStore((s) => s.setSelectedRef);
   const applyEdit = useStageEditorStore((s) => s.applyEdit);
   const beginGesture = useStageEditorStore((s) => s.beginGesture);
@@ -117,14 +121,40 @@ export function StageInspectorPanel() {
   const hideSizeInputs = selectedRef?.kind === 'laserBeam';
   const isMulti = selectedRefs.length > 1;
 
+  const isGeometryPatch = (patch: StageObjectPatch): boolean =>
+    patch.x !== undefined ||
+    patch.y !== undefined ||
+    patch.width !== undefined ||
+    patch.height !== undefined ||
+    patch.radius !== undefined ||
+    patch.angle !== undefined;
+
   const applyPatchDiscrete = (patch: StageObjectPatch) => {
     if (!selectedRef) return;
-    applyEdit(updateStageObject(draft, selectedRef, patch), selectedRef);
+    const next = updateStageObject(draft, selectedRef, patch);
+    applyEdit(
+      mirrorEnabled && isGeometryPatch(patch)
+        ? syncMirroredCounterpart(draft, next, selectedRef, mirrorAxis)
+        : next,
+      selectedRef,
+    );
   };
 
   const applyPatchTransient = (patch: StageObjectPatch) => {
     if (!selectedRef) return;
-    updateDraftTransient(updateStageObject(draft, selectedRef, patch), selectedRef);
+    const next = updateStageObject(draft, selectedRef, patch);
+    updateDraftTransient(
+      mirrorEnabled && isGeometryPatch(patch)
+        ? syncMirroredCounterpart(draft, next, selectedRef, mirrorAxis)
+        : next,
+      selectedRef,
+    );
+  };
+
+  const applyMirrorSelection = () => {
+    if (selectedRefs.length === 0) return;
+    const res = mirrorSelectedStageObjects(draft, selectedRefs, mirrorAxis);
+    applyEdit(res.blueprint, res.selection);
   };
 
   const applyAlign = (mode: AlignMode) => {
@@ -810,6 +840,9 @@ export function StageInspectorPanel() {
   const alignBtnClass =
     'h-6 rounded-md border border-border-subtle bg-bg-elevated px-1.5 font-mono text-[10px] font-medium text-slate-200 transition-colors hover:border-border-active hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-35';
 
+  const MirrorIcon = mirrorAxis === 'x' ? FlipHorizontal2 : FlipVertical2;
+  const mirrorAxisLabel = mirrorAxis === 'x' ? 'X' : 'Y';
+
   return (
     <aside
       data-testid="stage-inspector-panel"
@@ -838,6 +871,26 @@ export function StageInspectorPanel() {
                   {STAGE_OBJECT_LABELS[kind]} ×{count}
                 </span>
               ))}
+            </div>
+
+            {/* Mirror selection to the other side of the active arena axis */}
+            <div className="space-y-1 border-t border-border-subtle pt-2" data-testid="mirror-section">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                Symmetry
+              </span>
+              <button
+                type="button"
+                data-testid="inspector-mirror-btn"
+                title={`Mirror all ${selectedRefs.length} selected objects across the arena ${mirrorAxisLabel} axis`}
+                className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-pink-400/45 bg-pink-500/15 text-xs font-medium text-pink-200 transition-colors hover:bg-pink-500/25"
+                onClick={applyMirrorSelection}
+              >
+                <MirrorIcon className="h-3.5 w-3.5" />
+                <span>Mirror {mirrorAxisLabel}</span>
+              </button>
+              <p className="font-mono text-[9px] text-text-muted">
+                Copies selection to the mirrored side of the arena center line.
+              </p>
             </div>
 
             {/* Align (2+ selected) */}
@@ -1145,8 +1198,18 @@ export function StageInspectorPanel() {
               );
             })()}
 
-            {/* Duplicate / Delete Actions */}
+            {/* Mirror / Duplicate / Delete Actions */}
             <div className="grid grid-cols-2 gap-2 border-t border-border-subtle pt-2">
+              <button
+                type="button"
+                data-testid="inspector-mirror-btn"
+                title={`Mirror selected object across the arena ${mirrorAxisLabel} axis`}
+                onClick={applyMirrorSelection}
+                className="col-span-2 flex h-7 items-center justify-center gap-1.5 rounded-md border border-pink-400/45 bg-pink-500/15 text-xs font-medium text-pink-200 transition-colors hover:bg-pink-500/25"
+              >
+                <MirrorIcon className="h-3.5 w-3.5" />
+                <span>Mirror {mirrorAxisLabel}</span>
+              </button>
               <button
                 type="button"
                 data-testid="inspector-duplicate-btn"

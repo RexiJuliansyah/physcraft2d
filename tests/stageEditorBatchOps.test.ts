@@ -4,6 +4,8 @@ import {
   createStarterStageBlueprint,
   getStageObjectGeometry,
   getStageObjectSchedule,
+  resizeStageObject,
+  rotateStageObject,
   type StageObjectKind,
   type StageSelectionRef,
 } from '../src/editor/stageEditorOps';
@@ -14,10 +16,16 @@ import {
   deleteStageObjects,
   distributeStageObjects,
   duplicateStageObjects,
+  findMirrorCounterpart,
+  findMirrorCounterpartX,
   getStageObjectAabb,
+  mirrorSelectedStageObjects,
+  mirrorStageObjectAxis,
   mirrorStageObjectX,
   moveStageObjects,
   refsInRect,
+  syncMirroredCounterpart,
+  syncMirroredCounterpartX,
   updateStageObjectsSchedule,
 } from '../src/editor/stageEditorBatchOps';
 import { sanitizeStageBlueprint, type StageBlueprint } from '../src/obstacles/StageBlueprint';
@@ -218,6 +226,133 @@ describe('stageEditorBatchOps — mirror X', () => {
     const base = createStarterStageBlueprint('horizontal');
     const res = addStageObjectWithMirror(base, 'ramp', 8, 10, 0, true);
     expect(res.selection).toHaveLength(2);
+  });
+});
+
+describe('stageEditorBatchOps — live mirror pair sync', () => {
+  const degToRad = (deg: number): number => (deg * Math.PI) / 180;
+
+  function makeRampPair() {
+    const base = createStarterStageBlueprint('horizontal');
+    const res = addStageObjectWithMirror(base, 'ramp', 8, 10, 0, true);
+    expect(res.selection).toHaveLength(2);
+    const [source, mirror] = res.selection as [StageSelectionRef, StageSelectionRef];
+    return { base, bp: res.blueprint, source, mirror };
+  }
+
+  it('locates the counterpart of a mirrored ramp in both directions', () => {
+    const { bp, source, mirror } = makeRampPair();
+    expect(findMirrorCounterpartX(bp, source)).toEqual(mirror);
+    expect(findMirrorCounterpartX(bp, mirror)).toEqual(source);
+  });
+
+  it('keeps the mirror ramp symmetric after rotating the source', () => {
+    const { base, bp, source, mirror } = makeRampPair();
+    const rotated = rotateStageObject(bp, source, degToRad(20), 0);
+    const synced = syncMirroredCounterpartX(bp, rotated, source);
+    const a = getStageObjectAabb(synced, source)!;
+    const b = getStageObjectAabb(synced, mirror)!;
+    expect(b.minX).toBeCloseTo(2 * (base.width / 2) - a.maxX, 1);
+    expect(b.maxX).toBeCloseTo(2 * (base.width / 2) - a.minX, 1);
+    expect(b.minY).toBeCloseTo(a.minY, 4);
+    expect(b.maxY).toBeCloseTo(a.maxY, 4);
+  });
+
+  it('keeps the mirror ramp symmetric after resizing the source', () => {
+    const { base, bp, source, mirror } = makeRampPair();
+    const resized = resizeStageObject(bp, source, 6.5, 2.5, 0);
+    const synced = syncMirroredCounterpartX(bp, resized, source);
+    const ga = getStageObjectGeometry(synced, source)!;
+    const gb = getStageObjectGeometry(synced, mirror)!;
+    expect(gb.width).toBeCloseTo(ga.width, 4);
+    expect(gb.height).toBeCloseTo(ga.height, 4);
+    expect(gb.x).toBeCloseTo(2 * (base.width / 2) - ga.x, 1);
+    expect(gb.y).toBeCloseTo(ga.y, 6);
+  });
+
+  it('keeps the mirror ramp symmetric after moving only the source', () => {
+    const { base, bp, source, mirror } = makeRampPair();
+    const moved = moveStageObjects(bp, [source], 3, 2, 0, source);
+    const synced = syncMirroredCounterpartX(bp, moved, source);
+    const ga = getStageObjectGeometry(synced, source)!;
+    const gb = getStageObjectGeometry(synced, mirror)!;
+    expect(gb.x).toBeCloseTo(2 * (base.width / 2) - ga.x, 1);
+    expect(gb.y).toBeCloseTo(ga.y, 6);
+  });
+});
+
+describe('stageEditorBatchOps — mirror Y axis', () => {
+  const degToRad = (deg: number): number => (deg * Math.PI) / 180;
+
+  it('reflects Y across the horizontal centerline and keeps X unchanged', () => {
+    const base = createStarterStageBlueprint('horizontal');
+    const p = place(base, 'ramp', 9, base.height * 0.25);
+    const m = mirrorStageObjectAxis(p.bp, p.ref, 'y');
+    expect(m.mirror).not.toBeNull();
+    const g0 = getStageObjectGeometry(m.blueprint, p.ref)!;
+    const g1 = getStageObjectGeometry(m.blueprint, m.mirror!)!;
+    expect(g1.x).toBeCloseTo(g0.x, 4);
+    expect(g0.y + g1.y).toBeCloseTo(base.height, 1);
+  });
+
+  it('addStageObjectWithMirror honours the Y axis for the new counterpart', () => {
+    const base = createStarterStageBlueprint('horizontal');
+    const res = addStageObjectWithMirror(base, 'bumper', 12, 6, 0, true, 'y');
+    expect(res.selection).toHaveLength(2);
+    const [source, mirror] = res.selection as [StageSelectionRef, StageSelectionRef];
+    const g0 = getStageObjectGeometry(res.blueprint, source)!;
+    const g1 = getStageObjectGeometry(res.blueprint, mirror)!;
+    expect(g1.x).toBeCloseTo(g0.x, 4);
+    expect(g1.y).toBeCloseTo(base.height - g0.y, 1);
+  });
+
+  it('keeps a Y-mirrored pair symmetric after rotating the source', () => {
+    const base = createStarterStageBlueprint('horizontal');
+    const res = addStageObjectWithMirror(base, 'ramp', 8, 6, 0, true, 'y');
+    const [source, mirror] = res.selection as [StageSelectionRef, StageSelectionRef];
+    const rotated = rotateStageObject(res.blueprint, source, degToRad(25), 0);
+    const synced = syncMirroredCounterpart(res.blueprint, rotated, source, 'y');
+    const a = getStageObjectAabb(synced, source)!;
+    const b = getStageObjectAabb(synced, mirror)!;
+    expect(b.minY).toBeCloseTo(2 * (base.height / 2) - a.maxY, 1);
+    expect(b.maxY).toBeCloseTo(2 * (base.height / 2) - a.minY, 1);
+    expect(b.minX).toBeCloseTo(a.minX, 3);
+    expect(b.maxX).toBeCloseTo(a.maxX, 3);
+  });
+
+  it('findMirrorCounterpart locates the pair about the requested axis only', () => {
+    const base = createStarterStageBlueprint('horizontal');
+    const res = addStageObjectWithMirror(base, 'bumper', 12, 6, 0, true, 'y');
+    const [source, mirror] = res.selection as [StageSelectionRef, StageSelectionRef];
+    expect(findMirrorCounterpart(res.blueprint, source, 'y')).toEqual(mirror);
+    // Across X there is no counterpart (the object's X-mirror slot is empty).
+    expect(findMirrorCounterpart(res.blueprint, source, 'x')).toBeNull();
+  });
+});
+
+describe('stageEditorBatchOps — mirror selected objects', () => {
+  it('creates mirrored counterparts for every selected object', () => {
+    let bp = createStarterStageBlueprint('horizontal');
+    const a = place(bp, 'bumper', 8, 8);
+    bp = a.bp;
+    const b = place(bp, 'ramp', 11, 12);
+    bp = b.bp;
+    const res = mirrorSelectedStageObjects(bp, [a.ref, b.ref], 'x');
+    expect(res.selection).toHaveLength(4);
+    const aMirror = findMirrorCounterpart(res.blueprint, a.ref, 'x');
+    const bMirror = findMirrorCounterpart(res.blueprint, b.ref, 'x');
+    expect(aMirror).not.toBeNull();
+    expect(bMirror).not.toBeNull();
+  });
+
+  it('is idempotent: pressing Mirror again does not duplicate an existing pair', () => {
+    const base = createStarterStageBlueprint('horizontal');
+    const mk = addStageObjectWithMirror(base, 'bumper', 8, 8, 0, true, 'x');
+    const [source, mirror] = mk.selection as [StageSelectionRef, StageSelectionRef];
+    const res = mirrorSelectedStageObjects(mk.blueprint, [source, mirror], 'x');
+    // No new objects were added — both already have counterparts on the X axis.
+    expect(res.selection).toHaveLength(2);
+    expect(res.blueprint.staticObstacles).toHaveLength(mk.blueprint.staticObstacles.length);
   });
 });
 

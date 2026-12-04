@@ -22,6 +22,8 @@ import {
   moveStageObjects,
   refKey,
   refsInRect,
+  syncMirroredCounterpart,
+  syncMirroredCounterparts,
 } from '../editor/stageEditorBatchOps';
 import type { StageBlueprint } from '../obstacles/StageBlueprint';
 import { PIXELS_PER_METER } from '../engine/constants';
@@ -186,7 +188,8 @@ export function StageEditorOverlay() {
   const draft = useStageEditorStore((s) => s.draftBlueprint);
   const selectedRef = useStageEditorStore((s) => s.selectedRef);
   const selectedRefs = useStageEditorStore((s) => s.selectedRefs);
-  const mirrorXEnabled = useStageEditorStore((s) => s.mirrorXEnabled);
+  const mirrorEnabled = useStageEditorStore((s) => s.mirrorEnabled);
+  const mirrorAxis = useStageEditorStore((s) => s.mirrorAxis);
   const testDropActive = useStageEditorStore((s) => s.testDropActive);
   const previewTimeSec = useStageEditorStore((s) => s.previewTimeSec);
   const setSelection = useStageEditorStore((s) => s.setSelection);
@@ -577,29 +580,37 @@ export function StageEditorOverlay() {
         snapStepM,
         drag.anchor,
       );
-      updateDraftTransient(next);
+      const synced =
+        mirrorEnabled && !drag.isClone && drag.refs.length === 1
+          ? syncMirroredCounterparts(drag.baseline, next, drag.refs, mirrorAxis)
+          : next;
+      updateDraftTransient(synced);
     } else if (drag.type === 'resize') {
       const currentDraft = useStageEditorStore.getState().draftBlueprint;
       const dx = pt.x - drag.centerX;
       const dy = pt.y - drag.centerY;
+      let next: StageBlueprint;
       if (drag.isCircular) {
         const dist = Math.hypot(dx, dy);
-        const next = resizeStageObject(currentDraft, drag.ref, dist * 2, dist * 2, snapStepM);
-        updateDraftTransient(next);
+        next = resizeStageObject(currentDraft, drag.ref, dist * 2, dist * 2, snapStepM);
       } else {
         const cosNeg = Math.cos(-drag.angle);
         const sinNeg = Math.sin(-drag.angle);
         const lx = Math.abs(dx * cosNeg - dy * sinNeg);
         const ly = Math.abs(dx * sinNeg + dy * cosNeg);
-        const next = resizeStageObject(currentDraft, drag.ref, lx * 2, ly * 2, snapStepM);
-        updateDraftTransient(next);
+        next = resizeStageObject(currentDraft, drag.ref, lx * 2, ly * 2, snapStepM);
       }
+      updateDraftTransient(
+        mirrorEnabled ? syncMirroredCounterpart(currentDraft, next, drag.ref, mirrorAxis) : next,
+      );
     } else if (drag.type === 'rotate') {
       const currentDraft = useStageEditorStore.getState().draftBlueprint;
       const angle = Math.atan2(pt.y - drag.centerY, pt.x - drag.centerX);
       const snapDeg = snapStepM > 0 ? 15 : 0;
       const next = rotateStageObject(currentDraft, drag.ref, angle, snapDeg);
-      updateDraftTransient(next);
+      updateDraftTransient(
+        mirrorEnabled ? syncMirroredCounterpart(currentDraft, next, drag.ref, mirrorAxis) : next,
+      );
     }
   };
 
@@ -670,7 +681,7 @@ export function StageEditorOverlay() {
       e.dataTransfer.getData('text/plain')) as StageObjectKind;
     if (!VALID_PALETTE_KINDS.has(rawKind)) return;
     const pt = clientToWorld(e.clientX, e.clientY);
-    const res = addStageObjectWithMirror(draft, rawKind, pt.x, pt.y, snapStepM, mirrorXEnabled);
+    const res = addStageObjectWithMirror(draft, rawKind, pt.x, pt.y, snapStepM, mirrorEnabled, mirrorAxis);
     applyEdit(res.blueprint, res.selection.length > 0 ? res.selection : null);
   };
 
@@ -872,52 +883,109 @@ export function StageEditorOverlay() {
           className="pointer-events-none"
         />
 
-        {/* 1.5 Mirror-X Vertical Center Axis Guide (placement + drop symmetry) */}
-        {mirrorXEnabled ? (() => {
-          const axisX = worldToCss(draft.width * 0.5, 0).x;
+        {/* 1.5 Mirror Center Axis Guide (placement + live symmetry on the active axis) */}
+        {mirrorEnabled ? (() => {
+          const isX = mirrorAxis === 'x';
+          const axisWorld = isX ? draft.width * 0.5 : draft.height * 0.5;
+          const axisCss = isX
+            ? worldToCss(axisWorld, 0).x
+            : worldToCss(0, axisWorld).y;
+          const label = isX ? 'MIRROR X' : 'MIRROR Y';
           return (
-            <g data-testid="mirror-axis-guide" className="pointer-events-none">
-              <rect
-                x={axisX - 1.25}
-                y={arenaTL.y}
-                width={2.5}
-                height={arenaCssH}
-                fill="#f472b6"
-                fillOpacity={0.22}
-              />
-              <line
-                x1={axisX}
-                y1={arenaTL.y}
-                x2={axisX}
-                y2={arenaBR.y}
-                stroke="#f472b6"
-                strokeOpacity={0.75}
-                strokeWidth={1.5}
-                strokeDasharray="8 5"
-              />
-              <rect
-                x={axisX - 34}
-                y={arenaTL.y + 4}
-                width={68}
-                height={14}
-                rx={3}
-                fill="#2a0a1c"
-                fillOpacity={0.9}
-                stroke="#f472b6"
-                strokeOpacity={0.7}
-                strokeWidth={1}
-              />
-              <text
-                x={axisX}
-                y={arenaTL.y + 14}
-                textAnchor="middle"
-                fill="#f9a8d4"
-                fontSize="8.5"
-                fontWeight="700"
-                fontFamily="JetBrains Mono, monospace"
-              >
-                MIRROR X
-              </text>
+            <g
+              data-testid="mirror-axis-guide"
+              data-mirror-axis={mirrorAxis}
+              className="pointer-events-none"
+            >
+              {isX ? (
+                <>
+                  <rect
+                    x={axisCss - 1.25}
+                    y={arenaTL.y}
+                    width={2.5}
+                    height={arenaCssH}
+                    fill="#f472b6"
+                    fillOpacity={0.22}
+                  />
+                  <line
+                    x1={axisCss}
+                    y1={arenaTL.y}
+                    x2={axisCss}
+                    y2={arenaBR.y}
+                    stroke="#f472b6"
+                    strokeOpacity={0.75}
+                    strokeWidth={1.5}
+                    strokeDasharray="8 5"
+                  />
+                  <rect
+                    x={axisCss - 34}
+                    y={arenaTL.y + 4}
+                    width={68}
+                    height={14}
+                    rx={3}
+                    fill="#2a0a1c"
+                    fillOpacity={0.9}
+                    stroke="#f472b6"
+                    strokeOpacity={0.7}
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={axisCss}
+                    y={arenaTL.y + 14}
+                    textAnchor="middle"
+                    fill="#f9a8d4"
+                    fontSize="8.5"
+                    fontWeight="700"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {label}
+                  </text>
+                </>
+              ) : (
+                <>
+                  <rect
+                    x={arenaTL.x}
+                    y={axisCss - 1.25}
+                    width={arenaCssW}
+                    height={2.5}
+                    fill="#f472b6"
+                    fillOpacity={0.22}
+                  />
+                  <line
+                    x1={arenaTL.x}
+                    y1={axisCss}
+                    x2={arenaBR.x}
+                    y2={axisCss}
+                    stroke="#f472b6"
+                    strokeOpacity={0.75}
+                    strokeWidth={1.5}
+                    strokeDasharray="8 5"
+                  />
+                  <rect
+                    x={arenaTL.x + 4}
+                    y={axisCss - 7}
+                    width={68}
+                    height={14}
+                    rx={3}
+                    fill="#2a0a1c"
+                    fillOpacity={0.9}
+                    stroke="#f472b6"
+                    strokeOpacity={0.7}
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={arenaTL.x + 38}
+                    y={axisCss + 3}
+                    textAnchor="middle"
+                    fill="#f9a8d4"
+                    fontSize="8.5"
+                    fontWeight="700"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {label}
+                  </text>
+                </>
+              )}
             </g>
           );
         })() : null}
