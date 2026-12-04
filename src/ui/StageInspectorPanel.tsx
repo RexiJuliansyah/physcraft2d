@@ -1,5 +1,15 @@
 import { Clock3, Copy, Layers, Sliders, Trash2 } from 'lucide-react';
 import {
+  alignStageObjects,
+  commonScheduleValue,
+  deleteStageObjects,
+  distributeStageObjects,
+  duplicateStageObjects,
+  updateStageObjectsSchedule,
+  type AlignMode,
+  type DistributeAxis,
+} from '../editor/stageEditorBatchOps';
+import {
   STAGE_OBJECT_LABELS,
   deleteStageObject,
   duplicateStageObject,
@@ -56,10 +66,44 @@ function CompactNumInput(props: {
   );
 }
 
+/** Numeric schedule input that tolerates a mixed value across a multi-selection. */
+function BatchNumInput(props: {
+  readonly label: string;
+  readonly value: number | null;
+  readonly mixed: boolean;
+  readonly placeholder?: string;
+  readonly step?: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly onCommit: (val: number) => void;
+}) {
+  return (
+    <label className="flex flex-col gap-0.5">
+      <span className="font-mono text-[10px] text-text-muted uppercase">{props.label}</span>
+      <input
+        type="number"
+        aria-label={props.label}
+        step={props.step ?? 0.5}
+        min={props.min}
+        max={props.max}
+        value={props.mixed || props.value === null ? '' : Number(props.value.toFixed(2))}
+        placeholder={props.mixed ? (props.placeholder ?? 'mixed') : undefined}
+        onChange={(e) => {
+          if (e.target.value === '') return;
+          const parsed = Number(e.target.value);
+          if (Number.isFinite(parsed)) props.onCommit(parsed);
+        }}
+        className="w-full rounded border border-border-subtle bg-bg-elevated px-2 py-1 font-mono text-[11px] text-amber-200 tabular-nums placeholder:text-amber-500/50 focus:border-border-active focus:outline-none"
+      />
+    </label>
+  );
+}
+
 export function StageInspectorPanel() {
   const open = useStudioStore((s) => s.rightPanelOpen);
   const draft = useStageEditorStore((s) => s.draftBlueprint);
   const selectedRef = useStageEditorStore((s) => s.selectedRef);
+  const selectedRefs = useStageEditorStore((s) => s.selectedRefs);
   const setSelectedRef = useStageEditorStore((s) => s.setSelectedRef);
   const applyEdit = useStageEditorStore((s) => s.applyEdit);
   const beginGesture = useStageEditorStore((s) => s.beginGesture);
@@ -71,6 +115,7 @@ export function StageInspectorPanel() {
   const objects = listStageObjects(draft);
   const geom = selectedRef ? getStageObjectGeometry(draft, selectedRef) : null;
   const hideSizeInputs = selectedRef?.kind === 'laserBeam';
+  const isMulti = selectedRefs.length > 1;
 
   const applyPatchDiscrete = (patch: StageObjectPatch) => {
     if (!selectedRef) return;
@@ -81,6 +126,30 @@ export function StageInspectorPanel() {
     if (!selectedRef) return;
     updateDraftTransient(updateStageObject(draft, selectedRef, patch), selectedRef);
   };
+
+  const applyAlign = (mode: AlignMode) => {
+    if (selectedRefs.length < 2) return;
+    applyEdit(alignStageObjects(draft, selectedRefs, mode), selectedRefs);
+  };
+
+  const applyDistribute = (axis: DistributeAxis) => {
+    if (selectedRefs.length < 3) return;
+    applyEdit(distributeStageObjects(draft, selectedRefs, axis), selectedRefs);
+  };
+
+  const applyBatchSchedule = (patch: {
+    appearAtSec?: number;
+    disappearAtSec?: number | null;
+    telegraphSec?: number;
+  }) => {
+    if (selectedRefs.length === 0) return;
+    applyEdit(updateStageObjectsSchedule(draft, selectedRefs, patch), selectedRefs);
+  };
+
+  const batchAppear = commonScheduleValue(draft, selectedRefs, 'appearAtSec', 0);
+  const batchDisappear = commonScheduleValue(draft, selectedRefs, 'disappearAtSec', null);
+  const batchTelegraph = commonScheduleValue(draft, selectedRefs, 'telegraphSec', 1);
+
 
   const renderContextualParams = () => {
     if (!selectedRef || !geom) return null;
@@ -731,6 +800,16 @@ export function StageInspectorPanel() {
     selectedRef !== null &&
     !(selectedRef.kind === 'spawnZone' && draft.spawnZones.length <= 1);
 
+  const selectedKindCounts: { kind: StageSelectionRef['kind']; count: number }[] = [];
+  if (isMulti) {
+    const counts = new Map<StageSelectionRef['kind'], number>();
+    for (const ref of selectedRefs) counts.set(ref.kind, (counts.get(ref.kind) ?? 0) + 1);
+    for (const [kind, count] of counts) selectedKindCounts.push({ kind, count });
+  }
+
+  const alignBtnClass =
+    'h-6 rounded-md border border-border-subtle bg-bg-elevated px-1.5 font-mono text-[10px] font-medium text-slate-200 transition-colors hover:border-border-active hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-35';
+
   return (
     <aside
       data-testid="stage-inspector-panel"
@@ -743,8 +822,158 @@ export function StageInspectorPanel() {
       </div>
 
       <div className="panel-scroll flex-1 space-y-2.5 overflow-y-auto p-2.5">
+        {/* Card 0: Multi-Selection Batch Inspector */}
+        {isMulti ? (
+          <SectionCard
+            title={`Selection: ${selectedRefs.length} Objects`}
+            icon={<Layers className="h-3.5 w-3.5" />}
+            badge={`${selectedRefs.length}`}
+          >
+            <div className="flex flex-wrap gap-1">
+              {selectedKindCounts.map(({ kind, count }) => (
+                <span
+                  key={kind}
+                  className="rounded border border-accent-cyan/30 bg-accent-cyan/10 px-1.5 py-0.5 font-mono text-[9px] text-cyan-200"
+                >
+                  {STAGE_OBJECT_LABELS[kind]} ×{count}
+                </span>
+              ))}
+            </div>
+
+            {/* Align (2+ selected) */}
+            <div className="space-y-1 border-t border-border-subtle pt-2" data-testid="align-section">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                Align
+              </span>
+              <div className="grid grid-cols-3 gap-1">
+                <button type="button" data-testid="align-left-btn" className={alignBtnClass} onClick={() => applyAlign('left')}>
+                  Left
+                </button>
+                <button type="button" data-testid="align-centerx-btn" className={alignBtnClass} onClick={() => applyAlign('centerX')}>
+                  Center X
+                </button>
+                <button type="button" data-testid="align-right-btn" className={alignBtnClass} onClick={() => applyAlign('right')}>
+                  Right
+                </button>
+                <button type="button" data-testid="align-top-btn" className={alignBtnClass} onClick={() => applyAlign('top')}>
+                  Top
+                </button>
+                <button type="button" data-testid="align-middley-btn" className={alignBtnClass} onClick={() => applyAlign('middleY')}>
+                  Middle Y
+                </button>
+                <button type="button" data-testid="align-bottom-btn" className={alignBtnClass} onClick={() => applyAlign('bottom')}>
+                  Bottom
+                </button>
+              </div>
+            </div>
+
+            {/* Distribute (3+ selected) */}
+            <div className="space-y-1 border-t border-border-subtle pt-2" data-testid="distribute-section">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                Distribute
+              </span>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  data-testid="distribute-horizontal-btn"
+                  disabled={selectedRefs.length < 3}
+                  title={selectedRefs.length < 3 ? 'Select 3+ objects' : 'Equal gaps horizontally'}
+                  className={alignBtnClass}
+                  onClick={() => applyDistribute('horizontal')}
+                >
+                  Equal H
+                </button>
+                <button
+                  type="button"
+                  data-testid="distribute-vertical-btn"
+                  disabled={selectedRefs.length < 3}
+                  title={selectedRefs.length < 3 ? 'Select 3+ objects' : 'Equal gaps vertically'}
+                  className={alignBtnClass}
+                  onClick={() => applyDistribute('vertical')}
+                >
+                  Equal V
+                </button>
+              </div>
+            </div>
+
+            {/* Batch Schedule / Timing */}
+            <div
+              className="space-y-2 border-t border-border-subtle pt-2"
+              data-testid="batch-schedule-section"
+            >
+              <div className="flex items-center gap-1.5">
+                <Clock3 className="h-3 w-3 text-amber-300" />
+                <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                  Batch Schedule
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <BatchNumInput
+                  label="Appear (s)"
+                  value={typeof batchAppear === 'number' ? batchAppear : null}
+                  mixed={batchAppear === 'mixed'}
+                  min={0}
+                  max={180}
+                  step={0.5}
+                  onCommit={(v) => applyBatchSchedule({ appearAtSec: v > 0 ? v : 0 })}
+                />
+                <BatchNumInput
+                  label="End (s)"
+                  value={typeof batchDisappear === 'number' ? batchDisappear : null}
+                  mixed={batchDisappear === 'mixed'}
+                  min={0}
+                  max={180}
+                  step={0.5}
+                  onCommit={(v) => applyBatchSchedule({ disappearAtSec: v > 0 ? v : null })}
+                />
+                <BatchNumInput
+                  label="Telegraph"
+                  value={typeof batchTelegraph === 'number' ? batchTelegraph : null}
+                  mixed={batchTelegraph === 'mixed'}
+                  min={0}
+                  max={5}
+                  step={0.1}
+                  onCommit={(v) =>
+                    applyBatchSchedule({ telegraphSec: Math.max(0, Math.min(5, v)) })
+                  }
+                />
+              </div>
+              <p className="font-mono text-[9px] text-text-muted">
+                Mixed values show “mixed”. Applies to all {selectedRefs.length} selected objects.
+              </p>
+            </div>
+
+            {/* Batch Duplicate / Delete */}
+            <div className="grid grid-cols-2 gap-2 border-t border-border-subtle pt-2">
+              <button
+                type="button"
+                data-testid="batch-duplicate-btn"
+                onClick={() => {
+                  const res = duplicateStageObjects(draft, selectedRefs, 2.0);
+                  applyEdit(res.blueprint, res.selection);
+                }}
+                className="flex h-7 items-center justify-center gap-1.5 rounded-md border border-border-subtle bg-bg-elevated text-xs font-medium text-slate-200 transition-colors hover:border-border-active hover:text-cyan-200"
+              >
+                <Copy className="h-3.5 w-3.5 text-accent-cyan" />
+                <span>Duplicate All</span>
+              </button>
+              <button
+                type="button"
+                data-testid="batch-delete-btn"
+                onClick={() => {
+                  applyEdit(deleteStageObjects(draft, selectedRefs), null);
+                }}
+                className="flex h-7 items-center justify-center gap-1.5 rounded-md border border-accent-crimson/45 bg-accent-crimson/15 text-xs font-medium text-rose-200 transition-colors hover:bg-accent-crimson/30"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Delete All</span>
+              </button>
+            </div>
+          </SectionCard>
+        ) : null}
+
         {/* Card 1: Selected Object Inspector */}
-        {selectedRef && geom ? (
+        {!isMulti && selectedRef && geom ? (
           <SectionCard
             title={`Selected: ${STAGE_OBJECT_LABELS[selectedRef.kind]} #${selectedRef.id}`}
             icon={<Sliders className="h-3.5 w-3.5" />}
@@ -951,7 +1180,7 @@ export function StageInspectorPanel() {
               </button>
             </div>
           </SectionCard>
-        ) : (
+        ) : !isMulti ? (
           <SectionCard title="Arena Summary" icon={<Sliders className="h-3.5 w-3.5" />}>
             <div className="space-y-1.5 text-xs text-text-secondary">
               <div className="flex items-center justify-between font-mono text-[11px]">
@@ -971,13 +1200,14 @@ export function StageInspectorPanel() {
                 </span>
               </div>
               <p className="border-t border-border-subtle pt-2 text-[11px] leading-relaxed text-text-muted">
-                Click any object on the canvas or in the list below to edit coordinates, angle,
-                size, or hazard settings. Hold <strong className="text-slate-300">Shift+Drag</strong>{' '}
-                to clone on the fly.
+                Click any object on the canvas or in the list below to edit it. Hold{' '}
+                <strong className="text-slate-300">Alt+Drag</strong> to clone,{' '}
+                <strong className="text-slate-300">Shift+Click</strong> to multi-select, or drag
+                empty canvas for a marquee.
               </p>
             </div>
           </SectionCard>
-        )}
+        ) : null}
 
         {/* Card 2: Stage Objects List */}
         <SectionCard
@@ -991,7 +1221,10 @@ export function StageInspectorPanel() {
           >
             {objects.map((obj) => {
               const ref: StageSelectionRef = { kind: obj.kind, id: obj.id };
-              const isSelected =
+              const isSelected = selectedRefs.some(
+                (r) => r.kind === obj.kind && r.id === obj.id,
+              );
+              const isPrimary =
                 selectedRef !== null &&
                 selectedRef.kind === obj.kind &&
                 selectedRef.id === obj.id;
@@ -1000,15 +1233,21 @@ export function StageInspectorPanel() {
                 <div
                   key={`${obj.kind}-${obj.id}`}
                   className={`flex items-center justify-between gap-1.5 rounded-md border px-2 py-1.5 transition-colors ${
-                    isSelected
-                      ? 'border-accent-cyan/60 bg-accent-cyan/15 text-cyan-200'
-                      : 'border-border-subtle bg-bg-header/70 text-slate-200 hover:border-slate-500/40 hover:bg-bg-elevated'
+                    isPrimary
+                      ? 'border-accent-cyan/70 bg-accent-cyan/20 text-cyan-100'
+                      : isSelected
+                        ? 'border-accent-cyan/45 bg-accent-cyan/10 text-cyan-200'
+                        : 'border-border-subtle bg-bg-header/70 text-slate-200 hover:border-slate-500/40 hover:bg-bg-elevated'
                   }`}
                 >
                   <button
                     type="button"
-                    onClick={() => {
-                      setSelectedRef(ref);
+                    onClick={(e) => {
+                      if (e.shiftKey) {
+                        useStageEditorStore.getState().toggleSelectedRef(ref);
+                      } else {
+                        setSelectedRef(ref);
+                      }
                     }}
                     className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
                   >
@@ -1024,7 +1263,10 @@ export function StageInspectorPanel() {
                     onClick={() => {
                       if (isLastSpawn) return;
                       const res = deleteStageObject(draft, ref);
-                      applyEdit(res.blueprint, isSelected ? null : selectedRef);
+                      const remaining = selectedRefs.filter(
+                        (r) => !(r.kind === ref.kind && r.id === ref.id),
+                      );
+                      applyEdit(res.blueprint, remaining.length > 0 ? remaining : res.selected);
                     }}
                     className="rounded p-0.5 text-text-muted transition-colors hover:bg-accent-crimson/20 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-30"
                   >

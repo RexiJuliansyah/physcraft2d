@@ -5,18 +5,27 @@ import type {
 } from 'react';
 import { studioController, type WorldToScreenTransform } from '../controller/StudioController';
 import {
-  addStageObject,
-  duplicateStageObject,
   getStageObjectGeometry,
   hitTestStageObjects,
-  moveStageObject,
   resizeStageObject,
   rotateStageObject,
   snapValue,
+  type StageObjectGeometry,
   type StageObjectKind,
   type StageSelectionRef,
 } from '../editor/stageEditorOps';
+import {
+  addStageObjectWithMirror,
+  containsRef,
+  duplicateStageObjects,
+  getGroupAabb,
+  moveStageObjects,
+  refKey,
+  refsInRect,
+} from '../editor/stageEditorBatchOps';
+import type { StageBlueprint } from '../obstacles/StageBlueprint';
 import { PIXELS_PER_METER } from '../engine/constants';
+import { schedulePhase, type SchedulePhase } from '../engine/ObjectSchedule';
 import { useStageEditorStore } from '../store/stageEditorStore';
 import { useStudioStore } from '../store/studioStore';
 import { STAGE_DRAG_MIME } from './StagePalettePanel';
@@ -30,10 +39,28 @@ type ActiveDragMode =
       readonly startPanY: number;
     }
   | {
-      readonly type: 'move';
-      readonly ref: StageSelectionRef;
-      readonly offsetWorldX: number;
-      readonly offsetWorldY: number;
+      /** Single or multi-object move from an immutable gesture baseline (anchor snaps). */
+      readonly type: 'groupMove';
+      readonly refs: readonly StageSelectionRef[];
+      readonly sourceRefs: readonly StageSelectionRef[];
+      readonly anchor: StageSelectionRef;
+      readonly startWorldX: number;
+      readonly startWorldY: number;
+      readonly startClientX: number;
+      readonly startClientY: number;
+      readonly baseline: StageBlueprint;
+      readonly isClone: boolean;
+      moved: boolean;
+    }
+  | {
+      /** Marquee drag-box selection started on empty canvas space. */
+      readonly type: 'marquee';
+      readonly startWorldX: number;
+      readonly startWorldY: number;
+      readonly startCssX: number;
+      readonly startCssY: number;
+      readonly additive: boolean;
+      readonly baseSelection: readonly StageSelectionRef[];
     }
   | {
       readonly type: 'resize';
@@ -56,6 +83,70 @@ function isEditableEl(el: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
 }
 
+const PHASE_BADGE_STYLE: Readonly<
+  Record<SchedulePhase, { fill: string; stroke: string; dot: string; text: string }>
+> = {
+  inactive: { fill: '#0f172a', stroke: '#64748b', dot: '#64748b', text: '#94a3b8' },
+  telegraph: { fill: '#1a1206', stroke: '#f59e0b', dot: '#fbbf24', text: '#fcd34d' },
+  appearing: { fill: '#052e1c', stroke: '#10b981', dot: '#34d399', text: '#6ee7b7' },
+  active: { fill: '#052e1c', stroke: '#10b981', dot: '#34d399', text: '#6ee7b7' },
+  gone: { fill: '#2a0a10', stroke: '#f43f5e', dot: '#f43f5e', text: '#fda4af' },
+};
+
+/** Rotated outline (rect or circle) for a selected / hovered object in CSS pixels. */
+function OutlineShape(props: {
+  readonly geom: StageObjectGeometry;
+  readonly cx: number;
+  readonly cy: number;
+  readonly scale: number;
+  readonly stroke: string;
+  readonly strokeOpacity: number;
+  readonly fillOpacity: number;
+  readonly dash?: string;
+  readonly pad?: number;
+  readonly testId?: string;
+}) {
+  const { geom, cx, cy, scale, stroke, strokeOpacity, fillOpacity, dash, pad = 2, testId } = props;
+  const w = Math.max(12, geom.width * scale);
+  const h = Math.max(12, geom.height * scale);
+  const deg = (geom.angle * 180) / Math.PI;
+  return (
+    <g
+      data-testid={testId}
+      transform={`translate(${cx}, ${cy}) rotate(${deg})`}
+      className="pointer-events-none"
+    >
+      {geom.isCircular ? (
+        <circle
+          cx={0}
+          cy={0}
+          r={w * 0.5 + pad}
+          fill={stroke}
+          fillOpacity={fillOpacity}
+          stroke={stroke}
+          strokeOpacity={strokeOpacity}
+          strokeWidth={1.5}
+          strokeDasharray={dash}
+        />
+      ) : (
+        <rect
+          x={-w * 0.5 - pad}
+          y={-h * 0.5 - pad}
+          width={w + pad * 2}
+          height={h + pad * 2}
+          rx={3}
+          fill={stroke}
+          fillOpacity={fillOpacity}
+          stroke={stroke}
+          strokeOpacity={strokeOpacity}
+          strokeWidth={1.5}
+          strokeDasharray={dash}
+        />
+      )}
+    </g>
+  );
+}
+
 const VALID_PALETTE_KINDS = new Set<StageObjectKind>([
   'wall',
   'ramp',
@@ -75,6 +166,18 @@ const VALID_PALETTE_KINDS = new Set<StageObjectKind>([
   'finishGate',
 ]);
 
+function staticSelectionRef(id: number, kind: 'wall' | 'ramp' | 'bumper'): StageSelectionRef {
+  return { kind, id };
+}
+
+function staticEditorKind(
+  kind: 'wall' | 'ramp' | 'funnel' | 'splitter' | 'basin' | 'peg',
+): 'wall' | 'ramp' | 'bumper' {
+  if (kind === 'peg') return 'bumper';
+  if (kind === 'ramp' || kind === 'funnel' || kind === 'splitter') return 'ramp';
+  return 'wall';
+}
+
 export function StageEditorOverlay() {
   const aspectRatio = useStudioStore((s) => s.aspectRatio);
   const leftPanelOpen = useStudioStore((s) => s.leftPanelOpen);
@@ -82,6 +185,12 @@ export function StageEditorOverlay() {
 
   const draft = useStageEditorStore((s) => s.draftBlueprint);
   const selectedRef = useStageEditorStore((s) => s.selectedRef);
+  const selectedRefs = useStageEditorStore((s) => s.selectedRefs);
+  const mirrorXEnabled = useStageEditorStore((s) => s.mirrorXEnabled);
+  const testDropActive = useStageEditorStore((s) => s.testDropActive);
+  const previewTimeSec = useStageEditorStore((s) => s.previewTimeSec);
+  const setSelection = useStageEditorStore((s) => s.setSelection);
+  const toggleSelectedRef = useStageEditorStore((s) => s.toggleSelectedRef);
   const snapStepM = useStageEditorStore((s) => s.snapStepM);
   const gridEnabled = useStageEditorStore((s) => s.gridEnabled);
   const editorZoom = useStageEditorStore((s) => s.editorZoom);
@@ -89,7 +198,6 @@ export function StageEditorOverlay() {
   const editorPanY = useStageEditorStore((s) => s.editorPanY);
   const isCanvasDragging = useStageEditorStore((s) => s.isCanvasDragging);
 
-  const setSelectedRef = useStageEditorStore((s) => s.setSelectedRef);
   const setEditorCamera = useStageEditorStore((s) => s.setEditorCamera);
   const setCursorWorldPos = useStageEditorStore((s) => s.setCursorWorldPos);
   const applyEdit = useStageEditorStore((s) => s.applyEdit);
@@ -102,6 +210,12 @@ export function StageEditorOverlay() {
   const dragRef = useRef<ActiveDragMode | null>(null);
   const [spacePressed, setSpacePressed] = useState(false);
   const [hoveredRef, setHoveredRef] = useState<StageSelectionRef | null>(null);
+  const [marquee, setMarquee] = useState<{
+    readonly x0: number;
+    readonly y0: number;
+    readonly x1: number;
+    readonly y1: number;
+  } | null>(null);
   const [viewportMetrics, setViewportMetrics] = useState<{
     readonly width: number;
     readonly height: number;
@@ -221,7 +335,14 @@ export function StageEditorOverlay() {
   });
 
   // Scheduled-object timing badges: `⏱ 15s` or `15s–45s` chips for every object with a schedule
-  type ScheduleBadge = { readonly key: string; readonly xM: number; readonly yM: number; readonly label: string };
+  type ScheduleBadge = {
+    readonly key: string;
+    readonly xM: number;
+    readonly yM: number;
+    readonly label: string;
+    readonly phase: SchedulePhase | null;
+    readonly ref: StageSelectionRef | null;
+  };
   const fmtSchedule = (s: { appearAtSec?: number; disappearAtSec?: number | null }): string | null => {
     const a = s.appearAtSec ?? 0;
     const d = s.disappearAtSec ?? null;
@@ -234,9 +355,18 @@ export function StageEditorOverlay() {
     xM: number,
     yM: number,
     s: { appearAtSec?: number; disappearAtSec?: number | null },
+    ref: StageSelectionRef | null,
   ): void => {
     const label = fmtSchedule(s);
-    if (label !== null) scheduleBadges.push({ key, xM, yM, label });
+    if (label === null) return;
+    scheduleBadges.push({
+      key,
+      xM,
+      yM,
+      label,
+      phase: previewTimeSec !== null ? schedulePhase(s, previewTimeSec) : null,
+      ref,
+    });
   };
   const polyCenterM = (pts: readonly { x: number; y: number }[]): { x: number; y: number } => {
     let sx = 0;
@@ -250,28 +380,35 @@ export function StageEditorOverlay() {
   };
   for (const st of draft.staticObstacles) {
     const c = polyCenterM(st.points);
-    pushBadge(`st-${st.id}`, c.x, c.y, st);
+    pushBadge(
+      `st-${st.id}`,
+      c.x,
+      c.y,
+      st,
+      staticSelectionRef(st.id, staticEditorKind(st.kind)),
+    );
   }
-  for (const sp of draft.spinners) pushBadge(`sp-${sp.id}`, sp.centerX, sp.centerY, sp);
-  for (const ps of draft.pistons) pushBadge(`pi-${ps.id}`, ps.originX, ps.originY, ps);
-  for (const cb of draft.conveyorBelts) pushBadge(`cb-${cb.id}`, cb.x, cb.y, cb);
-  for (const bp of draft.boostPads) pushBadge(`bp-${bp.id}`, bp.x, bp.y, bp);
-  for (const sb of draft.sawblades) pushBadge(`sw-${sb.id}`, sb.originX, sb.originY, sb);
-  for (const wz of draft.windZones) pushBadge(`wz-${wz.id}`, wz.x, wz.y, wz);
-  for (const cw of draft.closingWalls) pushBadge(`cw-${cw.id}`, cw.originX, cw.originY, cw);
-  for (const lz of draft.lavaZones ?? []) pushBadge(`lz-${lz.id}`, lz.x, lz.y, lz);
-  for (const bh of draft.blackHoles ?? []) pushBadge(`bh-${bh.id}`, bh.centerX, bh.centerY, bh);
-  for (const lb of draft.laserBeams ?? []) pushBadge(`lb-${lb.id}`, lb.originX, lb.originY, lb);
-  for (const sdg of draft.suddenDeathGates ?? []) pushBadge(`sdg-${sdg.id}`, sdg.x, sdg.y, sdg);
+  for (const sp of draft.spinners) pushBadge(`sp-${sp.id}`, sp.centerX, sp.centerY, sp, { kind: 'spinner', id: sp.id });
+  for (const ps of draft.pistons) pushBadge(`pi-${ps.id}`, ps.originX, ps.originY, ps, { kind: 'piston', id: ps.id });
+  for (const cb of draft.conveyorBelts) pushBadge(`cb-${cb.id}`, cb.x, cb.y, cb, { kind: 'conveyorBelt', id: cb.id });
+  for (const bp of draft.boostPads) pushBadge(`bp-${bp.id}`, bp.x, bp.y, bp, { kind: 'boostPad', id: bp.id });
+  for (const sb of draft.sawblades) pushBadge(`sw-${sb.id}`, sb.originX, sb.originY, sb, { kind: 'sawblade', id: sb.id });
+  for (const wz of draft.windZones) pushBadge(`wz-${wz.id}`, wz.x, wz.y, wz, { kind: 'windZone', id: wz.id });
+  for (const cw of draft.closingWalls) pushBadge(`cw-${cw.id}`, cw.originX, cw.originY, cw, { kind: 'closingWall', id: cw.id });
+  for (const lz of draft.lavaZones ?? []) pushBadge(`lz-${lz.id}`, lz.x, lz.y, lz, { kind: 'lavaZone', id: lz.id });
+  for (const bh of draft.blackHoles ?? []) pushBadge(`bh-${bh.id}`, bh.centerX, bh.centerY, bh, { kind: 'blackHole', id: bh.id });
+  for (const lb of draft.laserBeams ?? []) pushBadge(`lb-${lb.id}`, lb.originX, lb.originY, lb, { kind: 'laserBeam', id: lb.id });
+  for (const sdg of draft.suddenDeathGates ?? []) pushBadge(`sdg-${sdg.id}`, sdg.x, sdg.y, sdg, { kind: 'suddenDeathGate', id: sdg.id });
   draft.spawnZones.forEach((z, idx) => {
     pushBadge(
       `sz-${idx}`,
       (z.minX + z.maxX) * 0.5,
       (z.minY + z.maxY) * 0.5,
       z as { appearAtSec?: number; disappearAtSec?: number | null },
+      { kind: 'spawnZone', id: idx + 1 },
     );
   });
-  for (const fg of draft.finishGates) pushBadge(`fg-${fg.id}`, fg.x, fg.y, fg);
+  for (const fg of draft.finishGates) pushBadge(`fg-${fg.id}`, fg.x, fg.y, fg, { kind: 'finishGate', id: fg.id });
 
   const startHandleDrag = (
     e: ReactPointerEvent<SVGGElement | SVGCircleElement | SVGRectElement>,
@@ -302,41 +439,81 @@ export function StageEditorOverlay() {
     if (e.button !== 0) return;
 
     const pt = clientToWorld(e.clientX, e.clientY);
+
+    // Quick Test Drop: clicks spawn isolated sandbox marbles instead of selecting objects.
+    if (testDropActive) {
+      studioController.spawnTestDropBurst(pt.x, pt.y);
+      return;
+    }
+
     const tolM = Math.max(0.4, 10 / Math.max(1, tf.scale));
     const hit = hitTestStageObjects(draft, pt.x, pt.y, tolM);
 
     if (!hit) {
-      setSelectedRef(null);
-      return;
-    }
-
-    const hitGeom = getStageObjectGeometry(draft, hit);
-    if (!hitGeom) return;
-
-    e.currentTarget.setPointerCapture(e.pointerId);
-
-    // Guardrail #5: Atomic Shift+Drag Clone (beginGesture -> duplicate -> drag clone -> 1 Undo step)
-    if (e.shiftKey) {
-      beginGesture(true);
-      const dup = duplicateStageObject(draft, hit, 0);
-      const cloneRef = dup.selected ?? hit;
-      updateDraftTransient(dup.blueprint, cloneRef);
+      // Marquee selection on empty canvas (Shift keeps the existing selection).
+      e.currentTarget.setPointerCapture(e.pointerId);
+      if (!e.shiftKey) setSelection([]);
       dragRef.current = {
-        type: 'move',
-        ref: cloneRef,
-        offsetWorldX: pt.x - hitGeom.x,
-        offsetWorldY: pt.y - hitGeom.y,
+        type: 'marquee',
+        startWorldX: pt.x,
+        startWorldY: pt.y,
+        startCssX: pt.cssX,
+        startCssY: pt.cssY,
+        additive: e.shiftKey,
+        baseSelection: e.shiftKey ? [...selectedRefs] : [],
       };
       return;
     }
 
-    setSelectedRef(hit);
+    // Shift+Click toggles a single ref inside the multi-selection (no drag).
+    if (e.shiftKey) {
+      toggleSelectedRef(hit);
+      return;
+    }
+
+    const hitInSelection = containsRef(selectedRefs, hit);
+    const refs = hitInSelection ? [...selectedRefs] : [hit];
+    if (!hitInSelection) setSelection([hit], hit);
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    if (e.altKey) {
+      // Alt+Drag atomic clone: duplicates the current selection in place, then drags the copies.
+      beginGesture(true);
+      const dup = duplicateStageObjects(draft, refs, 0);
+      const copies = dup.selection;
+      const hitIndex = refs.findIndex((r) => r.kind === hit.kind && r.id === hit.id);
+      const anchor = copies[hitIndex] ?? copies[0] ?? hit;
+      updateDraftTransient(dup.blueprint, copies);
+      dragRef.current = {
+        type: 'groupMove',
+        refs: copies,
+        sourceRefs: refs,
+        anchor,
+        startWorldX: pt.x,
+        startWorldY: pt.y,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        baseline: dup.blueprint,
+        isClone: true,
+        moved: false,
+      };
+      return;
+    }
+
     beginGesture(true);
     dragRef.current = {
-      type: 'move',
-      ref: hit,
-      offsetWorldX: pt.x - hitGeom.x,
-      offsetWorldY: pt.y - hitGeom.y,
+      type: 'groupMove',
+      refs,
+      sourceRefs: refs,
+      anchor: hit,
+      startWorldX: pt.x,
+      startWorldY: pt.y,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      baseline: draft,
+      isClone: false,
+      moved: false,
     };
   };
 
@@ -361,6 +538,10 @@ export function StageEditorOverlay() {
     setCursorWorldPos({ x: displayX, y: displayY });
 
     if (!drag) {
+      if (testDropActive) {
+        setHoveredRef(null);
+        return;
+      }
       const tolM = Math.max(0.4, 10 / Math.max(1, tf.scale));
       const hit = hitTestStageObjects(draft, pt.x, pt.y, tolM);
       setHoveredRef((prev) => {
@@ -373,37 +554,52 @@ export function StageEditorOverlay() {
       return;
     }
 
-    const currentDraft = useStageEditorStore.getState().draftBlueprint;
+    if (drag.type === 'marquee') {
+      setMarquee({
+        x0: drag.startCssX,
+        y0: drag.startCssY,
+        x1: pt.cssX,
+        y1: pt.cssY,
+      });
+      return;
+    }
 
-    if (drag.type === 'move') {
-      const next = moveStageObject(
-        currentDraft,
-        drag.ref,
-        pt.x - drag.offsetWorldX,
-        pt.y - drag.offsetWorldY,
+    if (drag.type === 'groupMove') {
+      const dx = pt.x - drag.startWorldX;
+      const dy = pt.y - drag.startWorldY;
+      if (!drag.moved && Math.hypot(dx, dy) < 0.015) return;
+      drag.moved = true;
+      const next = moveStageObjects(
+        drag.baseline,
+        drag.refs,
+        dx,
+        dy,
         snapStepM,
+        drag.anchor,
       );
-      updateDraftTransient(next, drag.ref);
+      updateDraftTransient(next);
     } else if (drag.type === 'resize') {
+      const currentDraft = useStageEditorStore.getState().draftBlueprint;
       const dx = pt.x - drag.centerX;
       const dy = pt.y - drag.centerY;
       if (drag.isCircular) {
         const dist = Math.hypot(dx, dy);
         const next = resizeStageObject(currentDraft, drag.ref, dist * 2, dist * 2, snapStepM);
-        updateDraftTransient(next, drag.ref);
+        updateDraftTransient(next);
       } else {
         const cosNeg = Math.cos(-drag.angle);
         const sinNeg = Math.sin(-drag.angle);
         const lx = Math.abs(dx * cosNeg - dy * sinNeg);
         const ly = Math.abs(dx * sinNeg + dy * cosNeg);
         const next = resizeStageObject(currentDraft, drag.ref, lx * 2, ly * 2, snapStepM);
-        updateDraftTransient(next, drag.ref);
+        updateDraftTransient(next);
       }
     } else if (drag.type === 'rotate') {
+      const currentDraft = useStageEditorStore.getState().draftBlueprint;
       const angle = Math.atan2(pt.y - drag.centerY, pt.x - drag.centerX);
       const snapDeg = snapStepM > 0 ? 15 : 0;
       const next = rotateStageObject(currentDraft, drag.ref, angle, snapDeg);
-      updateDraftTransient(next, drag.ref);
+      updateDraftTransient(next);
     }
   };
 
@@ -414,9 +610,35 @@ export function StageEditorOverlay() {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     dragRef.current = null;
-    if (drag.type !== 'pan') {
-      commitGesture();
+
+    if (drag.type === 'pan') return;
+
+    if (drag.type === 'marquee') {
+      const pt = clientToWorld(e.clientX, e.clientY);
+      const movedPx = Math.hypot(pt.cssX - drag.startCssX, pt.cssY - drag.startCssY);
+      if (movedPx >= 4) {
+        const rect = {
+          minX: Math.min(drag.startWorldX, pt.x),
+          minY: Math.min(drag.startWorldY, pt.y),
+          maxX: Math.max(drag.startWorldX, pt.x),
+          maxY: Math.max(drag.startWorldY, pt.y),
+        };
+        const picked = refsInRect(useStageEditorStore.getState().draftBlueprint, rect);
+        const merged = drag.additive ? [...drag.baseSelection, ...picked] : picked;
+        setSelection(merged);
+      }
+      setMarquee(null);
+      return;
     }
+
+    if (drag.type === 'groupMove' && drag.isClone && !drag.moved) {
+      // Alt+click with no drag: discard the in-place copies and restore the source selection.
+      cancelGesture();
+      setSelection(drag.sourceRefs, drag.sourceRefs[0] ?? null);
+      return;
+    }
+
+    commitGesture();
   };
 
   const handlePointerCancel = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -426,6 +648,7 @@ export function StageEditorOverlay() {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     dragRef.current = null;
+    setMarquee(null);
     if (drag.type !== 'pan') {
       cancelGesture();
     }
@@ -447,8 +670,8 @@ export function StageEditorOverlay() {
       e.dataTransfer.getData('text/plain')) as StageObjectKind;
     if (!VALID_PALETTE_KINDS.has(rawKind)) return;
     const pt = clientToWorld(e.clientX, e.clientY);
-    const res = addStageObject(draft, rawKind, pt.x, pt.y, snapStepM);
-    applyEdit(res.blueprint, res.selected);
+    const res = addStageObjectWithMirror(draft, rawKind, pt.x, pt.y, snapStepM, mirrorXEnabled);
+    applyEdit(res.blueprint, res.selection.length > 0 ? res.selection : null);
   };
 
   // Compute grid lines inside arena bounds [0..W] x [0..H]
@@ -478,6 +701,19 @@ export function StageEditorOverlay() {
   const selDeg = selGeom ? (selGeom.angle * 180) / Math.PI : 0;
   const rotHandleDistPx = selGeom ? selW * 0.5 + 26 : 30;
 
+  const multiOutlines =
+    selectedRefs.length > 1
+      ? selectedRefs
+          .map((ref) => {
+            const g = getStageObjectGeometry(draft, ref);
+            return g ? { key: refKey(ref), ref, g } : null;
+          })
+          .filter((x): x is { key: string; ref: StageSelectionRef; g: StageObjectGeometry } => x !== null)
+      : [];
+  const groupBox = selectedRefs.length > 1 ? getGroupAabb(draft, selectedRefs) : null;
+  const groupTL = groupBox ? worldToCss(groupBox.minX, groupBox.minY) : null;
+  const groupBR = groupBox ? worldToCss(groupBox.maxX, groupBox.maxY) : null;
+
   const isHoverSameAsSelected =
     hoveredRef !== null &&
     selectedRef !== null &&
@@ -506,11 +742,30 @@ export function StageEditorOverlay() {
       className={`absolute inset-0 z-20 touch-none overflow-hidden select-none ${
         spacePressed
           ? 'cursor-grab active:cursor-grabbing'
-          : hoveredRef
-            ? 'cursor-pointer'
-            : 'cursor-default'
+          : testDropActive
+            ? 'cursor-crosshair'
+            : hoveredRef
+              ? 'cursor-pointer'
+              : 'cursor-default'
       }`}
     >
+      {testDropActive ? (
+        <div
+          data-testid="test-drop-hint"
+          className="pointer-events-none absolute left-3 top-3 z-10 flex items-center gap-2 rounded-md border border-emerald-500/50 bg-slate-950/85 px-2.5 py-1.5 font-mono text-[10px] text-emerald-200 shadow-lg backdrop-blur"
+        >
+          <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+          TEST DROP · click anywhere to drop marbles
+        </div>
+      ) : null}
+      {previewTimeSec !== null && !testDropActive ? (
+        <div
+          data-testid="preview-time-hint"
+          className="pointer-events-none absolute right-3 top-3 z-10 rounded-md border border-amber-500/50 bg-slate-950/85 px-2.5 py-1.5 font-mono text-[10px] text-amber-200 shadow-lg backdrop-blur"
+        >
+          PREVIEW t={previewTimeSec.toFixed(1)}s
+        </div>
+      ) : null}
       <svg
         width={tf.width}
         height={tf.height}
@@ -617,6 +872,56 @@ export function StageEditorOverlay() {
           className="pointer-events-none"
         />
 
+        {/* 1.5 Mirror-X Vertical Center Axis Guide (placement + drop symmetry) */}
+        {mirrorXEnabled ? (() => {
+          const axisX = worldToCss(draft.width * 0.5, 0).x;
+          return (
+            <g data-testid="mirror-axis-guide" className="pointer-events-none">
+              <rect
+                x={axisX - 1.25}
+                y={arenaTL.y}
+                width={2.5}
+                height={arenaCssH}
+                fill="#f472b6"
+                fillOpacity={0.22}
+              />
+              <line
+                x1={axisX}
+                y1={arenaTL.y}
+                x2={axisX}
+                y2={arenaBR.y}
+                stroke="#f472b6"
+                strokeOpacity={0.75}
+                strokeWidth={1.5}
+                strokeDasharray="8 5"
+              />
+              <rect
+                x={axisX - 34}
+                y={arenaTL.y + 4}
+                width={68}
+                height={14}
+                rx={3}
+                fill="#2a0a1c"
+                fillOpacity={0.9}
+                stroke="#f472b6"
+                strokeOpacity={0.7}
+                strokeWidth={1}
+              />
+              <text
+                x={axisX}
+                y={arenaTL.y + 14}
+                textAnchor="middle"
+                fill="#f9a8d4"
+                fontSize="8.5"
+                fontWeight="700"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                MIRROR X
+              </text>
+            </g>
+          );
+        })() : null}
+
         {/* 2. Always-Visible Dashed Cyan Spawn Zone Badges */}
         {draft.spawnZones.map((z, idx) => {
           const tl = worldToCss(z.minX, z.minY);
@@ -666,10 +971,44 @@ export function StageEditorOverlay() {
           );
         })}
 
+        {/* 2.4 Preview Time: fade objects before appear / after disappear (still clickable) */}
+        {previewTimeSec !== null
+          ? scheduleBadges.map((b) => {
+              if (!b.ref || !b.phase || b.phase === 'active' || b.phase === 'appearing') {
+                return null;
+              }
+              const geom = getStageObjectGeometry(draft, b.ref);
+              if (!geom) return null;
+              const center = worldToCss(geom.x, geom.y);
+              const style = PHASE_BADGE_STYLE[b.phase];
+              const fillOpacity = b.phase === 'telegraph' ? 0.18 : 0.58;
+              return (
+                <OutlineShape
+                  key={`sched-scrim-${b.key}`}
+                  geom={geom}
+                  cx={center.x}
+                  cy={center.y}
+                  scale={tf.scale}
+                  stroke={style.stroke}
+                  strokeOpacity={0.85}
+                  fillOpacity={fillOpacity}
+                  dash="5 3"
+                  pad={0}
+                />
+              );
+            })
+          : null}
+
         {/* 2.5 Schedule / Timing badges for every scheduled object (edit-mode only) */}
         {scheduleBadges.map((b) => {
           const p = worldToCss(b.xM, b.yM);
-          const chipW = Math.max(34, b.label.length * 7.2 + 16);
+          const phaseSuffix =
+            b.phase && b.phase !== 'active' ? ` ${b.phase.toUpperCase()}` : '';
+          const fullLabel = `${b.label}${phaseSuffix}`;
+          const chipW = Math.max(34, fullLabel.length * 6.6 + 16);
+          const style = b.phase
+            ? PHASE_BADGE_STYLE[b.phase]
+            : { fill: '#1a1206', stroke: '#f59e0b', dot: '#fbbf24', text: '#fcd34d' };
           return (
             <g key={b.key} className="pointer-events-none" data-testid={`schedule-badge-${b.key}`}>
               <rect
@@ -678,22 +1017,22 @@ export function StageEditorOverlay() {
                 width={chipW}
                 height={15}
                 rx={3}
-                fill="#1a1206"
-                fillOpacity={0.9}
-                stroke="#f59e0b"
-                strokeOpacity={0.65}
+                fill={style.fill}
+                fillOpacity={0.92}
+                stroke={style.stroke}
+                strokeOpacity={0.75}
                 strokeWidth={1}
               />
-              <circle cx={p.x - chipW * 0.5 + 6.5} cy={p.y - 14.5} r={2.2} fill="#fbbf24" />
+              <circle cx={p.x - chipW * 0.5 + 6.5} cy={p.y - 14.5} r={2.2} fill={style.dot} />
               <text
                 x={p.x - chipW * 0.5 + 11}
                 y={p.y - 11.5}
-                fill="#fcd34d"
-                fontSize="9"
+                fill={style.text}
+                fontSize="8.5"
                 fontWeight="700"
                 fontFamily="JetBrains Mono, monospace"
               >
-                {b.label}
+                {fullLabel}
               </text>
             </g>
           );
@@ -733,6 +1072,65 @@ export function StageEditorOverlay() {
                 strokeDasharray="4 3"
               />
             )}
+          </g>
+        ) : null}
+
+        {/* 3.5 Multi-Selection Outlines + Group AABB (non-primary members) */}
+        {multiOutlines.map(({ key, ref, g }) => {
+          if (
+            selectedRef !== null &&
+            selectedRef.kind === ref.kind &&
+            selectedRef.id === ref.id
+          ) {
+            return null;
+          }
+          const c = worldToCss(g.x, g.y);
+          return (
+            <OutlineShape
+              key={`multi-${key}`}
+              geom={g}
+              cx={c.x}
+              cy={c.y}
+              scale={tf.scale}
+              stroke="#22d3ee"
+              strokeOpacity={0.8}
+              fillOpacity={0.05}
+              pad={2}
+            />
+          );
+        })}
+        {groupTL && groupBR ? (
+          <g data-testid="multi-selection-bounds" className="pointer-events-none">
+            <rect
+              x={groupTL.x - 3}
+              y={groupTL.y - 3}
+              width={Math.max(6, groupBR.x - groupTL.x) + 6}
+              height={Math.max(6, groupBR.y - groupTL.y) + 6}
+              rx={4}
+              fill="none"
+              stroke="#22d3ee"
+              strokeOpacity={0.75}
+              strokeWidth={1.25}
+              strokeDasharray="7 4"
+            />
+          </g>
+        ) : null}
+
+        {/* 3.6 Drag Marquee Selection Box */}
+        {marquee ? (
+          <g data-testid="selection-marquee" className="pointer-events-none">
+            <rect
+              x={Math.min(marquee.x0, marquee.x1)}
+              y={Math.min(marquee.y0, marquee.y1)}
+              width={Math.abs(marquee.x1 - marquee.x0)}
+              height={Math.abs(marquee.y1 - marquee.y0)}
+              fill="#22d3ee"
+              fillOpacity={0.08}
+              stroke="#22d3ee"
+              strokeOpacity={0.85}
+              strokeWidth={1.25}
+              strokeDasharray="5 3"
+            />
           </g>
         ) : null}
 

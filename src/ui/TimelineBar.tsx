@@ -362,7 +362,8 @@ export function TimelineBar() {
               Stage Editor Shortcuts
             </span>
             <span className="font-mono text-[11px] text-text-secondary">
-              Drag: Move · Shift+Drag: Clone · Space+Drag: Pan · Wheel: Zoom · G: Snap · R: Rotate ·
+              Drag: Move · Alt+Drag: Clone · Shift+Click: Multi · Space+Drag: Pan · Wheel:
+              Zoom · G: Snap · R: Rotate ·
               Del: Delete · Ctrl+Z/Y · F: Fit
             </span>
           </div>

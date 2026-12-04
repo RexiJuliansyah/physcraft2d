@@ -10,12 +10,14 @@ import {
   FilePlus2,
   Grid,
   Magnet,
+  MoveHorizontal,
   PanelLeft,
   PanelRight,
   Play,
   Redo2,
   RotateCcw,
   Sparkles,
+  Timer,
   Undo2,
   Upload,
   Volume2,
@@ -28,7 +30,7 @@ import { listStageObjects, resizeArenaBounds } from '../editor/stageEditorOps';
 import type { ObstaclePresetId } from '../engine/types';
 import { EXPORT_PROFILES, isWebCodecsAvailable } from '../export/ExportProfiles';
 import { OBSTACLE_PRESETS } from '../obstacles/ObstaclePresets';
-import { useStageEditorStore } from '../store/stageEditorStore';
+import { PREVIEW_TIME_MIN_MAX_SEC, useStageEditorStore } from '../store/stageEditorStore';
 import { useStudioStore } from '../store/studioStore';
 
 function formatSimTime(sec: number): string {
@@ -151,10 +153,16 @@ export function TopBar() {
   const draftBlueprint = useStageEditorStore((s) => s.draftBlueprint);
   const snapStepM = useStageEditorStore((s) => s.snapStepM);
   const gridEnabled = useStageEditorStore((s) => s.gridEnabled);
+  const mirrorXEnabled = useStageEditorStore((s) => s.mirrorXEnabled);
+  const testDropActive = useStageEditorStore((s) => s.testDropActive);
+  const previewTimeSec = useStageEditorStore((s) => s.previewTimeSec);
   const undoCount = useStageEditorStore((s) => s.undoStack.length);
   const redoCount = useStageEditorStore((s) => s.redoStack.length);
   const cycleSnapStep = useStageEditorStore((s) => s.cycleSnapStep);
   const setGridEnabled = useStageEditorStore((s) => s.setGridEnabled);
+  const setMirrorXEnabled = useStageEditorStore((s) => s.setMirrorXEnabled);
+  const setTestDropActive = useStageEditorStore((s) => s.setTestDropActive);
+  const setPreviewTimeSec = useStageEditorStore((s) => s.setPreviewTimeSec);
   const setJsonModalOpen = useStageEditorStore((s) => s.setJsonModalOpen);
   const applyEdit = useStageEditorStore((s) => s.applyEdit);
   const undo = useStageEditorStore((s) => s.undo);
@@ -682,6 +690,87 @@ export function TopBar() {
               <Grid className="h-3 w-3 text-accent-cyan" />
               <span>Grid {gridEnabled ? 'ON' : 'OFF'}</span>
             </button>
+
+            {/* Mirror-X Symmetry Placement Toggle */}
+            <button
+              type="button"
+              data-testid="editor-mirror-btn"
+              aria-pressed={mirrorXEnabled}
+              onClick={() => {
+                setMirrorXEnabled(!mirrorXEnabled);
+              }}
+              title="Mirror new placements about the vertical arena center axis"
+              className={`flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors ${
+                mirrorXEnabled
+                  ? 'border-pink-400/55 bg-pink-500/15 text-pink-200 hover:bg-pink-500/25'
+                  : 'border-border-subtle bg-bg-card text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
+              }`}
+            >
+              <MoveHorizontal className="h-3 w-3" />
+              <span>Mirror X</span>
+            </button>
+
+            {/* Isolated Quick Test Drop Toggle */}
+            <button
+              type="button"
+              data-testid="editor-testdrop-btn"
+              aria-pressed={testDropActive}
+              onClick={() => {
+                setTestDropActive(!testDropActive);
+              }}
+              title="Quick Test Drop — click canvas to drop isolated physics marbles"
+              className={`flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium transition-colors ${
+                testDropActive
+                  ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                  : 'border-border-subtle bg-bg-card text-text-secondary hover:bg-bg-elevated hover:text-text-primary'
+              }`}
+            >
+              <Crosshair className="h-3 w-3" />
+              <span>Test Drop</span>
+            </button>
+
+            {/* Schedule Preview Time Scrubber */}
+            <div
+              data-testid="editor-preview-time"
+              className={`flex h-6 items-center gap-1.5 rounded-md border px-2 font-mono text-[11px] transition-colors ${
+                previewTimeSec !== null
+                  ? 'border-amber-400/55 bg-amber-500/15 text-amber-200'
+                  : 'border-border-subtle bg-bg-card text-text-secondary'
+              }`}
+              title="Scrub object schedules without running physics"
+            >
+              <Timer className="h-3 w-3" />
+              <input
+                type="range"
+                data-testid="editor-preview-time-slider"
+                aria-label="Schedule preview time seconds"
+                min={0}
+                max={PREVIEW_TIME_MIN_MAX_SEC}
+                step={0.5}
+                value={previewTimeSec ?? 0}
+                onChange={(e) => {
+                  setPreviewTimeSec(Number(e.target.value));
+                }}
+                className="h-1 w-20 cursor-pointer accent-amber-400"
+              />
+              <span className="w-11 text-right tabular-nums">
+                {previewTimeSec === null ? 'LIVE' : `${previewTimeSec.toFixed(1)}s`}
+              </span>
+              {previewTimeSec !== null ? (
+                <button
+                  type="button"
+                  data-testid="editor-preview-time-reset"
+                  onClick={() => {
+                    setPreviewTimeSec(null);
+                  }}
+                  title="Disable preview time (show all objects active)"
+                  aria-label="Disable schedule preview time"
+                  className="rounded px-0.5 text-[11px] leading-none text-amber-300 hover:text-white"
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
 
             {/* Clone Preset Dropdown */}
             <select

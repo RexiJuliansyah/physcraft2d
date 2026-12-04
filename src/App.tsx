@@ -1,8 +1,11 @@
 import { useEffect } from 'react';
 import { studioController } from './controller/StudioController';
 import {
-  deleteStageObject,
-  duplicateStageObject,
+  allStageRefs,
+  deleteStageObjects,
+  duplicateStageObjects,
+} from './editor/stageEditorBatchOps';
+import {
   getStageObjectGeometry,
   rotateStageObject,
 } from './editor/stageEditorOps';
@@ -112,10 +115,22 @@ export function App() {
         }
         if (mod && (e.key === 'd' || e.key === 'D')) {
           e.preventDefault();
-          if (editor.selectedRef) {
-            const res = duplicateStageObject(editor.draftBlueprint, editor.selectedRef, 2.0);
-            editor.applyEdit(res.blueprint, res.selected);
+          const refs =
+            editor.selectedRefs.length > 0
+              ? editor.selectedRefs
+              : editor.selectedRef
+                ? [editor.selectedRef]
+                : [];
+          if (refs.length > 0) {
+            const res = duplicateStageObjects(editor.draftBlueprint, refs, 2.0);
+            editor.applyEdit(res.blueprint, res.selection);
           }
+          return;
+        }
+        if (mod && (e.key === 'a' || e.key === 'A')) {
+          e.preventDefault();
+          const refs = allStageRefs(editor.draftBlueprint);
+          editor.setSelection(refs, refs[0] ?? null);
           return;
         }
         if (mod || e.altKey) return;
@@ -129,12 +144,18 @@ export function App() {
         if (e.key === 'Escape') {
           e.preventDefault();
           if (editor.isCanvasDragging) editor.cancelGesture();
+          else if (editor.testDropActive) editor.setTestDropActive(false);
           else editor.setSelectedRef(null);
         } else if (e.key === 'Delete' || e.key === 'Backspace') {
-          if (editor.selectedRef) {
+          const refs =
+            editor.selectedRefs.length > 0
+              ? editor.selectedRefs
+              : editor.selectedRef
+                ? [editor.selectedRef]
+                : [];
+          if (refs.length > 0) {
             e.preventDefault();
-            const res = deleteStageObject(editor.draftBlueprint, editor.selectedRef);
-            editor.applyEdit(res.blueprint, res.selected);
+            editor.applyEdit(deleteStageObjects(editor.draftBlueprint, refs), null);
           }
         } else if (e.key === 'g' || e.key === 'G') {
           e.preventDefault();

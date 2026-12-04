@@ -3,6 +3,7 @@ import { ProceduralAudioEngine } from '../audio/ProceduralAudioEngine';
 import { AutoDirectorCamera } from '../camera/AutoDirectorCamera';
 import { suggestZoomBoxes } from '../camera/ZoomBoxSuggester';
 import { buildEditorPreviewView } from '../editor/stageEditorOps';
+import { TestDropSandbox } from '../editor/TestDropSandbox';
 import {
   CAMERA_LIMITS,
   FIXED_DT,
@@ -126,6 +127,7 @@ class StudioControllerImpl {
   private unsubscribeEditorStore: (() => void) | null = null;
   private unsubscribeEngineEvents: (() => void)[] = [];
   private editorPreviewView: SimulationView | null = null;
+  private testDropSandbox: TestDropSandbox | null = null;
   private exploreCamera: { panX: number; panY: number; zoom: number } | null = null;
   private hasFittedEditorOnce = false;
   private rafId: number | null = null;
@@ -319,6 +321,9 @@ class StudioControllerImpl {
     // Subscribe to Stage Editor store for zero-WASM tick-0 preview & camera sync
     this.unsubscribeEditorStore = useStageEditorStore.subscribe((curr, prev) => {
       if (!this.renderer || this.exportAbort !== null) return;
+      if (curr.testDropActive !== prev.testDropActive) {
+        if (!curr.testDropActive) this.disposeTestDropSandbox();
+      }
       if (curr.studioMode !== 'editor') return;
 
       const cameraChanged =
@@ -357,6 +362,7 @@ class StudioControllerImpl {
   unmount(): void {
     this.mountGeneration += 1;
     this.bgRequestSeq += 1;
+    this.disposeTestDropSandbox(false);
     this.clearPrebakeDebounce();
     this.prebaker.dispose();
     this.cancelActiveSeek(false);
@@ -904,6 +910,7 @@ class StudioControllerImpl {
       this.enterEditorVisuals();
     } else {
       editorStore.setStudioMode('simulate');
+      this.disposeTestDropSandbox(false);
       this.exitEditorVisuals();
     }
   }
@@ -923,6 +930,7 @@ class StudioControllerImpl {
 
     editorStore.commitGesture();
     useStudioStore.getState().setCustomStage(sanitized, true);
+    this.disposeTestDropSandbox(false);
     editorStore.setStudioMode('simulate');
     this.renderer?.exitEditorScene();
     this.editorPreviewView = null;
@@ -1152,6 +1160,8 @@ class StudioControllerImpl {
 
   private refreshEditorPreview(blueprint: StageBlueprint): void {
     if (!this.renderer) return;
+    // Every draft mutation invalidates the isolated Test Drop world (never reuse stale geometry).
+    this.disposeTestDropSandbox(false);
     const preview = buildEditorPreviewView(blueprint);
     this.editorPreviewView = preview;
     const s = useStageEditorStore.getState();
@@ -1174,11 +1184,74 @@ class StudioControllerImpl {
   }
 
   // ---------------------------------------------------------------------------
+  // Stage Editor Quick Test Drop (isolated sandbox; deterministic engine untouched)
+  // ---------------------------------------------------------------------------
+  /**
+   * Spawns a fixed-spiral marble burst in the isolated Test Drop sandbox.
+   * Never steps `SimulationEngine`, consumes PRNG state, or touches `ScrubCache`.
+   */
+  spawnTestDropBurst(worldX: number, worldY: number): void {
+    const s = useStageEditorStore.getState();
+    if (s.studioMode !== 'editor' || !s.testDropActive) return;
+    const sandbox = this.ensureTestDropSandbox();
+    if (!sandbox) return;
+    sandbox.spawnBurst(worldX, worldY);
+    this.renderer?.syncTestDropMarbles(sandbox.snapshot());
+    if (this.renderer && this.editorPreviewView) {
+      this.renderer.renderEditorFrame(this.editorPreviewView);
+    }
+  }
+
+  /** Clears only sandbox marbles (keeps the world ready for the next burst). */
+  clearTestDropMarbles(): void {
+    this.testDropSandbox?.clearMarbles();
+    this.renderer?.clearTestDropMarbles();
+    if (this.renderer && this.editorPreviewView) {
+      this.renderer.renderEditorFrame(this.editorPreviewView);
+    }
+  }
+
+  private ensureTestDropSandbox(): TestDropSandbox | null {
+    if (this.testDropSandbox && !this.testDropSandbox.isDisposed) return this.testDropSandbox;
+    const s = useStageEditorStore.getState();
+    if (s.studioMode !== 'editor' || !s.testDropActive) return null;
+    const gravity = useStudioStore.getState().simConfig.gravity;
+    this.testDropSandbox = new TestDropSandbox(s.draftBlueprint, gravity);
+    return this.testDropSandbox;
+  }
+
+  private disposeTestDropSandbox(redraw = true): void {
+    this.testDropSandbox?.dispose();
+    this.testDropSandbox = null;
+    this.renderer?.clearTestDropMarbles();
+    if (
+      redraw &&
+      this.renderer &&
+      this.editorPreviewView &&
+      useStageEditorStore.getState().studioMode === 'editor'
+    ) {
+      this.renderer.renderEditorFrame(this.editorPreviewView);
+    }
+  }
+
+  /** Advances the sandbox at a fixed 60 Hz and redraws only while Test Drop mode is active. */
+  private stepTestDropEditorFrame(dtRenderSec: number): void {
+    const sandbox = this.testDropSandbox;
+    if (!sandbox || sandbox.isDisposed || !this.renderer) return;
+    sandbox.advance(dtRenderSec);
+    this.renderer.syncTestDropMarbles(sandbox.snapshot());
+    if (this.editorPreviewView) {
+      this.renderer.renderEditorFrame(this.editorPreviewView);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Offline YouTube MP4 Export Orchestration (Milestone 4)
   // ---------------------------------------------------------------------------
   openExportModal(): void {
     const store = useStudioStore.getState();
     if (store.isHuntingSeeds) return;
+    this.disposeTestDropSandbox(false);
     if (this.exploreCamera !== null) {
       this.resetSimulateExploreCamera();
     }
@@ -1232,6 +1305,7 @@ class StudioControllerImpl {
       return;
     }
 
+    this.disposeTestDropSandbox(false);
     const store = useStudioStore.getState();
     const prevRunState: RunState = this.runState === 'exporting' ? 'running' : this.runState;
     const previewAspect = store.aspectRatio;
@@ -1427,6 +1501,7 @@ class StudioControllerImpl {
       return;
     }
 
+    this.disposeTestDropSandbox(false);
     const store = useStudioStore.getState();
     const prevRunState: RunState = this.runState;
     const liveEngine = this.engine;
@@ -2121,6 +2196,9 @@ class StudioControllerImpl {
     // Stage Editor mode: never step physics or play rumble while editing
     if (useStageEditorStore.getState().studioMode === 'editor') {
       this.audio?.updateRumble(false, 0, 0, false);
+      if (useStageEditorStore.getState().testDropActive) {
+        this.stepTestDropEditorFrame(dtRenderSec);
+      }
       return;
     }
 

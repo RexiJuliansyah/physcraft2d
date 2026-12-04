@@ -21,6 +21,7 @@ import { CreatureLayer } from './CreatureLayer';
 import { SparkPool } from './SparkPool';
 import { HazardLayer } from './HazardLayer';
 import { HudOverlayLayer } from './HudOverlayLayer';
+import { TestDropLayer } from './TestDropLayer';
 import {
   ScreenShakeController,
   computeEliminationShakeTrauma,
@@ -91,6 +92,7 @@ export class PixiRenderer {
   private readonly sparks = new SparkPool();
   private readonly hazards = new HazardLayer();
   private readonly hud = new HudOverlayLayer();
+  private readonly testDrop = new TestDropLayer();
 
   private initialized = false;
   private disposed = false;
@@ -157,6 +159,7 @@ export class PixiRenderer {
       this.creatures.container,
       this.sparks.container,
       this.hazards.container,
+      this.testDrop.container,
     );
     this.hudContainer.addChild(this.hud.container);
     this.app.stage.addChild(
@@ -199,6 +202,7 @@ export class PixiRenderer {
   /** Bind a fresh simulation run (after engine reset). Always restores HUD & creatures cleanly. */
   setScene(scene: SimulationView, camera: AutoDirectorCamera): void {
     this.exitEditorScene();
+    this.testDrop.clear();
     this.exploreCamera = null;
     this.scene = scene;
     this.camera = camera;
@@ -225,6 +229,7 @@ export class PixiRenderer {
     if (!this.initialized || this.disposed) return;
     this.editorModeActive = true;
     this.editorPreviewView = previewView;
+    this.testDrop.clear();
     this.hudContainer.visible = false;
     this.creatures.container.visible = false;
     this.trails.container.visible = false;
@@ -285,11 +290,24 @@ export class PixiRenderer {
     this.app.renderer.render(this.app.stage);
   }
 
+  /** Draws isolated Stage-Editor Test Drop marbles (world meters) above the editor scene. */
+  syncTestDropMarbles(
+    marbles: readonly { readonly id: number; readonly x: number; readonly y: number; readonly radius: number }[],
+  ): void {
+    this.testDrop.sync(marbles);
+  }
+
+  /** Clears the Test Drop marble layer without touching the editor scene. */
+  clearTestDropMarbles(): void {
+    this.testDrop.clear();
+  }
+
   /** Exits Stage Editor mode cleanly, restoring HUD, creatures, trails, and sparks. */
   exitEditorScene(): void {
     this.editorModeActive = false;
     this.editorPreviewView = null;
     this.editorCamera = null;
+    this.testDrop.clear();
     this.obstacles.setEditorScheduleOverride(false);
     this.hazards.setEditorScheduleOverride(false);
     this.hudContainer.visible = true;

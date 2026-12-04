@@ -25,11 +25,11 @@ import {
 } from 'lucide-react';
 import { studioController } from '../controller/StudioController';
 import {
-  addStageObject,
   resizeArenaBounds,
   updateStageGlobalRules,
   type StageObjectKind,
 } from '../editor/stageEditorOps';
+import { addStageObjectWithMirror } from '../editor/stageEditorBatchOps';
 import { PIXELS_PER_METER, STAGE_LIMITS } from '../engine/constants';
 import type {
   StageGlobalRulesSpec,
@@ -108,6 +108,7 @@ export function StagePalettePanel() {
 
   const draft = useStageEditorStore((s) => s.draftBlueprint);
   const selectedRef = useStageEditorStore((s) => s.selectedRef);
+  const mirrorXEnabled = useStageEditorStore((s) => s.mirrorXEnabled);
   const snapStepM = useStageEditorStore((s) => s.snapStepM);
   const editorPanX = useStageEditorStore((s) => s.editorPanX);
   const editorPanY = useStageEditorStore((s) => s.editorPanY);
@@ -182,8 +183,15 @@ export function StagePalettePanel() {
   const handleQuickPlace = (kind: StageObjectKind) => {
     const centerX = editorPanX / PIXELS_PER_METER;
     const centerY = editorPanY / PIXELS_PER_METER;
-    const res = addStageObject(draft, kind, centerX, centerY, snapStepM);
-    applyEdit(res.blueprint, res.selected);
+    const res = addStageObjectWithMirror(
+      draft,
+      kind,
+      centerX,
+      centerY,
+      snapStepM,
+      mirrorXEnabled,
+    );
+    applyEdit(res.blueprint, res.selection.length > 0 ? res.selection : res.selected);
   };
 
   const handleDragStart = (e: ReactDragEvent<HTMLButtonElement>, kind: StageObjectKind) => {

@@ -19,6 +19,37 @@ export const EDITOR_HISTORY_CAP = 50;
 export const EDITOR_ZOOM_MIN = 0.25;
 export const EDITOR_ZOOM_MAX = 3.0;
 
+/** A single primary ref, a multi-selection list (first item = primary), or null to clear. */
+export type EditorSelectionInput = StageSelectionRef | readonly StageSelectionRef[] | null;
+
+/** Upper bound of the Edit-Mode Preview Time slider (seconds). */
+export const PREVIEW_TIME_MIN_MAX_SEC = 120;
+
+function resolveSelection(input: EditorSelectionInput): {
+  selectedRef: StageSelectionRef | null;
+  selectedRefs: StageSelectionRef[];
+} {
+  if (input === null) return { selectedRef: null, selectedRefs: [] };
+  if (Array.isArray(input)) {
+    const list = dedupeRefs(input as readonly StageSelectionRef[]);
+    return { selectedRef: list[0] ?? null, selectedRefs: list };
+  }
+  const ref = input as StageSelectionRef;
+  return { selectedRef: ref, selectedRefs: [ref] };
+}
+
+function dedupeRefs(list: readonly StageSelectionRef[]): StageSelectionRef[] {
+  const seen = new Set<string>();
+  const out: StageSelectionRef[] = [];
+  for (const r of list) {
+    const k = `${r.kind}:${r.id}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(r);
+  }
+  return out;
+}
+
 export interface EditorCursorPos {
   readonly x: number;
   readonly y: number;
@@ -57,7 +88,16 @@ function blueprintsEqual(a: StageBlueprint, b: StageBlueprint): boolean {
 export interface StageEditorState {
   studioMode: StudioMode;
   draftBlueprint: StageBlueprint;
+  /** Primary selection (drives the single-object Inspector & transform gizmo). */
   selectedRef: StageSelectionRef | null;
+  /** Full multi-selection (always contains selectedRef when non-null). */
+  selectedRefs: StageSelectionRef[];
+  /** Mirror / Symmetry placement about the vertical arena center axis. */
+  mirrorXEnabled: boolean;
+  /** Quick Test-Drop mode: canvas clicks spawn isolated sandbox marbles instead of selecting. */
+  testDropActive: boolean;
+  /** Edit-Mode schedule preview time in seconds (null = show every object fully active). */
+  previewTimeSec: number | null;
   snapStepM: EditorSnapStep;
   gridEnabled: boolean;
   /** Canvas-pixels per world-pixel zoom in Editor mode (clamped 0.25–3.0). */
@@ -79,6 +119,13 @@ export interface StageEditorState {
   // ---- Actions ----
   setStudioMode: (mode: StudioMode) => void;
   setSelectedRef: (ref: StageSelectionRef | null) => void;
+  /** Replaces the multi-selection; primary defaults to the first ref. */
+  setSelection: (refs: readonly StageSelectionRef[], primary?: StageSelectionRef | null) => void;
+  /** Shift+Click toggle of a single ref within the multi-selection. */
+  toggleSelectedRef: (ref: StageSelectionRef) => void;
+  setMirrorXEnabled: (on: boolean) => void;
+  setTestDropActive: (on: boolean) => void;
+  setPreviewTimeSec: (t: number | null) => void;
   setSnapStepM: (step: EditorSnapStep) => void;
   cycleSnapStep: () => void;
   setGridEnabled: (enabled: boolean) => void;
@@ -89,13 +136,13 @@ export interface StageEditorState {
   /** Starts an atomic gesture (slider drag or canvas pointer drag); captures baseline once. */
   beginGesture: (isCanvasDrag?: boolean) => void;
   /** Live transient draft update during drag/slider move (zero undo stack flooding). */
-  updateDraftTransient: (next: StageBlueprint, nextSelected?: StageSelectionRef | null) => void;
+  updateDraftTransient: (next: StageBlueprint, nextSelected?: EditorSelectionInput) => void;
   /** Commits gesture as at most 1 Undo entry (if draft changed) and clears redoStack. */
   commitGesture: () => void;
   /** Cancels an active gesture, restoring the baseline draft cleanly. */
   cancelGesture: () => void;
   /** Discrete single-action edit (pushes 1 Undo snapshot immediately & clears redoStack). */
-  applyEdit: (next: StageBlueprint, nextSelected?: StageSelectionRef | null) => void;
+  applyEdit: (next: StageBlueprint, nextSelected?: EditorSelectionInput) => void;
   undo: () => void;
   redo: () => void;
 }
@@ -106,6 +153,10 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
   studioMode: 'simulate',
   draftBlueprint: initialDraft,
   selectedRef: null,
+  selectedRefs: [],
+  mirrorXEnabled: false,
+  testDropActive: false,
+  previewTimeSec: null,
   snapStepM: 1.0,
   gridEnabled: true,
   editorZoom: 0.55,
@@ -125,11 +176,53 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
       gestureBaseline: null,
       cursorWorldPos: studioMode === 'editor' ? s.cursorWorldPos : null,
       jsonModalOpen: studioMode === 'editor' ? s.jsonModalOpen : false,
+      testDropActive: studioMode === 'editor' ? s.testDropActive : false,
     }));
   },
 
   setSelectedRef: (selectedRef) => {
-    set({ selectedRef });
+    set(resolveSelection(selectedRef));
+  },
+
+  setSelection: (refs, primary) => {
+    const res = resolveSelection(refs);
+    const p =
+      primary !== undefined && primary !== null &&
+      res.selectedRefs.some((r) => r.kind === primary.kind && r.id === primary.id)
+        ? primary
+        : res.selectedRef;
+    set({ selectedRefs: res.selectedRefs, selectedRef: p });
+  },
+
+  toggleSelectedRef: (ref) => {
+    set((s) => {
+      const has = s.selectedRefs.some((r) => r.kind === ref.kind && r.id === ref.id);
+      if (has) {
+        const list = s.selectedRefs.filter((r) => !(r.kind === ref.kind && r.id === ref.id));
+        const primaryRemoved =
+          s.selectedRef !== null && s.selectedRef.kind === ref.kind && s.selectedRef.id === ref.id;
+        return {
+          selectedRefs: list,
+          selectedRef: primaryRemoved ? (list[list.length - 1] ?? null) : s.selectedRef,
+        };
+      }
+      return { selectedRefs: [...s.selectedRefs, ref], selectedRef: ref };
+    });
+  },
+
+  setMirrorXEnabled: (mirrorXEnabled) => {
+    set({ mirrorXEnabled });
+  },
+
+  setTestDropActive: (testDropActive) => {
+    set({ testDropActive });
+  },
+
+  setPreviewTimeSec: (t) => {
+    set({
+      previewTimeSec:
+        t === null || !Number.isFinite(t) ? null : Math.max(0, Math.round(t * 10) / 10),
+    });
   },
 
   setSnapStepM: (snapStepM) => {
@@ -182,7 +275,9 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
   updateDraftTransient: (next, nextSelected) => {
     set((s) => ({
       draftBlueprint: next,
-      selectedRef: nextSelected !== undefined ? nextSelected : s.selectedRef,
+      ...(nextSelected !== undefined
+        ? resolveSelection(nextSelected)
+        : { selectedRef: s.selectedRef, selectedRefs: s.selectedRefs }),
     }));
   },
 
@@ -223,9 +318,7 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
     set((s) => {
       const changed = !blueprintsEqual(s.draftBlueprint, next);
       if (!changed) {
-        return {
-          selectedRef: nextSelected !== undefined ? nextSelected : s.selectedRef,
-        };
+        return nextSelected !== undefined ? resolveSelection(nextSelected) : {};
       }
       const nextUndo = [...s.undoStack, cloneStageBlueprint(s.draftBlueprint)];
       if (nextUndo.length > EDITOR_HISTORY_CAP) {
@@ -233,7 +326,9 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
       }
       return {
         draftBlueprint: next,
-        selectedRef: nextSelected !== undefined ? nextSelected : s.selectedRef,
+        ...(nextSelected !== undefined
+          ? resolveSelection(nextSelected)
+          : { selectedRef: s.selectedRef, selectedRefs: s.selectedRefs }),
         undoStack: nextUndo,
         redoStack: [],
         gestureBaseline: null,
@@ -254,6 +349,7 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
       return {
         draftBlueprint: previous,
         selectedRef: null,
+        selectedRefs: [],
         undoStack: nextUndo,
         redoStack: nextRedo,
         gestureBaseline: null,
@@ -274,6 +370,7 @@ export const useStageEditorStore = create<StageEditorState>((set) => ({
       return {
         draftBlueprint: restored,
         selectedRef: null,
+        selectedRefs: [],
         undoStack: nextUndo,
         redoStack: nextRedo,
         gestureBaseline: null,
