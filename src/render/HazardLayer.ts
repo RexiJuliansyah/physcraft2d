@@ -3579,6 +3579,10 @@ export class HazardLayer {
         (z.active ? 1.0 : 0.34) * this.scheduleGhostAlpha(zSched, z, visualSimTime);
       const isRisingUp = z.mode === 'rising' && z.direction === 'up';
       const isRisingRight = z.mode === 'rising' && z.direction === 'right';
+      // The magma shader insets its visible crest by WAVE_MARGIN_PX from the quad's advancing
+      // edge, so the quad must extend that far past the lethal AABB edge for the rendered
+      // surface to coincide with the collider (instead of floating ~0.7 m inside it).
+      const crestRight = z.direction === 'right';
 
       if (is25d) {
         slot.sciFiRoot.visible = true;
@@ -3594,19 +3598,26 @@ export class HazardLayer {
         const magmaUniforms = this.lzMagmaUniforms[i];
         if (magmaMesh && magmaUniforms) {
           // Classic GLSL fBm magma surface (same procedural look as the Rising Lava rule);
-          // crest band leads along the zone's advancing edge (top for 'up', right for 'right')
+          // crest band leads along the zone's advancing edge (top for 'up', right for 'right').
+          // Extend the quad by WAVE_MARGIN_PX past that edge so the shader's surface inset
+          // lands exactly on the lethal AABB boundary.
           slot.magmaTile.visible = false;
           magmaMesh.visible = true;
-          magmaMesh.position.set(-halfW, -halfH);
-          magmaMesh.scale.set(wPx, hPx);
+          if (crestRight) {
+            magmaMesh.position.set(-halfW, -halfH);
+            magmaMesh.scale.set(wPx + WAVE_MARGIN_PX, hPx);
+          } else {
+            magmaMesh.position.set(-halfW, -halfH - WAVE_MARGIN_PX);
+            magmaMesh.scale.set(wPx, hPx + WAVE_MARGIN_PX);
+          }
           const u = magmaUniforms.uniforms as unknown as LavaUniformValues;
           u.uTime = visualSimTime;
           u.uStage = z.mode === 'rising' ? 1.5 : 1.0;
-          u.uDirection = z.direction === 'right' ? 1 : 0;
-          u.uOrigin[0] = cxPx - halfW;
-          u.uOrigin[1] = cyPx - halfH;
-          u.uSize[0] = wPx;
-          u.uSize[1] = hPx;
+          u.uDirection = crestRight ? 1 : 0;
+          u.uOrigin[0] = cxPx + magmaMesh.position.x;
+          u.uOrigin[1] = cyPx + magmaMesh.position.y;
+          u.uSize[0] = magmaMesh.scale.x;
+          u.uSize[1] = magmaMesh.scale.y;
         } else {
           // Shader fallback: tileable baked magma crust texture
           slot.magmaTile.visible = true;
