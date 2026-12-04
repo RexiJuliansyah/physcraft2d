@@ -20,22 +20,15 @@ const PPM = PIXELS_PER_METER;
 const BULKHEAD_W = 72;
 const PARALLAX_FACTOR = 0.35; // Procedural rear shaft scrolls at 0.35x camera vertical speed
 
-const SECTOR_TITLES = [
-  'SECTOR 01 // DROP BAY',
-  'SECTOR 02 // KINETIC GAUNTLET',
-  'SECTOR 03 // CRUSHER CHASM',
-  'SECTOR 04 // MOLTEN CORE',
-] as const;
-
 /**
  * Multi-layer arena backdrop supporting:
- * - `industrial25d` (0.35x parallax shaft, depth stencils, spotlights, armored side bulkheads)
+ * - `industrial25d` (0.35x parallax shaft, depth stencils, armored side bulkheads)
  * - `blueprintFlat` (classic dark-slate lab grid)
  * - Optional Custom Background Image (`PNG / JPG / WebP`) in `cover` (zoom-independent viewport
  *   layer behind `worldContainer`) or `tile` (shaft-confined `TilingSprite` behind bulkheads).
  *
  * Guardrail #1: procedural girders (`parallaxContainer`) hide cleanly in BOTH `tile` and `cover`
- * modes when a custom background image is active, keeping spotlights, depth stencils, and thick
+ * modes when a custom background image is active, keeping depth stencils and thick
  * armored bulkheads crisp in front.
  * Guardrail #2: `layoutCoverSprite()` recomputes overscan & scrim on both viewport resize and
  * `bgImage` config changes (`mode`, `parallax`, `dim`).
@@ -61,8 +54,6 @@ export class BackdropLayer {
   private readonly tileContainer = new Container();
   private readonly tileSprite = new TilingSprite({ texture: Texture.EMPTY, width: 1280, height: 1280 });
   private readonly tileScrimG = new Graphics();
-  private readonly spotlightContainer = new Container();
-  private readonly spotlightG = new Graphics();
   private readonly stencilContainer = new Container();
   private readonly stencilG = new Graphics();
   private readonly stencilTexts = new Container();
@@ -99,10 +90,8 @@ export class BackdropLayer {
     this.viewportCoverContainer.addChild(this.coverSprite, this.coverScrimG);
     this.viewportCoverContainer.visible = false;
 
-    this.spotlightG.blendMode = 'add';
     this.parallaxContainer.addChild(this.parallaxG);
     this.tileContainer.addChild(this.tileSprite, this.tileScrimG);
-    this.spotlightContainer.addChild(this.spotlightG);
     this.stencilContainer.addChild(this.stencilG, this.stencilTexts);
     this.conveyorStripG.mask = this.conveyorMaskG;
     this.conveyorContainer.addChild(this.conveyorBaseG, this.conveyorStripG, this.conveyorMaskG);
@@ -114,7 +103,6 @@ export class BackdropLayer {
       this.parallaxContainer,
       this.tileContainer,
       this.flatGridLinesG,
-      this.spotlightContainer,
       this.stencilContainer,
       this.bulkheadG,
       this.conveyorContainer,
@@ -258,7 +246,6 @@ export class BackdropLayer {
     this.outerVoidG.visible = is25d && !isCoverActive;
     this.parallaxContainer.visible = is25d && !hasCustom;
     this.tileContainer.visible = isTileActive;
-    this.spotlightContainer.visible = is25d;
     this.stencilContainer.visible = is25d;
     this.bulkheadG.visible = is25d;
     // Conveyor belt renders in BOTH 2.5D Industrial Sci-Fi and 2D Blueprint whenever active
@@ -438,38 +425,9 @@ export class BackdropLayer {
       pg.rect(maxX - w, pTop, w, pBot - pTop).fill({ color: 0x010205, alpha: a });
     }
 
-    // 3. Soft angled top volumetric spotlight cones confined strictly inside [minX, maxX]
-    const sg = this.spotlightG.clear();
-    const beamTopY = minY - 60;
-    const beamBotY = minY + Math.min(1800, shaftH * 0.35);
-    sg.poly(
-      [
-        minX + shaftW * 0.16,
-        beamTopY,
-        minX + shaftW * 0.34,
-        beamTopY,
-        minX + shaftW * 0.62,
-        beamBotY,
-        minX + shaftW * 0.08,
-        beamBotY,
-      ],
-      true,
-    ).fill({ color: 0x38bdf8, alpha: 0.042 });
-    sg.poly(
-      [
-        minX + shaftW * 0.66,
-        beamTopY,
-        minX + shaftW * 0.84,
-        beamTopY,
-        minX + shaftW * 0.92,
-        beamBotY,
-        minX + shaftW * 0.38,
-        beamBotY,
-      ],
-      true,
-    ).fill({ color: 0x22d3ee, alpha: 0.038 });
+    // 3. (Angled top spotlight cones removed)
 
-    // 4. Calibrated World-Locked Depth Stencils & Sector Labels (1.0x)
+    // 4. Calibrated World-Locked Depth Stencils (1.0x)
     const stG = this.stencilG.clear();
     const oldChildren = this.stencilTexts.removeChildren();
     for (const ch of oldChildren) ch.destroy();
@@ -512,32 +470,6 @@ export class BackdropLayer {
       rightTick.anchor.set(1, 0);
       rightTick.position.set(maxX - 16, wy - 22);
       this.stencilTexts.addChild(rightTick);
-    }
-
-    const sectorFracs = [0.06, 0.32, 0.58, 0.82];
-    for (let i = 0; i < SECTOR_TITLES.length; i++) {
-      const frac = sectorFracs[i] ?? 0.5;
-      const title = SECTOR_TITLES[i] as string;
-      const sy = minY + shaftH * frac;
-      const label = new Text({
-        text: title,
-        style: {
-          fontFamily: 'Space Grotesk, Inter, sans-serif',
-          fontSize: 30,
-          fontWeight: '700',
-          letterSpacing: 4,
-          fill: THEME.textSecondary,
-        },
-      });
-      label.anchor.set(0.5);
-      label.alpha = 0.16;
-      label.position.set(minX + shaftW * 0.5, sy);
-      this.stencilTexts.addChild(label);
-
-      stG
-        .moveTo(minX + shaftW * 0.2, sy + 24)
-        .lineTo(minX + shaftW * 0.8, sy + 24)
-        .stroke({ width: 1.5, color: THEME.textSecondary, alpha: 0.12 });
     }
 
     // 5. Thick Armored Side Bulkhead Walls (1.0x world-locked flanking minX / maxX)
@@ -615,7 +547,6 @@ export class BackdropLayer {
   /**
    * Builds the 2.5D Horizontal Industrial Gauntlet corridor backdrop:
    * - Horizontal rear structural wall & 0.35x horizontal-parallax bay trusses
-   * - Overhead industrial lamp spotlight cones
    * - Calibrated horizontal distance stencils (`00m`, `10m`, ... `FINISH`)
    * - Armored top ceiling girder, bottom steel sub-floor deck, and end bulkheads
    */
@@ -698,18 +629,9 @@ export class BackdropLayer {
       pg.rect(pLeft, maxY - h, pRight - pLeft, h).fill({ color: 0x010205, alpha: a });
     }
 
-    // 3. Overhead volumetric industrial bay spotlights
-    const sg = this.spotlightG.clear();
-    const lampCount = Math.max(4, Math.round((b.maxX - b.minX) / 12));
-    for (let i = 0; i < lampCount; i++) {
-      const lx = minX + ((i + 0.5) / lampCount) * corrW;
-      sg.poly(
-        [lx - 64, minY, lx + 64, minY, lx + 210, maxY, lx - 210, maxY],
-        true,
-      ).fill({ color: i % 2 === 0 ? 0x38bdf8 : 0xf59e0b, alpha: 0.032 });
-    }
+    // 3. (Overhead bay spotlights removed)
 
-    // 4. World-locked horizontal distance stencils & 3-sector labels
+    // 4. World-locked horizontal distance stencils
     const stG = this.stencilG.clear();
     const oldChildren = this.stencilTexts.removeChildren();
     for (const ch of oldChildren) ch.destroy();
@@ -739,29 +661,6 @@ export class BackdropLayer {
       tickText.anchor.set(0.5, 0);
       tickText.position.set(wx, maxY - 62);
       this.stencilTexts.addChild(tickText);
-    }
-
-    const bannerCenters = [0.24, 0.54, 0.83];
-    const bannerLabels = [
-      'SECTOR 01 // WAVE RHYTHM',
-      'SECTOR 02 // BUMPER CHOKEPOINT',
-      'SECTOR 03 // FINAL COLOSSUS',
-    ];
-    for (let i = 0; i < bannerLabels.length; i++) {
-      const lbl = new Text({
-        text: bannerLabels[i] as string,
-        style: {
-          fontFamily: 'Space Grotesk, Inter, sans-serif',
-          fontSize: 28,
-          fontWeight: '700',
-          letterSpacing: 3.5,
-          fill: THEME.textSecondary,
-        },
-      });
-      lbl.anchor.set(0.5);
-      lbl.alpha = 0.16;
-      lbl.position.set(minX + corrW * (bannerCenters[i] ?? 0.5), minY + corrH * 0.62);
-      this.stencilTexts.addChild(lbl);
     }
 
     // 5. Armored ceiling girder, steel sub-floor deck, and left/right end bulkheads
